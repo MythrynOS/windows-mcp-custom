@@ -1485,13 +1485,16 @@ class Desktop:
             self._validate_screen_point(*normalized_from_loc)
         self._validate_screen_point(x, y)
         owner.checkpoint_current()
-        sleep(0.5)
+        sleep(0.05)
         owner.checkpoint_current()
         if normalized_from_loc is None:
             cx, cy = uia.GetCursorPos()
         else:
             cx, cy = normalized_from_loc
         try:
+            # 按下前先发送一次真实移动事件，确保 Win11 画图/WinUI 等应用正确识别起点和焦点
+            uia.AbsoluteMouseEvent(0, cx, cy)
+            sleep(0.02)
             owner.input_ledger.press(
                 "mouse:left",
                 lambda: uia.PressMouse(cx, cy, waitTime=0.05),
@@ -1508,9 +1511,11 @@ class Desktop:
             interval = 0.01 if effective_duration is None else effective_duration / steps
             for step in range(1, steps + 1):
                 owner.checkpoint_current()
-                uia.SetCursorPos(
-                    cx + round((x - cx) * step / steps), cy + round((y - cy) * step / steps)
-                )
+                tx = cx + round((x - cx) * step / steps)
+                ty = cy + round((y - cy) * step / steps)
+                uia.SetCursorPos(tx, ty)
+                # 补发真实的 MOUSEEVENTF_MOVE 事件，修复 Win11 画图/自绘应用仅靠 SetCursorPos 无法接收拖拽的问题
+                uia.AbsoluteMouseEvent(0, tx, ty)
                 owner.record_step_current()
                 if interval:
                     sleep(interval)
