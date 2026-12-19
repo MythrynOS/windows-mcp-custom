@@ -307,6 +307,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 use_dom=False,
                 use_annotation=False,
                 use_ui_tree=False,
+                width_reference_line=None,
+                height_reference_line=None,
                 display=parsed_display,
                 region=parsed_region,
                 tool_name="Batch tool",
