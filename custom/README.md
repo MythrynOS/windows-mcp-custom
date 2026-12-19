@@ -25,6 +25,8 @@
 | `WINDOWS_MCP_MAX_TREE_ELEMENTS` | `"350"` | 限制 UIA 树单次采集节点数（上游默认 500），避免大列表卡死 |
 | `WINDOWS_MCP_UIA_CONNECTION_TIMEOUT_MS` | `"1200"` | UIA 连接超时（上游默认 2000ms） |
 | `WINDOWS_MCP_UIA_TRANSACTION_TIMEOUT_MS` | `"2500"` | UIA 单次调用超时（上游默认 5000ms） |
+| `WINDOWS_MCP_CONTROL_IDLE_TIMEOUT` | `"3"` | 用户接管鼠标后的冷却等待秒数（上游默认 10s） |
+| `Batch` 工具（`src/windows_mcp/tools/batch.py`） | 内置 | 单次 MCP 调用按顺序执行多步操作（含 `expect_window` 防误点、低延迟点击、`screenshot_after` 回图） |
 | `WINDOWS_MCP_EXCLUDE_PROCESSES` | `""` | 后续遇到 UIA 卡死的软件，直接填入进程名（逗号分隔）跳过其树解析 |
 | `excludeTools` | `[]` | 如需隐藏与终端重叠的工具，可填 `["PowerShell", "FileSystem", "Registry", "Process"]` |
 
