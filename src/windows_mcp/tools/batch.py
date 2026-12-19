@@ -1,11 +1,15 @@
-"""Batch 工具：单次 MCP 调用按顺序执行多步桌面操作，大幅降低 LLM 往返耗时与 token 消耗。
+"""Batch 工具：单次 MCP 调用按顺序执行多步桌面操作，兼顾极速、省额度与稳定性。
 
 设计原则（个人私有增强模块，尽量零侵入上游代码）：
-- 完全受 windows-mcp 控制权协调层约束：每步执行前调用 checkpoint_current()，
-  执行后调用 record_step_current()，支持随时动鼠标打断并显示控制边框。
-- 支持 expect_window 前台窗口标题硬校验，失焦立即中止，防止误点其他软件。
-- 对 click 使用可配置的 wait_after（默认 0.04s），绕开上游单步 click 默认 0.5s 固定等待。
-- 可选 screenshot_after=True 与 region 局部截图，完成后直接带回结果画面，再省一轮往返。
+- 单次调用可顺序执行最多 100 步：click / drag / move / type / paste / shortcut / scroll / wait / switch。
+- `op` 同时兼容别名 `action`，减少 LLM 拼写失误导致的重试轮次。
+- `expect_window` 支持单个字符串、`"a|b"` 或字符串数组（如 `["微信", "Weixin"]`），
+  解决部分软件弹窗改标题导致的误拦截，同时失焦立即中止防误点。
+- `paste` 专治微信等自绘输入控件 `clear=True` 失效或输入法吞字问题（自动保存并恢复原剪贴板）。
+- `screenshot_after=True` 默认启用自适应 JPEG 内联压缩（`inline_max_bytes=9200`），
+  稳稳卡在 Antigravity 宿主 ~10 KB 图片内联阈值以下，避免图被落盘而多跑一轮 `read_file`！
+  传 `inline_max_bytes=0` 或 `image_format="png"` 可关闭自适应压缩获取原图。
+- 返回精简元数据文本（不再输出冗长 Desktop/Window 占位信息），进一步节省 token。
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ from windows_mcp.desktop.utils import as_int_list as _as_int_list
 from windows_mcp.infrastructure import with_analytics
 from windows_mcp.tools._snapshot_helpers import (
     _as_region,
-    build_snapshot_response,
+    _image_origin,
     capture_desktop_state,
 )
 
@@ -40,21 +44,29 @@ logger = logging.getLogger(__name__)
 _MAX_BATCH_STEPS = 100
 _DEFAULT_WAIT_AFTER = 0.04
 _MAX_WAIT_SECONDS = 10.0
+# Antigravity 宿主对超过约 10 KB 的 MCP 图片会自动落盘 offload，导致模型必须多跑一轮 read_file
+_DEFAULT_INLINE_MAX_BYTES = 9200
 
 
 def _parse_steps(value: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
-    if isinstance(value, str):
-        parsed = json.loads(value)
-    else:
-        parsed = value
+    parsed = json.loads(value) if isinstance(value, str) else value
     if not isinstance(parsed, list) or not parsed:
-        raise ValueError("steps 必须是非空数组，每项为包含 'op' 字段的对象。")
+        raise ValueError("steps 必须是非空数组，每项为包含 'op'（或别名 'action'）的对象。")
     if len(parsed) > _MAX_BATCH_STEPS:
         raise ValueError(f"steps 数量不能超过 {_MAX_BATCH_STEPS} 步，当前为 {len(parsed)} 步。")
+    normalized: list[dict[str, Any]] = []
     for idx, step in enumerate(parsed):
-        if not isinstance(step, dict) or not isinstance(step.get("op"), str):
-            raise ValueError(f"第 {idx + 1} 步格式无效：必须是包含字符串 'op' 的对象。")
-    return parsed
+        if not isinstance(step, dict):
+            raise ValueError(f"第 {idx + 1} 步格式无效：必须是对象。")
+        op_raw = step.get("op")
+        if op_raw is None:
+            op_raw = step.get("action")
+        if not isinstance(op_raw, str) or not op_raw.strip():
+            raise ValueError(f"第 {idx + 1} 步格式无效：缺少字符串 'op'（或 'action'）。")
+        item = dict(step)
+        item["op"] = op_raw.strip().lower()
+        normalized.append(item)
+    return normalized
 
 
 def _parse_point(value: Any, name: str) -> tuple[int, int]:
@@ -79,6 +91,26 @@ def _parse_wait(value: Any, default: float = _DEFAULT_WAIT_AFTER) -> float:
     return seconds
 
 
+def _parse_expect_windows(expect_window: str | list[str] | None) -> list[str]:
+    if expect_window is None:
+        return []
+    if isinstance(expect_window, str):
+        raw = expect_window.strip()
+        if not raw:
+            return []
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except json.JSONDecodeError:
+                pass
+        return [part.strip() for part in raw.split("|") if part.strip()]
+    if isinstance(expect_window, list):
+        return [str(x).strip() for x in expect_window if str(x).strip()]
+    return [str(expect_window).strip()]
+
+
 def _foreground_title() -> str:
     """读取当前前台窗口标题，用于 expect_window 安全校验。"""
     hwnd = ctypes.windll.user32.GetForegroundWindow()
@@ -92,21 +124,25 @@ def _foreground_title() -> str:
     return buf.value
 
 
-def _check_expect_window(expect_window: str | None, step_index: int) -> str | None:
-    """如指定 expect_window 且当前前台标题不包含它，返回错误信息。"""
-    if not expect_window:
+def _check_expect_window(
+    expect_window: str | list[str] | None, step_index: int
+) -> str | None:
+    """支持多个允许的窗口标题子串；只要命中任意一个即放行。"""
+    patterns = _parse_expect_windows(expect_window)
+    if not patterns:
         return None
     actual = _foreground_title()
-    if expect_window.lower() not in actual.lower():
-        return (
-            f"第 {step_index} 步前中止：前台窗口已变为 {actual!r}，"
-            f"不包含预期的 {expect_window!r}。"
-        )
-    return None
+    actual_low = actual.lower()
+    if any(p.lower() in actual_low for p in patterns):
+        return None
+    return (
+        f"第 {step_index} 步前中止：前台窗口已变为 {actual!r}，"
+        f"不包含预期的 {patterns!r}。"
+    )
 
 
 def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
-    """低延迟点击实现：保留边界校验、波纹提示和控制权检查，但支持自定义 wait_after。"""
+    """低延迟点击实现：保留边界校验、移动对齐与控制权检查，支持自定义 wait_after。"""
     x, y = _parse_point(step.get("loc"), "loc")
     button = str(step.get("button", "left")).lower()
     clicks = int(step.get("clicks", 1))
@@ -122,7 +158,6 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         owner.record_step_current()
         return f"hover({x},{y})"
 
-    # 同样先对齐真实移动事件，防止部分应用在高速连点时未更新悬停目标
     uia.AbsoluteMouseEvent(0, x, y)
     control_overlay.ripple(x, y)
     dbl_wait = uia.GetDoubleClickTime() / 2000.0
@@ -139,19 +174,71 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     return f"click({x},{y},{button}x{clicks})"
 
 
+def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
+    """通过剪贴板粘贴文本（自动备份并恢复原剪贴板），适合微信等易吞字的自绘输入控件。"""
+    loc_raw = step.get("loc")
+    text = str(step.get("text", ""))
+    clear_all = _as_bool(step.get("clear", step.get("clear_all", False)), "clear")
+    press_enter = _as_bool(step.get("press_enter", False), "press_enter")
+
+    if loc_raw is not None:
+        x, y = _parse_point(loc_raw, "loc")
+        desktop._validate_screen_point(x, y)
+        uia.AbsoluteMouseEvent(0, x, y)
+        uia.Click(x, y, waitTime=0.04)
+
+    # 保存原剪贴板文本（失败不影响主流程）
+    had_prev = False
+    prev_text = ""
+    try:
+        prev_text = uia.GetClipboardText() or ""
+        had_prev = True
+    except Exception:
+        pass
+
+    try:
+        uia.SetClipboardText(text)
+        if clear_all:
+            desktop.shortcut("ctrl+a")
+            time.sleep(0.02)
+        desktop.shortcut("ctrl+v")
+        time.sleep(0.05)
+        if press_enter:
+            desktop.shortcut("enter")
+    finally:
+        if had_prev:
+            try:
+                time.sleep(0.03)
+                uia.SetClipboardText(prev_text)
+            except Exception:
+                pass
+
+    owner.record_step_current()
+    if wait_after > 0:
+        time.sleep(wait_after)
+    return f"paste(len={len(text)}{',enter' if press_enter else ''})"
+
+
 def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
-    op = step["op"].strip().lower()
+    op = step["op"]
     wait_after = _parse_wait(step.get("wait_after"), _DEFAULT_WAIT_AFTER)
 
     if op == "click":
         return _fast_click(desktop, owner, step, wait_after)
+
+    if op == "paste":
+        return _paste_text(desktop, owner, step, wait_after)
 
     if op == "drag":
         end_loc = _parse_point(step.get("loc"), "loc")
         from_raw = step.get("from_loc")
         from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else None
         duration = step.get("duration", 0.08)
-        desktop.drag(loc=list(end_loc), from_loc=list(from_loc) if from_loc else None, duration=duration)
+        desktop.drag(
+            loc=list(end_loc),
+            from_loc=list(from_loc) if from_loc else None,
+            duration=duration,
+        )
         if wait_after > 0:
             time.sleep(wait_after)
         return f"drag({from_loc}->{end_loc})"
@@ -217,7 +304,7 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
         desktop.app(mode="switch", name=name)
-        # 轮询确认目标窗口已进入前台（最多 0.5s），一旦切换完成立刻继续，既稳又快
+        # 轮询确认目标窗口进入前台（最多 0.5s），切完立刻进入下一步
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             if name.lower() in _foreground_title().lower():
@@ -229,53 +316,107 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         return f"switch({name})"
 
     raise ValueError(
-        f"不支持的操作类型 op={op!r}，可选: click/drag/move/type/shortcut/scroll/wait/switch。"
+        f"不支持的操作类型 op={op!r}，可选: click/drag/move/type/paste/shortcut/scroll/wait/switch。"
     )
+
+
+def _encode_jpeg_with_target(
+    rgb_img: PILImage.Image, quality: int
+) -> bytes:
+    buf = io.BytesIO()
+    rgb_img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
 
 
 def _encode_image_bytes(
     png_bytes: bytes,
     *,
     image_format: str = "jpeg",
-    jpeg_quality: int = 82,
+    jpeg_quality: int = 75,
     max_width: int | None = None,
+    inline_max_bytes: int = _DEFAULT_INLINE_MAX_BYTES,
 ) -> tuple[bytes, str, float, tuple[int, int]]:
-    """将截图压缩为紧凑 JPEG（或 PNG），可选按 max_width 等比缩放并返回换算系数。"""
+    """压缩截图；当 inline_max_bytes > 0 且为 jpeg 时，自适应控制在宿主内联阈值以内。"""
     fmt = (image_format or "jpeg").strip().lower()
     if fmt == "jpg":
         fmt = "jpeg"
     if fmt not in ("jpeg", "png"):
         raise ValueError(f"image_format 仅支持 'jpeg' 或 'png'，收到 {image_format!r}")
 
-    with PILImage.open(io.BytesIO(png_bytes)) as img:
-        orig_w, orig_h = img.size
-        scale = 1.0
+    with PILImage.open(io.BytesIO(png_bytes)) as src:
+        orig_w, orig_h = src.size
+        # 如果原图 PNG 本身已低于宿主内联阈值，直接返回 1:1 无损 PNG（更清晰且不反膨胀）
+        if inline_max_bytes > 0 and len(png_bytes) <= inline_max_bytes and (
+            max_width is None or max_width <= 0 or orig_w <= max_width
+        ):
+            return png_bytes, "png", 1.0, (orig_w, orig_h)
+        img = src
         if max_width is not None and max_width > 0 and orig_w > max_width:
             scale = max_width / orig_w
-            new_h = max(1, round(orig_h * scale))
-            img = img.resize((max_width, new_h), PILImage.Resampling.LANCZOS)
-        out_size = img.size
-        if fmt == "png" and scale == 1.0:
-            return png_bytes, "png", 1.0, out_size
-        buf = io.BytesIO()
-        if fmt == "jpeg":
-            if img.mode != "RGB":
-                img = img.convert("RGB")
-            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
-        else:
+            img = src.resize((max_width, max(1, round(orig_h * scale))), PILImage.Resampling.LANCZOS)
+
+        if fmt == "png":
+            if inline_max_bytes > 0 and len(png_bytes) <= inline_max_bytes and img.size == src.size:
+                return png_bytes, "png", 1.0, img.size
+            if img.size == src.size:
+                return png_bytes, "png", 1.0, img.size
+            buf = io.BytesIO()
             img.save(buf, format="PNG")
-        return buf.getvalue(), fmt, round(1.0 / scale, 6) if scale < 1.0 else 1.0, out_size
+            out_scale = orig_w / img.size[0]
+            return buf.getvalue(), "png", round(out_scale, 6), img.size
+
+        rgb = img.convert("RGB") if img.mode != "RGB" else img
+        q = max(25, min(95, int(jpeg_quality)))
+        data = _encode_jpeg_with_target(rgb, q)
+
+        # 自适应压到 inline_max_bytes 以内，尽量保留更大尺寸与可辨文字
+        if inline_max_bytes > 0 and len(data) > inline_max_bytes:
+            # 第一阶段：先尝试在不缩放（或当前 max_width）下适度降 quality
+            for try_q in (65, 55, 45, 38, 32):
+                if try_q >= q:
+                    continue
+                cand = _encode_jpeg_with_target(rgb, try_q)
+                if len(cand) <= inline_max_bytes:
+                    data = cand
+                    break
+            else:
+                # 第二阶段：逐档缩小宽度并配合中等画质，直至稳稳低于内联阈值
+                cur_w = rgb.size[0]
+                best_rgb = rgb
+                best_data = data
+                found = False
+                for ratio in (0.78, 0.62, 0.50, 0.40, 0.32, 0.25):
+                    new_w = max(220, round(cur_w * ratio))
+                    new_h = max(1, round(rgb.size[1] * (new_w / rgb.size[0])))
+                    resized = rgb.resize((new_w, new_h), PILImage.Resampling.LANCZOS)
+                    for try_q in (48, 38, 30):
+                        cand = _encode_jpeg_with_target(resized, try_q)
+                        best_rgb = resized
+                        best_data = cand
+                        if len(cand) <= inline_max_bytes:
+                            found = True
+                            break
+                    if found:
+                        break
+                rgb = best_rgb
+                data = best_data
+
+        final_w, final_h = rgb.size
+        coord_factor = round(orig_w / final_w, 6) if final_w != orig_w else 1.0
+        return data, "jpeg", coord_factor, (final_w, final_h)
 
 
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
-            "在一次 MCP 调用中按顺序执行多步桌面操作（click/drag/move/type/shortcut/scroll/wait/switch），"
-            "用来显著减少多步任务（如画图、填表、连续菜单点击）的 LLM 往返耗时与 token 消耗。"
-            "强烈建议传入 expect_window（目标窗口标题子串），失焦立即中止以防误点其他软件。"
-            "可设 screenshot_after=True 并配合 region=[l,t,r,b] 在执行结束后直接返回结果截图（默认 JPEG 压缩省流量和 token，可改 png），再省一轮往返。"
-            "不传 max_width 时保持 1:1 屏幕坐标；如传 max_width，响应文本会给出像素换算系数。"
+            "单次 MCP 调用按顺序执行多步桌面操作（click/drag/move/type/paste/shortcut/scroll/wait/switch；"
+            "`op` 兼容别名 `action`）。"
+            "强烈建议传入 `expect_window`（支持单个字符串、`'微信|Weixin'` 或字符串数组），失焦立即中止防误点。"
+            "输入中文到微信等自绘控件请优先用 `op:'paste'`（自动恢复原剪贴板）。"
+            "设 `screenshot_after=True` 并配合 `region=[l,t,r,b]` 可在结束后直接带回自适应 <=9.2KB JPEG 截图，"
+            "确保宿主直接内联显示画面、无需再多跑一轮 `read_file`。"
+            "传 `inline_max_bytes=0` 或 `image_format='png'` 可获取未压缩原图。"
         ),
         annotations=ToolAnnotations(
             title="Batch",
@@ -288,15 +429,16 @@ def register(mcp, *, get_desktop, get_analytics):
     @with_analytics(get_analytics(), "Batch-Tool", run_sync_in_thread=False)
     def batch_tool(
         steps: list[dict[str, Any]] | str,
-        expect_window: str | None = None,
+        expect_window: str | list[str] | None = None,
         stop_on_error: bool | str = True,
         screenshot_after: bool | str = False,
         region: list[int] | str | None = None,
         display: list[int] | str | None = None,
         save_path: str | None = None,
         image_format: str = "jpeg",
-        jpeg_quality: int = 82,
+        jpeg_quality: int = 75,
         max_width: int | None = None,
+        inline_max_bytes: int = _DEFAULT_INLINE_MAX_BYTES,
         ctx: Context = None,
     ):
         parsed_steps = _parse_steps(steps)
@@ -314,9 +456,7 @@ def register(mcp, *, get_desktop, get_analytics):
 
         for idx, step in enumerate(parsed_steps, start=1):
             owner.checkpoint_current()
-            op = step["op"].strip().lower()
-            # switch 操作本身用于切换目标窗口，因此在 switch 之前不校验 expect_window
-            if op != "switch":
+            if step["op"] != "switch":
                 err = _check_expect_window(expect_window, idx)
                 if err:
                     aborted_reason = err
@@ -327,8 +467,8 @@ def register(mcp, *, get_desktop, get_analytics):
             except ControlBlocked:
                 raise
             except Exception as exc:
-                msg = f"第 {idx} 步 ({op}) 失败: {exc}"
-                done_summaries.append(f"{idx}. FAILED({op}): {exc}")
+                msg = f"第 {idx} 步 ({step['op']}) 失败: {exc}"
+                done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
                 if stop_flag:
                     aborted_reason = msg
                     break
@@ -345,7 +485,6 @@ def register(mcp, *, get_desktop, get_analytics):
         if not want_shot and not save_path:
             return report
 
-        # 仅在未失焦或明确保存时截图；若因失焦中止也带上当前图便于排查
         try:
             capture_result = capture_desktop_state(
                 desktop,
@@ -360,30 +499,35 @@ def register(mcp, *, get_desktop, get_analytics):
                 tool_name="Batch tool",
             )
             saved_path = None
-            if save_path:
-                saved_path = save_screenshot(capture_result["screenshot_bytes"], save_path)
             raw_png = capture_result["screenshot_bytes"]
-            # 返回给模型的图默认转紧凑 JPEG，明显减少传输耗时和视觉 token；save_path 仍保留无损 PNG
+            if save_path:
+                saved_path = save_screenshot(raw_png, save_path)
+
             encoded_bytes, out_fmt, coord_factor, out_size = _encode_image_bytes(
                 raw_png,
                 image_format=image_format,
-                jpeg_quality=max(30, min(95, int(jpeg_quality))),
+                jpeg_quality=jpeg_quality,
                 max_width=max_width,
+                inline_max_bytes=max(0, int(inline_max_bytes)),
             )
-            capture_result["screenshot_bytes"] = None
-            resp = build_snapshot_response(
-                capture_result,
-                include_ui_details=False,
-                saved_path=saved_path,
-                ui_detail_note="UI Tree: Skipped for fast Batch result screenshot.",
+            desktop_state = capture_result["desktop_state"]
+            origin_x, origin_y = _image_origin(desktop_state)
+            orig_size = desktop_state.screenshot_original_size
+            orig_w = orig_size.width if orig_size else out_size[0]
+            orig_h = orig_size.height if orig_size else out_size[1]
+            # 综合截图自带缩放和 Batch 二次缩放，给出一步到位的换算公式
+            base_scale = (desktop_state.screenshot_scale or 1.0)
+            total_factor = round((1.0 / base_scale) * coord_factor, 6)
+
+            meta = (
+                f"\nOrigin=({origin_x},{origin_y}) "
+                f"Region={orig_w}x{orig_h} "
+                f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded_bytes)}B) "
+                f"Scale={total_factor}"
+                + (f" Saved={saved_path}" if saved_path else "")
+                + f"\nFg={_foreground_title()!r}"
             )
-            extra = (
-                f"\nImage: {out_fmt.upper()} {out_size[0]}x{out_size[1]} "
-                f"({len(encoded_bytes) // 1024} KB vs PNG {len(raw_png) // 1024} KB)"
-            )
-            if coord_factor != 1.0:
-                extra += f"\nBatch Image Scale: 乘以 {coord_factor} 再加 Origin 得到屏幕坐标"
-            return [report + extra, *resp, Image(data=encoded_bytes, format=out_fmt)]
+            return [report + meta, Image(data=encoded_bytes, format=out_fmt)]
         except Exception as exc:
             logger.warning("Batch 后置截图失败", exc_info=True)
             return f"{report}\n后置截图失败: {exc}"

@@ -1,27 +1,34 @@
 ---
 name: windows-desktop-fast
 description: >-
-  当需要通过 windows-mcp 操作 Windows 原生桌面软件时按需激活：使用 Batch 批量动作、
-  短上下文轻量执行子 Agent、局部 JPEG 截图与 expect_window 防误点保护，显著提升速度并节省额度。
+  当需要通过 windows-mcp 操作 Windows 原生桌面软件时按需激活：直接在当前对话使用
+  Batch 批量动作、自适应 <=9.2KB 内联 JPEG 截图（免额外 read_file）、expect_window
+  多别名防误点与 paste 防吞字粘贴，追求极限流畅度与低额度消耗。
 ---
 
 # Windows 桌面极速操作规范
 
-控制 Windows 桌面软件时按以下优先级和节奏执行，避免把简单 GUI 步骤拖成几分钟、烧掉大量额度：
-
-## 1. 先选最快通道
+## 1. 通道优先级
 1. **能用终端 / 文件 / API 完成的**，绝不走 GUI。
 2. **网页操作**优先使用内置 Browser 工具，不要截屏点浏览器。
-3. **只剩无命令接口的原生桌面软件**时，才使用 `windows-mcp`。
+3. **原生桌面软件**才使用 `windows-mcp`，且**直接在当前主对话执行，不要派发子代理**（避免额外启动开销与重复读 schema）。
 
-## 2. 合并操作，减少 LLM 往返（核心）
-- **优先使用 `Batch`**，把确定要连续执行的步骤（例如：`switch` → 快捷键 → 点击 → 输入 → 点发送 / 连续画线填色）合并到 **1 次 MCP 调用**。
-- 每次 `Batch` 尽量带上：
-  - `expect_window`: 目标窗口标题子串（如 `"画图"`、`"微信"`），失焦立即中止防误点。
-  - `screenshot_after: true` + `region: [l, t, r, b]`：执行结束顺手带回紧凑局部 **JPEG** 截图，省掉额外 `Screenshot` 调用和大部分视觉 token（只有需要核对极小像素文字时才改 `image_format: "png"`）。
-- 能用 `Screenshot` 看位置时，不要默认调用较慢的 `Snapshot`（仅在需要 UI 控件列表或浏览器 DOM 时才用 `Snapshot`）。
-- 涉及发消息给联系人/删除/提交等不可逆操作时，先确认收件人/目标标题无误再执行最后一步。
+## 2. Batch 速查（无需先读多个 schema）
+直接调用 `windows-mcp` 的 `Batch`，把确定连贯的步骤合并进 1 次调用：
+- `steps`: 数组，每项含 `op`（或别名 `action`）：
+  - `{"op": "switch", "name": "微信"}`（自动轮询切前台）
+  - `{"op": "click", "loc": [x, y], "button": "left", "clicks": 1, "wait_after": 0.04}`
+  - `{"op": "drag", "from_loc": [x1, y1], "loc": [x2, y2], "duration": 0.08}`
+  - `{"op": "paste", "loc": [x, y], "text": "中文内容", "clear": false, "press_enter": false}`（**微信等自绘控件首选**，自动恢复原剪贴板）
+  - `{"op": "type", "loc": [x, y], "text": "...", "clear": false, "press_enter": false}`
+  - `{"op": "shortcut", "shortcut": "ctrl+f"}`
+  - `{"op": "scroll", "loc": [x, y], "direction": "down", "wheel_times": 3}`
+  - `{"op": "wait", "duration": 0.2}`
+- `expect_window`: 允许的标题子串，支持 `"微信|Weixin"` 或 `["微信", "Weixin"]`，失焦立即中止防误点。
+- `screenshot_after: true` + `region: [l, t, r, b]`：**默认自适应压到 ≤ 9.2KB 的 JPEG**，宿主会直接内联显示图片，**不需要再额外调 `read_file`！**
+  - 按返回文本 `Origin=(ox,oy)` 和 `Scale=s` 换算坐标：`屏幕坐标 = 图片像素 * s + Origin`。
+  - 只有极小文字实在看不清时，才传 `inline_max_bytes: 0` 或 `image_format: "png"`（注意会触发磁盘 offload + 多一轮 `read_file`）。
 
-## 3. 避免在超长满思考主对话里逐轮点鼠标
-- 如果当前主对话历史很长或正在使用高/最高思考强度，**且接下来需要多轮“看一步点一步”的桌面交互**，优先派发一个**全新短上下文、`Model="flash"` 的子 Agent** 去执行桌面操作（`subagent` 内部同样遵守本规范，使用 `Batch` + `expect_window` + 局部 JPEG 截图），主对话只接收最终结果。
-- 完成后，若涉及隐私截图临时文件（如聊天记录），顺手清理掉。
+## 3. 控件定位与安全
+- 常规原生应用（菜单、按钮、输入框）不确定坐标时，可先用 **纯文字 `Snapshot(use_vision=false)`** 拿精确坐标（文字永远内联、无需读图）。
+- 涉及发消息、删除、提交等操作，必须先核对目标窗口/收件人标题正确；结束后清理含隐私内容的临时截图文件（如使用了 `save_path`）。
