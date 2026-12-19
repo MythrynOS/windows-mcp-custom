@@ -1,0 +1,4 @@
+# 忽略本机专属覆盖配置和自动备份，避免污染仓库
+settings.local.json
+*.bak
+backups/
