@@ -402,6 +402,9 @@ def _encode_image_bytes(
                 data = best_data
 
         final_w, final_h = rgb.size
+        # 防止锐边纯色 UI 图转 JPEG 后反而比原 PNG 更大
+        if len(data) > len(png_bytes):
+            return png_bytes, "png", 1.0, (orig_w, orig_h)
         coord_factor = round(orig_w / final_w, 6) if final_w != orig_w else 1.0
         return data, "jpeg", coord_factor, (final_w, final_h)
 
