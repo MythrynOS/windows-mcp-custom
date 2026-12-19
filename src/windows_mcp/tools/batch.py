@@ -11,13 +11,16 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import logging
 import time
 from typing import Any
 
 from fastmcp import Context
+from fastmcp.utilities.types import Image
 from mcp.types import ToolAnnotations
+from PIL import Image as PILImage
 
 from windows_mcp import uia
 from windows_mcp.desktop import control_overlay
@@ -214,6 +217,12 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
         desktop.app(mode="switch", name=name)
+        # 轮询确认目标窗口已进入前台（最多 0.5s），一旦切换完成立刻继续，既稳又快
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if name.lower() in _foreground_title().lower():
+                break
+            time.sleep(0.02)
         owner.record_step_current()
         if wait_after > 0:
             time.sleep(wait_after)
@@ -224,15 +233,49 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
     )
 
 
+def _encode_image_bytes(
+    png_bytes: bytes,
+    *,
+    image_format: str = "jpeg",
+    jpeg_quality: int = 82,
+    max_width: int | None = None,
+) -> tuple[bytes, str, float, tuple[int, int]]:
+    """将截图压缩为紧凑 JPEG（或 PNG），可选按 max_width 等比缩放并返回换算系数。"""
+    fmt = (image_format or "jpeg").strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in ("jpeg", "png"):
+        raise ValueError(f"image_format 仅支持 'jpeg' 或 'png'，收到 {image_format!r}")
+
+    with PILImage.open(io.BytesIO(png_bytes)) as img:
+        orig_w, orig_h = img.size
+        scale = 1.0
+        if max_width is not None and max_width > 0 and orig_w > max_width:
+            scale = max_width / orig_w
+            new_h = max(1, round(orig_h * scale))
+            img = img.resize((max_width, new_h), PILImage.Resampling.LANCZOS)
+        out_size = img.size
+        if fmt == "png" and scale == 1.0:
+            return png_bytes, "png", 1.0, out_size
+        buf = io.BytesIO()
+        if fmt == "jpeg":
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        else:
+            img.save(buf, format="PNG")
+        return buf.getvalue(), fmt, round(1.0 / scale, 6) if scale < 1.0 else 1.0, out_size
+
+
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
             "在一次 MCP 调用中按顺序执行多步桌面操作（click/drag/move/type/shortcut/scroll/wait/switch），"
             "用来显著减少多步任务（如画图、填表、连续菜单点击）的 LLM 往返耗时与 token 消耗。"
-            "保留完整桌面控制权保护（用户动鼠标随时打断）。"
             "强烈建议传入 expect_window（目标窗口标题子串），失焦立即中止以防误点其他软件。"
-            "可设 screenshot_after=True 并配合 region=[l,t,r,b] 在执行结束后直接返回结果截图，再省一轮往返。"
+            "可设 screenshot_after=True 并配合 region=[l,t,r,b] 在执行结束后直接返回结果截图（默认 JPEG 压缩省流量和 token，可改 png），再省一轮往返。"
+            "不传 max_width 时保持 1:1 屏幕坐标；如传 max_width，响应文本会给出像素换算系数。"
         ),
         annotations=ToolAnnotations(
             title="Batch",
@@ -251,6 +294,9 @@ def register(mcp, *, get_desktop, get_analytics):
         region: list[int] | str | None = None,
         display: list[int] | str | None = None,
         save_path: str | None = None,
+        image_format: str = "jpeg",
+        jpeg_quality: int = 82,
+        max_width: int | None = None,
         ctx: Context = None,
     ):
         parsed_steps = _parse_steps(steps)
@@ -316,13 +362,28 @@ def register(mcp, *, get_desktop, get_analytics):
             saved_path = None
             if save_path:
                 saved_path = save_screenshot(capture_result["screenshot_bytes"], save_path)
+            raw_png = capture_result["screenshot_bytes"]
+            # 返回给模型的图默认转紧凑 JPEG，明显减少传输耗时和视觉 token；save_path 仍保留无损 PNG
+            encoded_bytes, out_fmt, coord_factor, out_size = _encode_image_bytes(
+                raw_png,
+                image_format=image_format,
+                jpeg_quality=max(30, min(95, int(jpeg_quality))),
+                max_width=max_width,
+            )
+            capture_result["screenshot_bytes"] = None
             resp = build_snapshot_response(
                 capture_result,
                 include_ui_details=False,
                 saved_path=saved_path,
                 ui_detail_note="UI Tree: Skipped for fast Batch result screenshot.",
             )
-            return [report, *resp]
+            extra = (
+                f"\nImage: {out_fmt.upper()} {out_size[0]}x{out_size[1]} "
+                f"({len(encoded_bytes) // 1024} KB vs PNG {len(raw_png) // 1024} KB)"
+            )
+            if coord_factor != 1.0:
+                extra += f"\nBatch Image Scale: 乘以 {coord_factor} 再加 Origin 得到屏幕坐标"
+            return [report + extra, *resp, Image(data=encoded_bytes, format=out_fmt)]
         except Exception as exc:
             logger.warning("Batch 后置截图失败", exc_info=True)
             return f"{report}\n后置截图失败: {exc}"

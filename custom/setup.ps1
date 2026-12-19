@@ -14,8 +14,10 @@
 param(
     [switch]$SkipWriteConfig,
     [switch]$SkipInstall,
+    [switch]$SkipSkill,
     [switch]$PrintSnippets,
-    [string]$AntigravityConfigPath = (Join-Path $HOME ".gemini\config\mcp_config.json")
+    [string]$AntigravityConfigPath = (Join-Path $HOME ".gemini\config\mcp_config.json"),
+    [string]$AntigravitySkillDir = (Join-Path $HOME ".gemini\config\skills\windows-desktop-fast")
 )
 
 $ErrorActionPreference = "Stop"
@@ -139,6 +141,16 @@ if (-not $SkipWriteConfig) {
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($AntigravityConfigPath, $JsonText + "`n", $Utf8NoBom)
     Write-Host "已更新 Antigravity 配置（UTF-8 无 BOM）: $AntigravityConfigPath"
+}
+
+# 同步安装极速控电脑技能（按需渐进式加载，平时零 token 开销）
+$SourceSkill = Join-Path $CustomDir "skill\windows-desktop-fast\SKILL.md"
+if (-not $SkipSkill -and (Test-Path -LiteralPath $SourceSkill)) {
+    if (-not (Test-Path -LiteralPath $AntigravitySkillDir)) {
+        New-Item -ItemType Directory -Path $AntigravitySkillDir -Force | Out-Null
+    }
+    Copy-Item -LiteralPath $SourceSkill -Destination (Join-Path $AntigravitySkillDir "SKILL.md") -Force
+    Write-Host "已同步安装 Antigravity 技能: $(Join-Path $AntigravitySkillDir 'SKILL.md')"
 }
 
 if ($PrintSnippets) {

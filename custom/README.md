@@ -25,8 +25,9 @@
 | `WINDOWS_MCP_MAX_TREE_ELEMENTS` | `"350"` | 限制 UIA 树单次采集节点数（上游默认 500），避免大列表卡死 |
 | `WINDOWS_MCP_UIA_CONNECTION_TIMEOUT_MS` | `"1200"` | UIA 连接超时（上游默认 2000ms） |
 | `WINDOWS_MCP_UIA_TRANSACTION_TIMEOUT_MS` | `"2500"` | UIA 单次调用超时（上游默认 5000ms） |
-| `WINDOWS_MCP_CONTROL_IDLE_TIMEOUT` | `"3"` | 用户接管鼠标后的冷却等待秒数（上游默认 10s） |
-| `Batch` 工具（`src/windows_mcp/tools/batch.py`） | 内置 | 单次 MCP 调用按顺序执行多步操作（含 `expect_window` 防误点、低延迟点击、`screenshot_after` 回图） |
+| `WINDOWS_MCP_CONTROL` | `"false"` | 关闭默认防抢鼠标指示器层（实测首次接管从 2.2～5.7s 降至 **53ms**，消除 `CONTROL_PREEMPTED`；如需恢复提示框改为 `"true"`） |
+| `Batch` 工具（`src/windows_mcp/tools/batch.py`） | 内置 | 单次 MCP 调用按顺序执行多步操作（含 `expect_window` 防误点、低延迟点击、`switch` 轮询校验、默认紧凑 JPEG 后置截图） |
+| `windows-desktop-fast` 技能（`custom/skill/`） | 自动安装 | 按需渐进式加载，引导 Agent 优先走 `Batch` + 局部 JPEG + 短上下文 `flash` 子 Agent（`setup.ps1` 自动同步） |
 | `WINDOWS_MCP_EXCLUDE_PROCESSES` | `""` | 后续遇到 UIA 卡死的软件，直接填入进程名（逗号分隔）跳过其树解析 |
 | `excludeTools` | `[]` | 如需隐藏与终端重叠的工具，可填 `["PowerShell", "FileSystem", "Registry", "Process"]` |
 
