@@ -206,11 +206,39 @@ def get_window_capture_region(window: str | None = None) -> list[int] | None:
     return [cl, ct, cr, cb_y]
 
 
+def _matches_live_target(element: dict[str, Any], x: int, y: int) -> bool:
+    """Hit-test one point, including nested labels. Never reuse an unverified coordinate."""
+    try:
+        ctrl = uia.ControlFromPoint(x, y)
+        for _ in range(5):
+            if ctrl is None:
+                break
+            if (
+                ctrl.ControlTypeName == element["type"] + "Control"
+                and (ctrl.Name or "").strip() == element["name"]
+            ):
+                key = element["key"]
+                if key.startswith("rid:"):
+                    same = _stable_element_key(ctrl, element["type"], element["name"], {}) == key
+                else:
+                    # A synthetic occurrence number is not an identity at a point.
+                    rect = ctrl.BoundingRectangle
+                    same = element["bounds"] == (rect.left, rect.top, rect.right, rect.bottom)
+                if same:
+                    return bool(ctrl.IsEnabled) and not ctrl.IsOffscreen
+            ctrl = ctrl.GetParentControl()
+    except Exception:
+        logger.debug("Cannot confirm the cached UIA target at its point", exc_info=True)
+    return False
+
+
 def get_cached_element(
     index: int,
     window: str | None = None,
     *,
     rev: int | None = None,
+    dx: int = 0,
+    dy: int = 0,
 ) -> dict[str, Any] | None:
     """获取最近一次已交付 WindowState 缓存的 [#index] 控件信息；若传了过期 rev 则拒绝返回。"""
     hwnd = _LAST_HWND
@@ -226,7 +254,15 @@ def get_cached_element(
     table = _LAST_ELEMENTS.get(hwnd)
     if not table:
         return None
-    return table.get(int(index))
+    element = table.get(int(index))
+    if not element or not element["enabled"] or hwnd != ctypes.windll.user32.GetForegroundWindow():
+        return None
+    if not _matches_live_target(element, element["x"] + dx, element["y"] + dy):
+        return None
+    # A provider call can yield while the focus or the delivered snapshot changes.
+    if hwnd != ctypes.windll.user32.GetForegroundWindow() or table is not _LAST_ELEMENTS.get(hwnd):
+        return None
+    return element
 
 
 def get_last_rev(hwnd: int) -> int:
@@ -354,7 +390,7 @@ def _extract_window_tree(
                         is_enabled = bool(raw_en)
                 except Exception:
                     pass
-                # 身份 key 与屏幕坐标解耦，防止整体滚动/平移产生假 +50/-50 Diff
+                # 身份键不随位置变化，另把编号与中心点纳入签名，避免换页后返回“无变化”。
                 key = _stable_element_key(ctrl, short_type, name, occur_counts)
                 patterns, states = _detect_patterns(ctrl)
                 is_selected = bool(states.get("selected", False))
@@ -376,6 +412,7 @@ def _extract_window_tree(
                     "index": idx,
                     "type": short_type,
                     "name": name,
+                    "bounds": (rect.left, rect.top, rect.right, rect.bottom),
                     "x": cx,
                     "y": cy,
                     "value": val_str,
@@ -387,7 +424,7 @@ def _extract_window_tree(
                     "key": key,
                     "desc": desc,
                 }
-                sig_map[key] = f"{short_type}|{name}|{val_str}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
+                sig_map[key] = f"{idx}|{cx},{cy}|{short_type}|{name}|{val_str}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
                 idx += 1
             if depth < max_depth:
                 children = ctrl.GetChildren()
@@ -512,6 +549,8 @@ def capture_window_state_text(
             lines.append(
                 f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
             )
+            if len(added) > 80 or len(changed) > 40 or len(removed_keys) > 25:
+                lines.append("[DIFF_TRUNCATED] 部分编号或位置变化未列出，请重新定位或用 WindowState(diff=false)。")
             for e in added[:80]:
                 lines.append(f"+ {e['desc']}")
             for e in changed[:40]:

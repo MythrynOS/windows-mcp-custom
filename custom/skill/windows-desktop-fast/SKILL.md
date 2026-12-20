@@ -10,15 +10,15 @@ description: >-
 # Windows 桌面极速操作规范
 
 ## 1. 通道优先级
-1. **能用终端 / 文件 / API 完成的**，绝不走 GUI。
-2. **网页操作**优先使用内置 Browser 工具，不要截屏点浏览器。
+1. 先确认任务允许使用的工具。用户要求纯桌面操作时，只用获准的桌面工具。
+2. 在用户允许的范围内选择操作通道。桌面任务先看目标窗口，合并有把握的步骤，切换页面或出现弹窗时先确认当前目标。
 3. **原生桌面软件**才使用 `windows-mcp`，且**直接在当前主对话执行，不要派发子代理**。
 
 ## 2. WindowState（多页面 / 复杂窗口状态工具）
 - `WindowState(window="设置", diff=True, include_text=True, include_screenshot=False, wait_settled=False)`：
   - 按窗口标题子串自动锁定目标窗口（支持 `"微信|Weixin"` 多别名），免手算全屏 `region`。
-  - 默认 `diff=True`：返回 `rev=<N>`（快照版本）、`partial=True`（若截断）及与坐标解耦的稳定身份 Diff，带 `selected`/`checked`/`disabled` 状态和 `[inv,sel,val,exp,tog]` 标记。
-  - 返回的 `[#idx]` 可直接传给 `Batch` 的 `click_idx` / `set_value(index=..., rev=<N>)`（传入过期 `rev` 会安全拒绝防误点）。
+  - 默认 `diff=True`：返回 `rev=<N>`（快照版本）、`partial=True`（若截断）及控件变化 Diff（包括编号和中心点变化），带 `selected`/`checked`/`disabled` 状态和 `[inv,sel,val,exp,tog]` 标记。
+  - 返回的 `[#idx]` 可直接传给 `Batch` 的 `click_idx` / `set_value(index=..., rev=<N>)`。收到 [STALE_INDEX] 后优先检查同次返回的完整状态，必要时用 WindowState(diff=false) 重新定位。遇到 [DIFF_TRUNCATED] 不要沿用未显示的旧编号。
   - 需要看视觉画面时设 `include_screenshot=True`：保守硬上限 **`8000B`** 直内联（超限明确返回 `ImgOmitted`）。
   - 页面刚跳转怕还在加载时设 `wait_settled=True`（空树快速返回 `Settled=Empty`，不再白等超时）。
 
@@ -47,8 +47,8 @@ description: >-
     - `{"op": "wait_text", "text": "确认", "region": [l,t,r,b], "timeout": 3.0, "optional": false}`
     - `{"op": "click", "loc": [x, y], "button": "left", "clicks": 1, "wait_after": 0.04}`
     - `{"op": "drag", "from_loc": [x1, y1], "loc": [x2, y2], "duration": 0.08}`
-    - `{"op": "paste", "loc": [x, y], "text": "中文内容", "clear": false, "press_enter": false}`（按序列号谨慎恢复原剪贴板）
-    - `{"op": "type", "loc": [x, y], "text": "...", "clear": false, "press_enter": false}`
+    - `{"op": "paste", "loc": [x, y], "text": "中文内容", "clear": false, "press_enter": false}`（只恢复原纯文本，剪贴板被其他程序改写时停止恢复）。已确认输入框聚焦时可省略 loc。整栏替换用 clear=true，仅读回结果匹配才自动按 Enter。遇到 [PASTE_MISMATCH]、[PASTE_UNVERIFIED] 或 unverified 时先检查实际内容，不要重复粘贴。
+    - type 需要 loc。示例 `{"op": "type", "loc": [x, y], "text": "...", "clear": false, "press_enter": false}`
     - `{"op": "shortcut", "shortcut": "ctrl+f"}`
     - `{"op": "scroll", "loc": [x, y], "direction": "down", "wheel_times": 3}`（已去除底层每格 500ms 隐藏等待）
     - `{"op": "wait", "duration": 0.2}`
@@ -67,6 +67,10 @@ description: >-
 ## 4. 安全急停（Esc）与隐私
 - 用户在执行过程中按下物理 **`Esc`** 会立即中止操作并返回 **`[ESC_ABORT]`**。**一旦看到 `[ESC_ABORT]`，必须立刻停手并向用户汇报，严禁自动重试或继续操作屏幕。**
 - 涉及发消息、删除、提交等操作，必须先核对目标窗口/收件人标题正确；结束后清理含隐私内容的临时截图文件（如使用了 `save_path`）。
+
+## 结果核对
+
+报告完成前，根据原始输入独立核对关键结果。重新打开文件能验证保存是否成功，金额等派生数据还要用原始明细复核。保持用户规定的工具范围。
 
 ## 高权限窗口
 

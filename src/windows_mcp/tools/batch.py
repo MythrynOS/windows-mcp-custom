@@ -122,6 +122,40 @@ def _parse_steps(
     return normalized
 
 
+def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
+    """Validate after recipe substitution, before a preceding click or shortcut can run."""
+    for i, step in enumerate(steps, 1):
+        op = step["op"]
+        if op in ("if_text", "while_not_text"):
+            if depth >= _MAX_CONTROL_DEPTH:
+                raise ValueError(f"流程控制嵌套深度超过上限 {_MAX_CONTROL_DEPTH}。")
+            for key in (("then", "else") if op == "if_text" else ("steps",)):
+                if step.get(key):
+                    nested = _parse_steps(step[key], max_steps=_MAX_NESTED_STEPS)
+                    _validate_input_steps(nested, depth + 1)
+        if op == "click_idx" and step.get("index") is None:
+            raise ValueError(f"第 {i} 步 click_idx 需要当前 WindowState 的 index 和对应的 rev。")
+        if op in ("click_idx", "set_value") and step.get("index") is not None:
+            for key in ("index", "rev"):
+                value = step.get(key)
+                if value is not None and not (
+                    (type(value) is int and value >= 0)
+                    or (isinstance(value, str) and value.isdecimal())
+                ):
+                    raise ValueError(f"第 {i} 步 {op}.{key} 需要非负整数。")
+        if op not in ("type", "paste"):
+            continue
+        if op == "type" and step.get("loc") is None:
+            raise ValueError(f"第 {i} 步 type 需要 loc=[x,y]。若已确认输入框有焦点，请改用 paste(text)。")
+        if step.get("loc") is not None:
+            _parse_point(step["loc"], f"第 {i} 步 {op}.loc")
+        if step.get("text") is None and not (op == "type" and _as_bool(step.get("clear", False), "clear")):
+            raise ValueError(f"第 {i} 步 {op} 缺少 text。")
+        for name in ("clear", "clear_all", "press_enter"):
+            if name in step:
+                _as_bool(step[name], name)
+
+
 def _parse_point(value: Any, name: str) -> tuple[int, int]:
     if isinstance(value, str):
         value = json.loads(value)
@@ -275,18 +309,44 @@ def _fast_scroll(
     return f"scroll({st},{dr}x{n})"
 
 
-def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
+def _paste_text(
+    desktop: Any, owner: Any, step: dict[str, Any], wait_after: float, *, hwnd: int
+) -> str:
     """通过剪贴板粘贴文本（按序列号谨慎恢复原纯文本剪贴板），适合自绘输入控件。"""
     loc_raw = step.get("loc")
     text = str(step.get("text", ""))
     clear_all = _as_bool(step.get("clear", step.get("clear_all", False)), "clear")
     press_enter = _as_bool(step.get("press_enter", False), "press_enter")
 
+    def check_target() -> None:
+        escape_guard.check()
+        owner.checkpoint_current()
+        if not hwnd or hwnd != ctypes.windll.user32.GetForegroundWindow():
+            raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台窗口变化，已停止后续输入。")
+
+    check_target()
     if loc_raw is not None:
         x, y = _parse_point(loc_raw, "loc")
         desktop._validate_screen_point(x, y)
         uia.AbsoluteMouseEvent(0, x, y)
         uia.Click(x, y, waitTime=0.04)
+        check_target()
+
+    field = desktop._focused_control() if clear_all else None
+    track_field = field is not None and desktop._is_text_field(field)
+    verify = track_field and not desktop._is_password(field)
+    status = ",unverified" if clear_all else ""
+
+    def check_field() -> None:
+        check_target()
+        if track_field:
+            now = desktop._focused_control()
+            try:
+                same = now is not None and uia.ControlsAreSame(field, now)
+            except Exception:
+                same = False
+            if not same:
+                raise _BatchYield("[FOCUS_CHANGED] 输入框焦点变化，已停止后续输入。")
 
     had_prev = False
     prev_text = ""
@@ -301,18 +361,40 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         uia.SetClipboardText(text)
         seq_after_write = _clipboard_seq()
         if clear_all:
+            check_field()
             desktop.shortcut("ctrl+a")
             _sleep_interruptible(0.02)
+        check_field()
+        if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
+            raise _BatchYield("[CLIPBOARD_CHANGED] 剪贴板已变化，未粘贴。")
         desktop.shortcut("ctrl+v")
         _sleep_interruptible(0.05)
+        if verify:
+            # Compare in memory only. Never include field contents in batch diagnostics.
+            expected = text.replace("\r\n", "\n")
+            for attempt in range(3):
+                check_field()
+                actual = desktop._read_value(field)
+                if actual is None:
+                    if attempt:
+                        raise _BatchYield("[PASTE_UNVERIFIED] 无法确认替换结果，已停止后续输入。")
+                    break
+                if actual.replace("\r\n", "\n") == expected:
+                    status = ",verified"
+                    break
+                if attempt < 2:
+                    _sleep_interruptible(0.04)
+            else:
+                raise _BatchYield("[PASTE_MISMATCH] 读回内容与预期不符，未发 Enter。请检查输入框，勿重复粘贴。")
         if press_enter:
-            escape_guard.check()
+            check_field()
+            if clear_all and status != ",verified":
+                raise _BatchYield("[PASTE_UNVERIFIED] 无法读回替换结果，未发 Enter。请核对后再提交，勿重复粘贴。")
             desktop.shortcut("enter")
     finally:
         # 仅在剪贴板未被用户外部改写时才恢复原纯文本，避免覆盖用户刚复制的新内容
-        if had_prev and (seq_after_write == -1 or _clipboard_seq() == seq_after_write):
+        if had_prev and seq_after_write > 0 and _clipboard_seq() == seq_after_write:
             try:
-                time.sleep(0.02)
                 uia.SetClipboardText(prev_text)
             except Exception:
                 pass
@@ -320,7 +402,7 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     owner.record_step_current()
     if wait_after > 0:
         _sleep_interruptible(wait_after)
-    return f"paste(len={len(text)}{',enter' if press_enter else ''})"
+    return f"paste(len={len(text)}{status}{',enter' if press_enter else ''})"
 
 
 def _sleep_interruptible(seconds: float) -> None:
@@ -601,14 +683,13 @@ def _run_step(
         rev_raw = step.get("rev")
         rev_val = int(rev_raw) if rev_raw is not None and not isinstance(rev_raw, bool) else None
         optional = _as_bool(step.get("optional", False), "optional")
-        eff_window, _, _ = _resolve_step_scope(step, cfg)
-        el = get_cached_element(idx, window=eff_window, rev=rev_val)
+        dx = int(step.get("dx", 0))
+        dy = int(step.get("dy", 0))
+        el = get_cached_element(idx, window=bound, rev=rev_val, dx=dx, dy=dy)
         if not el:
             if optional:
                 return f"click_idx(#{idx}): skipped(not cached/stale)"
-            raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
-        dx = int(step.get("dx", 0))
-        dy = int(step.get("dy", 0))
+            raise _BatchYield(f"[STALE_INDEX] 无法确认 [#{idx}] rev={rev_val} 的当前目标，未操作。请先核对返回的窗口状态，使用新的编号与 rev。")
         click_step = {
             "loc": [int(el["x"]) + dx, int(el["y"]) + dy],
             "button": step.get("button", "left"),
@@ -774,7 +855,7 @@ def _run_step(
             if not el:
                 if optional:
                     return f"set_value(#{idx}): skipped(not cached/stale)"
-                raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
+                raise _BatchYield(f"[STALE_INDEX] 无法确认 [#{idx}] rev={rev_val} 的当前目标，未操作。请先核对返回的窗口状态，使用新的编号与 rev。")
             pt_x, pt_y = int(el["x"]), int(el["y"])
             hit = uia_action_by_point(pt_x, pt_y, action="set_value", value=val)
             if hit:
@@ -789,6 +870,7 @@ def _run_step(
                     owner,
                     {"loc": [pt_x, pt_y], "text": val, "clear": clear_on_paste, "press_enter": press_enter},
                     wait_after,
+                    hwnd=fg,
                 )
                 return f"set_value(#{idx}->paste,len={len(val)}{',enter' if press_enter else ''})"
             if optional:
@@ -834,6 +916,7 @@ def _run_step(
                             "press_enter": press_enter,
                         },
                         wait_after,
+                        hwnd=fg,
                     )
                     return f"set_value({target_text!r}->paste@{fhit['x']},{fhit['y']},len={len(val)}{',enter' if press_enter else ''})"
             if optional:
@@ -856,6 +939,7 @@ def _run_step(
                     owner,
                     {"loc": [px, py], "text": val, "clear": clear_on_paste, "press_enter": press_enter},
                     wait_after,
+                    hwnd=fg,
                 )
                 return f"set_value(({px},{py})->paste,len={len(val)}{',enter' if press_enter else ''})"
             if optional:
@@ -960,7 +1044,7 @@ def _run_step(
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
     if op == "paste":
-        return _paste_text(desktop, owner, step, wait_after)
+        return _paste_text(desktop, owner, step, wait_after, hwnd=fg)
 
     if op == "drag":
         return _fast_drag(desktop, owner, step, wait_after)
@@ -1162,7 +1246,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste, shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -1244,6 +1328,7 @@ def register(mcp, *, get_desktop, get_analytics):
         else:
             raise ValueError("请提供 steps 或 recipe（或使用 recipe_action='list'/'get'/'delete'）。")
 
+        _validate_input_steps(parsed_steps)
         stop_flag = _as_bool(stop_on_error, "stop_on_error")
         want_state = _as_bool(return_state, "return_state")
         use_settle = _as_bool(wait_settled, "wait_settled")
@@ -1391,7 +1476,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     state_window = "|".join(ew) if ew else None
                 state_txt, _hwnd, _reg = capture_window_state_text(
                     state_window,
-                    diff=True,
+                    diff=not (yielded_reason or "").startswith("[STALE_INDEX]"),
                     wait_settled=use_settle,
                     settle_timeout=settle_timeout,
                     update_cache=True,
