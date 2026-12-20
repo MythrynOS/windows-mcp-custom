@@ -695,6 +695,7 @@ def _grid_confirmation(hwnd, sheet, expected, before):
         request = {"op": "read_cells", "sheet": sheet, "cells": list(expected)}
         # One short-lived match can precede another clipboard update or recalculation.
         matched = None
+        extended = False
         while True:
             check()
             try:
@@ -713,6 +714,10 @@ def _grid_confirmation(hwnd, sheet, expected, before):
             check()
             if not pending and actual == matched:
                 return
+            if not pending and matched is None and not extended:
+                # 首次已成功读回匹配结果，动态宽限 0.8s 完成二次复核（防公式重算误报）
+                until = max(until, time.monotonic() + 0.8)
+                extended = True
             matched = None if pending else dict(actual)
             if time.monotonic() >= until:
                 if matched:
@@ -2200,12 +2205,19 @@ def register(mcp, *, get_desktop, get_analytics):
             base_scale = (desktop_state.screenshot_scale or 1.0)
             total_factor = round((1.0 / base_scale) * coord_factor, 6)
 
+            low_res_warn = (
+                f"\n[LOW_RES_PREVIEW] 当前图已缩小 {total_factor:g} 倍，仅作粗略布局参考，禁止用于文字/数字/颜色/排版验收；"
+                "验收细节请传局部 region 或 inline_max_bytes=0 查看高清原图。"
+                if total_factor > 2.0
+                else ""
+            )
             meta = (
                 f"\nOrigin=({origin_x},{origin_y}) "
                 f"Region={orig_w}x{orig_h} "
                 f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded_bytes)}B) "
                 f"Scale={total_factor} Screen=Origin+Pixel*({orig_w/out_size[0]:.6g},{orig_h/out_size[1]:.6g}) [this image only]"
                 + (f" Saved={saved_path}" if saved_path else "")
+                + low_res_warn
                 + f"\nFg={_foreground_title()!r}"
             )
             return [report + meta, Image(data=encoded_bytes, format=out_fmt)]

@@ -572,6 +572,28 @@ def capture_window_state_text(
     global _LAST_HWND, _REV_SEQ
     t0 = time.perf_counter()
     hwnd, title, _ = resolve_window_hwnd(window)
+    # 拦截最小化窗口，避免耗时遍历 UIA 树并吐出 (-32000,-32000) 不可点假坐标
+    try:
+        is_minimized = bool(ctypes.windll.user32.IsIconic(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        is_minimized = False
+    if is_minimized:
+        rev = _LAST_REVS.get(hwnd, 0)
+        if update_cache:
+            _REV_SEQ += 1
+            rev = _REV_SEQ
+            _LAST_HWND = hwnd
+            _LAST_SURFACE[hwnd] = 0
+            _LAST_REVS[hwnd] = rev
+            _LAST_ELEMENTS[hwnd] = {}
+        dt_ms = (time.perf_counter() - t0) * 1000
+        return (
+            f"Window={title!r} hwnd={hwnd} rev={rev} [MINIMIZED]\n"
+            "[MINIMIZED] 窗口已最小化（坐标不可点击），请先用 Batch ensure_window 或 switch 恢复到前台后再读取。\n"
+            f"Elapsed={dt_ms:.0f}ms Region=None",
+            hwnd,
+            None,
+        )
     region = get_window_capture_region(window)
     clamped_max = max(20, min(500, int(max_nodes)))
 
@@ -703,9 +725,16 @@ def register(mcp, *, get_desktop, get_analytics):
         )
         if len(encoded) > _DEFAULT_INLINE_MAX_BYTES:
             return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请缩小窗口或用局部 region)"
+        low_res_warn = (
+            f"\n[LOW_RES_PREVIEW] 当前图已缩小 {scale_factor:g} 倍，仅作粗略布局参考，禁止用于文字/数字/颜色/排版验收；"
+            "验收细节请传局部 region 或用 Batch(inline_max_bytes=0) 看高清原图。"
+            if scale_factor > 2.0
+            else ""
+        )
         meta = (
             f"\nOrigin=({region[0]},{region[1]}) "
             f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
             f"Scale={scale_factor} Screen=Origin+Pixel*({img.width/out_size[0]:.6g},{img.height/out_size[1]:.6g}) [this image only]"
+            + low_res_warn
         )
         return [text_out + meta, Image(data=encoded, format=out_fmt)]

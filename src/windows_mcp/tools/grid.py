@@ -240,13 +240,26 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
     focus = None
 
-    def guard():
+    def guard(*, settle: bool = False):
         check()
-        if worksheet(hwnd) != focus:
-            raise GridUnavailable("工作表焦点已变化。")
+        cur = worksheet(hwnd)
+        if cur == focus:
+            return
+        # 仅在纯只读校验阶段对瞬态重绘（cur 为 None）做极短容错；换到其他非空焦点仍立刻中止
+        if settle and cur is None:
+            grace_until = time.monotonic() + 0.25
+            while time.monotonic() < grace_until:
+                time.sleep(0.025)
+                check()
+                cur = worksheet(hwnd)
+                if cur == focus:
+                    return
+                if cur is not None:
+                    break
+        raise GridUnavailable("工作表焦点已变化。")
 
     def current():
-        guard()
+        guard(settle=not select)
         node = uia.GetFocusedControl()
         if node is None or node.ProcessId != pid:
             raise GridUnavailable("焦点不属于目标 Excel。")
@@ -284,7 +297,7 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
             raise GridUnavailable("无法确认起点处于选中状态。")
         targets = paste_targets(anchor, probe_rows, plane.RowCount - dr - 1, plane.ColumnCount - dc - 1)
     def visible(name):
-        guard()
+        guard(settle=not select)
         row, col = address(name)
         if not (0 <= row + dr < plane.RowCount and 0 <= col + dc < plane.ColumnCount):
             raise GridUnavailable(f"{name} 不在可见区域，请先定位。")
@@ -340,7 +353,7 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
             values[name] = raw
     active = read_anchor()
     _, _, end_dr, end_dc = _locate(active, sheet, P)
-    guard()
+    guard(settle=not select)
     if not select and (end_dr, end_dc) != (dr, dc):
         raise GridUnavailable("读取期间可见区域变化，请重新核对。")
     if probe_rows is not None:

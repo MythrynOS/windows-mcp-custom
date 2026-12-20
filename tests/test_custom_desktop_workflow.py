@@ -1399,3 +1399,76 @@ def test_grid_action_waits_for_transient_missing_worksheet(monkeypatch):
     monkeypatch.setattr(uia, "GetFocusedControl", lambda: cell)
     sheet, values = grid.grid_action({"op": "read_cells", "cells": ["A1"]}, 12, lambda: None, None)
     assert sheet == "Sheet1" and values == {"A1": "42"}
+
+
+def test_window_state_intercepts_minimized_window(monkeypatch):
+    from windows_mcp.tools import window_state as ws
+    monkeypatch.setattr(ws, "resolve_window_hwnd", lambda _: (1234, "Excel", (-32000, -32000, -31800, -31900)))
+    monkeypatch.setattr(ws.ctypes.windll.user32, "IsIconic", lambda _: 1)
+    monkeypatch.setattr(ws, "_extract_settled_tree", Mock(side_effect=AssertionError("最小化窗口不应遍历 UIA 树")))
+    text, hwnd, region = ws.capture_window_state_text("Excel", diff=False)
+    assert "[MINIMIZED]" in text and hwnd == 1234 and region is None
+    ws._LAST_ELEMENTS.pop(1234, None)
+    ws._LAST_REVS.pop(1234, None)
+
+
+def test_batch_warns_low_res_preview_when_scaled_above_2x(scene, run_batch, monkeypatch):
+    import io
+    from PIL import Image as PILImage
+    img = PILImage.new("RGB", (1920, 1080), (240, 240, 240))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    fake_ds = SimpleNamespace(
+        screenshot_original_size=SimpleNamespace(width=1920, height=1080),
+        screenshot_scale=1.0,
+    )
+    monkeypatch.setattr(batch, "capture_desktop_state", lambda *a, **k: {"screenshot_bytes": buf.getvalue(), "desktop_state": fake_ds})
+    monkeypatch.setattr(batch, "_image_origin", lambda _: (0, 0))
+    monkeypatch.setattr(batch, "_foreground_title", lambda: "Excel")
+    monkeypatch.setattr(batch, "_encode_image_bytes", lambda *a, **k: (b"abc", "jpeg", 5.0, (384, 216)))
+    res = run_batch(steps=[dict(op="wait", duration=0.0)], screenshot_after=True)
+    assert isinstance(res, list) and "[LOW_RES_PREVIEW]" in res[0]
+
+
+def test_grid_confirmation_extends_deadline_after_first_match(monkeypatch):
+    # 初始 1.2s 内仅完成首次匹配，延展 +0.8s 后第二次一致确认成功
+    t_vals = iter([10.0, 11.15, 11.16, 11.30, 11.40])
+    monkeypatch.setattr(batch, "time", SimpleNamespace(monotonic=lambda: next(t_vals, 11.45)))
+    monkeypatch.setattr(batch, "_sleep_interruptible", lambda _: None)
+    monkeypatch.setattr(batch, "grid_action", Mock(side_effect=[
+        ("Sheet1", {"A1": "100"}),
+        ("Sheet1", {"A1": "100"}),
+    ]))
+    confirm = batch._grid_confirmation(12, "Sheet1", {"A1": "100"}, {"A1": ""})
+    confirm(lambda: None)
+
+
+def test_grid_readonly_guard_tolerates_transient_none_redraw(monkeypatch):
+    from windows_mcp.tools import grid
+    from windows_mcp import uia
+    from windows_mcp.uia.enums import PatternId as P
+    import win32process
+
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda _: (1, 100))
+    # 首次进入拿到 55，读取中途短暂闪一次 None 再恢复 55
+    monkeypatch.setattr(grid, "worksheet", Mock(side_effect=[55, 55, None, 55, 55, 55, 55]))
+    val_pat = SimpleNamespace(Value="99")
+    item_pat = SimpleNamespace(Row=1, Column=1)
+    pane = SimpleNamespace(ClassName="ExcelGrid", AutomationId="Sheet1", GetParentControl=lambda: None)
+    grid_ctrl = SimpleNamespace(
+        ClassName="XLSpreadsheetGrid",
+        GetParentControl=lambda: SimpleNamespace(ClassName="", AutomationId="Sheet1", GetParentControl=lambda: pane),
+        GetPattern=lambda pid: SimpleNamespace(RowCount=10, ColumnCount=10, GetItem=lambda r, c: cell) if pid == P.GridPattern else None,
+    )
+    cell = SimpleNamespace(
+        ClassName="XLSpreadsheetCell",
+        Name="A1",
+        ProcessId=100,
+        IsOffscreen=False,
+        IsPassword=False,
+        GetParentControl=lambda: grid_ctrl,
+        GetPattern=lambda pid: item_pat if pid == P.GridItemPattern else (val_pat if pid == P.ValuePattern else None),
+    )
+    monkeypatch.setattr(uia, "GetFocusedControl", lambda: cell)
+    sheet, values = grid.grid_action({"op": "read_cells", "cells": ["A1"]}, 12, lambda: None, None)
+    assert sheet == "Sheet1" and values == {"A1": "99"}
