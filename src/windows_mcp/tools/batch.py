@@ -12,7 +12,7 @@
 - `click_text` 与 `wait_text` 采用“UIA 控件名优先 + Windows 自带离线中文 OCR 兜底”，
   抗窗口移动/缩放/弹窗改标题，大幅砍掉“截图→肉眼猜坐标→再点”的 LLM 往返。
 - 全流程内置零开销物理 `Esc` 急停（GetAsyncKeyState）：执行途中按下 Esc 立即松开按键并中止，
-  返回 `[ESC_ABORT]`；AI 自身发送 `esc` 快捷键时自动屏蔽 0.35s 避免误触发。
+  返回 `[ESC_ABORT]`；合成 Esc 释放时处理按键历史，保留实体急停。
 - `op` 同时兼容别名 `action`，减少 LLM 拼写失误导致的重试轮次。
 - `expect_window` 支持单个字符串、`"a|b"` 或字符串数组（如 `["微信", "Weixin"]`），
   解决部分软件弹窗改标题导致的误拦截，同时失焦立即中止防误点。
@@ -38,7 +38,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
-from windows_mcp.desktop.window_scope import menu_of, owned_by, surface_title
+from windows_mcp.desktop.window_scope import activation_target, menu_of, owned_by, surface_title
 from windows_mcp.desktop import independent_pointer as pointer_ops
 from windows_mcp.desktop.independent_pointer import _check_selection, _cooperating, click as _virtual_click
 from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, pending_cells, selection_bounds, validate_grid_step, worksheet
@@ -346,6 +346,38 @@ def _popup_index(step):
             and not step.get("dx") and not step.get("dy"))
 
 
+def _activate_document(desktop, owner, root, name, cfg, timeout):
+    """Switch explicitly. Never pass subsequent input through a modal transition."""
+    active = _foreground_root()
+    target = active if owned_by(root, active) else activation_target(root)
+    warning = input_warning(root) or (target != root and input_warning(target))
+    if warning:
+        raise _BatchYield(warning)
+    owner.checkpoint_current()
+    escape_guard.check()
+    if target != root and not owned_by(root, target):
+        raise _BatchYield("[FOCUS_CHANGED] 附属窗口已关闭，请刷新窗口状态。")
+    if active != target:
+        desktop.bring_window_to_top(target)
+    until = time.monotonic() + timeout
+    while True:
+        escape_guard.check()
+        owner.checkpoint_current()
+        current = _foreground_root()
+        if current == root and target == root:
+            return
+        if owned_by(root, current):
+            warning = input_warning(current)
+            if warning:
+                raise _BatchYield(warning)
+            owner.record_step_current()
+            cfg["default_window"] = name
+            raise _BatchYield("[OWNED_POPUP] 已定位所属弹窗，后续动作未执行。核对新状态后再用 click_idx(index,rev)。")
+        if time.monotonic() >= until:
+            raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口，未发送后续输入。")
+        _sleep_interruptible(0.02)
+
+
 def _step_guard(cfg, step, idx, owner):
     """Only the implicit window guard follows a verified owned surface."""
     expected = cfg.get("expect_window")
@@ -415,7 +447,10 @@ def _step_guard(cfg, step, idx, owner):
             hint = (f"已确认所属弹窗，核对后将步骤 window 设为 {title!r}。" if title
                     else "无标题附属窗口。先核对当前界面，用原窗口和最新 click_idx(index,rev) 单击已确认的 [inv] 按钮。不要用坐标或向未确认的弹窗粘贴。")
             return f"[FOCUS_CHANGED] 第 {idx} 步未执行。{hint}"
-        return input_warning(parent) or f"[FOCUS_CHANGED] 第 {idx} 步未执行，核对弹窗完整标题后用步骤 window 指定。"
+        return input_warning(parent) or (
+            f"[FOCUS_CHANGED] 第 {idx} 步未执行。目标不在前台或无法核验归属。"
+            "单独用 switch(name=原窗口完整标题) 并读回新状态，勿对未知前台使用裸 Click 或 Shortcut。"
+        )
     warning = input_warning(parent) or input_warning(fg)
     if warning:
         return warning
@@ -458,18 +493,12 @@ def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
         _check_selection(owner)
         if _foreground_root() != current:
             raise _BatchYield(f"[FOCUS_CHANGED] 已派发 {pos}/{len(seq)} 个键，前台再次变化。")
-        is_esc = chord.lower().split("+")[-1].strip() in ("esc", "escape")
-        if is_esc:
-            escape_guard.mark_ai_esc(0.35)
         try:
             desktop.shortcut(chord)
         except (ControlBlocked, EscapeAbortedError):
             raise
         except Exception as exc:
             raise _BatchYield(f"[ACTION_UNCERTAIN] 第 {pos+1}/{len(seq)} 个键可能已发出，核对结果，禁止重放。") from exc
-        finally:
-            if is_esc:
-                escape_guard.flush_after_ai_esc()
         if pos + 1 < len(seq):
             _sleep_interruptible(interval)
     if menu_sequence and "wait_after" not in step:
@@ -917,16 +946,7 @@ def _run_step(
             owner.checkpoint_current()
             if matches[0].get("iconic"):
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
-            if _foreground_root() != target_hwnd:
-                desktop.bring_window_to_top(target_hwnd)
-            deadline = time.monotonic() + min(1.0, timeout)
-            while time.monotonic() < deadline:
-                escape_guard.check()
-                if _foreground_root() == target_hwnd:
-                    break
-                time.sleep(0.025)
-            if _foreground_root() != target_hwnd:
-                raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
+            _activate_document(desktop, owner, target_hwnd, name, cfg, min(1.0, timeout))
             owner.record_step_current()
             cfg["default_window"] = cfg.get("default_window") or name
             if cfg.get("expect_window") is None:
@@ -1574,20 +1594,7 @@ def _run_step(
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
         switch_hwnd = resolve_window_hwnd(name)[0]
-        warning = input_warning(switch_hwnd)
-        if warning:
-            raise _BatchYield(warning)
-        if _foreground_root() != switch_hwnd:
-            desktop.bring_window_to_top(switch_hwnd)
-        # 轮询确认目标窗口进入前台（最多 0.5s），切完立刻进入下一步
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            escape_guard.check()
-            if _foreground_root() == switch_hwnd:
-                break
-            time.sleep(0.02)
-        if _foreground_root() != switch_hwnd:
-            raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
+        _activate_document(desktop, owner, switch_hwnd, name, cfg, 0.5)
         owner.record_step_current()
         if wait_after > 0:
             _sleep_interruptible(wait_after)
@@ -1971,7 +1978,7 @@ def register(mcp, *, get_desktop, get_analytics):
         # 配方失败或 yield 暂停时自动附带目标窗口最新 Diff，便于主模型当场接管
         need_state_text = (want_state or (bool(yielded_reason) and not (auto_shot and want_shot))
                            or (bool(loaded_recipe_name) and not succeeded)
-                           or (yielded_reason or "").startswith("[STALE_INDEX]"))
+                           or (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]")))
         state_block = ""
         t_state = 0.0
         state_t0 = time.perf_counter()
@@ -1983,7 +1990,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     state_window = "|".join(ew) if ew else None
                 state_txt, _hwnd, _reg = capture_window_state_text(
                     state_window,
-                    diff=not (yielded_reason or "").startswith("[STALE_INDEX]"),
+                    diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]")),
                     wait_settled=use_settle,
                     settle_timeout=settle_timeout,
                     update_cache=True,

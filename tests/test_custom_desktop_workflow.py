@@ -395,7 +395,7 @@ def test_only_physical_escape_preempts(cooperative, monkeypatch):
         key(0x1B, flags=0x10)
         assert not guard.pressed() and owner._suppress and not owner._blocking_hold()
         owner._queue.assert_not_called()
-        guard.mark_ai_esc()
+        guard.flush_after_ai_esc()
         key(0x1B)
         assert owner._fast_takeover and owner._blocking_hold() and guard.pressed()
         owner.input_ledger.block_new.assert_called_once()
@@ -1020,3 +1020,103 @@ def test_interval_and_modal_paste(scene,run_batch,monkeypatch):
     assert "click_idx(index,rev)" in result
     batch.uia.SetClipboardText.assert_not_called()
     scene.desktop.shortcut.assert_not_called()
+
+@pytest.mark.parametrize("key", ["esc", "escape", "shift+esc"])
+def test_injected_escape_does_not_poison_observations(monkeypatch,key):
+    import inspect
+    from windows_mcp.desktop import service, text_finder
+    guard = text_finder.EscapeGuard()
+    monkeypatch.setattr(text_finder,"escape_guard",guard)
+    monkeypatch.setattr(state,"escape_guard",guard)
+    monkeypatch.setattr(batch.activity,"request_aborted",lambda:None)
+    server=Mock()
+    server.tool.return_value = lambda fn:setattr(server,"observe",inspect.unwrap(fn))
+    state.register(server,get_desktop=lambda:None,get_analytics=lambda:None)
+    keys={"held":False,"recent":False}
+
+    def sample(vk):
+        assert vk == 27
+        bits = 0x8000 if keys["held"] else 0
+        if keys["recent"]:
+            bits |= 1
+            keys["recent"] = False
+        return bits
+
+    def send(vk,down):
+        if vk == 27:
+            keys["held"] = down
+            keys["recent"] |= down
+
+    def capture(*args,**kwargs):
+        guard.check()
+        return "read ok",12,None
+
+    guard._user32 = SimpleNamespace(GetAsyncKeyState=sample)
+    monkeypatch.setattr(service,"_send_shortcut_vk",send)
+    monkeypatch.setattr(service,"get_controller",lambda:Mock())
+    monkeypatch.setattr(service,"sleep",lambda _:None)
+    monkeypatch.setattr(state,"capture_window_state_text",capture)
+    service.Desktop.__new__(service.Desktop).shortcut(key)
+    assert not keys["recent"]
+    assert server.observe(window="App") == server.observe(window="App") == "read ok"
+    keys["held"]=True
+    assert "[ESC_ABORT]" in server.observe(window="App")
+    keys["held"]=False
+    assert guard.pressed()  # sticky in this request
+    assert server.observe(window="App") == "read ok"
+    keys["recent"]=True
+    assert guard.pressed()  # immediate physical tap, no ignore period
+
+
+def test_abort_is_local_and_nested_readback_cannot_reset_it(scene,monkeypatch):
+    from contextvars import Context
+    from windows_mcp.desktop import text_finder
+    guard=text_finder.EscapeGuard()
+    monkeypatch.setattr(state,"escape_guard",guard)
+    guard.abort()
+    assert not Context().run(guard.is_aborted)
+    with pytest.raises(text_finder.EscapeAbortedError):
+        state.capture_window_state_text("doc")
+    assert guard.is_aborted()
+
+
+@pytest.mark.parametrize("op",["switch","ensure_window"])
+def test_background_modal_needs_explicit_switch_and_new_rev(scene,run_batch,monkeypatch,op):
+    scene.fg.return_value=91
+    monkeypatch.setattr(batch,"find_matching_windows",lambda _:[{"hwnd":12,"title":"doc"}])
+    monkeypatch.setattr(batch,"activation_target",lambda root:21)
+    for module in (state,batch):
+        monkeypatch.setattr(module,"owned_by",lambda r,h:(r,h)==(12,21))
+    assert "[BACKGROUND]" in state.capture_window_state_text("doc")[0]
+    blocked = run_batch(window="doc",steps=[dict(op="click_idx",index=0,rev=2)])
+    assert "switch" in blocked
+    scene.desktop.bring_window_to_top.assert_not_called()
+    scene.desktop.bring_window_to_top.side_effect=lambda hwnd:setattr(scene.fg,"return_value",hwnd)
+    result=run_batch(window="doc",steps=[dict(op=op,name="doc"),dict(op="shortcut",keys="enter")],
+                     stop_on_error=False)
+    assert "[OWNED_POPUP]" in result and "rev=" in result
+    scene.desktop.bring_window_to_top.assert_called_once_with(21)
+    scene.desktop.shortcut.assert_not_called()
+    assert state._LAST_SURFACE[12] == 21
+    batch._fast_click.assert_not_called()
+
+
+def test_replaced_popup_prevents_activation(scene,monkeypatch):
+    scene.fg.return_value=91
+    monkeypatch.setattr(batch,"activation_target",lambda _:21)
+    monkeypatch.setattr(batch,"owned_by",lambda *_:False)
+    with pytest.raises(batch._BatchYield,match="FOCUS_CHANGED"):
+        batch._run_step(scene.desktop,Mock(),dict(op="switch",name="doc"))
+    scene.desktop.bring_window_to_top.assert_not_called()
+
+@pytest.mark.parametrize("last,enabled,expected", [(12,22,21),(22,22,21),(21,22,21),(12,33,12),(12,12,12)])
+def test_activation_target_follows_modal_not_tip(monkeypatch,last,enabled,expected):
+    import ctypes
+    from windows_mcp.desktop import window_scope as scope
+    g = scope.win32gui
+    monkeypatch.setattr(ctypes,"WinDLL",lambda _:SimpleNamespace(GetLastActivePopup=Mock(return_value=last)))
+    monkeypatch.setattr(g,"IsWindowEnabled",lambda h:h!=12)
+    monkeypatch.setattr(g,"GetWindowLong",lambda h,_:0x08000000 if h==22 else 0)
+    monkeypatch.setattr(g,"GetWindow",lambda h,cmd:enabled if cmd==6 else {22:21,21:12,33:12}.get(h,0))
+    monkeypatch.setattr(scope,"owned_by",lambda root,h:root==12 and h in (21,22))
+    assert scope.activation_target(12)==expected

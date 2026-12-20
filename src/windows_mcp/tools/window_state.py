@@ -25,7 +25,7 @@ from PIL import ImageGrab
 from windows_mcp import uia
 from windows_mcp.desktop.text_finder import escape_guard
 from windows_mcp.desktop.window_access import input_warning
-from windows_mcp.desktop.window_scope import popup_hit
+from windows_mcp.desktop.window_scope import owned_by, popup_hit
 from windows_mcp.desktop.window_identity import application, matches_application
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
@@ -618,6 +618,14 @@ def capture_window_state_text(
         for e in list(elements.values())[:120]:
             lines.append(e["desc"])
 
+    if update_cache:
+        front = _LAST_SURFACE[hwnd]
+        if not front:
+            lines.append("[FOCUS_CHANGED] 读取期间前台变化，重新定位后再操作。")
+        elif front != hwnd and owned_by(hwnd, front):
+            lines.append("[OWNED_POPUP] 所属弹窗在前台，核对后使用最新 click_idx(index,rev)。")
+        elif front != hwnd:
+            lines.append("[BACKGROUND] 仅观察。下一步单独用 switch(name=完整标题) 和 return_state=true，核对新 rev，勿直接按键。")
     dt_ms = (time.perf_counter() - t0) * 1000
     settle_tag = f" Settled={settle_status}" if settle_status else ""
     warning = input_warning(hwnd)
@@ -651,6 +659,10 @@ def register(mcp, *, get_desktop, get_analytics):
         ctx: Context = None,
     ):
         global _LAST_HWND
+        # Only the standalone tool starts a new request. Batch snapshot
+        # helpers must never clear a stop received during the batch.
+        if escape_guard.reset():
+            return "[ESC_ABORT] 检测到实体 Esc 急停，本次读取已停止。"
         use_diff = _as_bool(diff, "diff")
         want_text = _as_bool(include_text, "include_text")
         want_shot = _as_bool(include_screenshot, "include_screenshot")

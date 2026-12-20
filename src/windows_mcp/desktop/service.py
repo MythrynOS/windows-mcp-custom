@@ -1590,6 +1590,10 @@ class Desktop:
             _send_shortcut_vk(vks[-1], True)
             sleep(0.02)
             _send_shortcut_vk(vks[-1], False)
+            if vks[-1] == 0x1B:
+                # Standalone Shortcut and Batch use this same key-up path.
+                from windows_mcp.desktop.text_finder import escape_guard
+                escape_guard.flush_after_ai_esc()
             sleep(0.02)
         except Exception as error:
             failure = error

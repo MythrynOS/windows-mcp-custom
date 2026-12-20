@@ -2,7 +2,7 @@
 
 设计原则（个人私有增强模块，零新依赖、零改动上游 pyproject.toml / uv.lock）：
 - 协作模式使用实体 Esc 钩子，未协调的调用继续用 user32.GetAsyncKeyState(VK_ESCAPE)。
-  Batch 自身发送包含 esc 的快捷键时会自动屏蔽 0.35s，避免自触发误中止。
+  合成 Esc 在释放时消费历史标记，实体 Esc 保持请求内急停。
 - 文字定位优先扫当前前台窗口 UIA 树（~10-50ms），找不到自动退回常驻 PowerShell WinRT
   离线中文 OCR 引擎（Windows.Media.Ocr，按需懒启动，约 50-150ms/次）。
 - 支持子串精确词盒定位：如一行同时有 "删除   取消"，定位 "删除" 时只会取对应字词中心点，
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import atexit
+from contextvars import ContextVar
 import ctypes
 import json
 import logging
@@ -41,58 +42,43 @@ class EscapeAbortedError(RuntimeError):
 
 
 class EscapeGuard:
-    """零常驻开销的物理 Esc 急停检测器（批次内粘性取消，防止中途漏检或后续阶段被吞）。"""
+    """Latch a stop for this request only. UIA calls copy the request context."""
 
     def __init__(self) -> None:
         self._user32 = ctypes.windll.user32
-        self._ignore_until = 0.0
-        self._aborted = False
+        self._aborted = ContextVar("windows_mcp_esc_aborted", default=False)
 
     def reset(self) -> bool:
-        """在 Batch 开始时调用：清掉历史状态与粘性取消；若此刻正按住 Esc 则返回 True。"""
-        self._ignore_until = 0.0
-        self._aborted = False
+        """Start a new top-level call, never reset from inside a running batch."""
         physical = activity.request_aborted()
-        if physical is not None:
-            self._aborted = physical
-            return physical
-        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        if state & 0x8000:
-            self._aborted = True
-            return True
-        return False
+        if physical is None:
+            # The low bit may be from a previous request; held Esc still stops.
+            physical = bool(self._user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
+        self._aborted.set(physical)
+        return physical
 
     def abort(self) -> None:
-        self._aborted = True
+        self._aborted.set(True)
 
     def is_aborted(self) -> bool:
-        return self._aborted
-
-    def mark_ai_esc(self, duration: float = 0.25) -> None:
-        """AI 主动发送 Esc 快捷键时调用，避免把自身合成按键误判为用户急停。"""
-        self._ignore_until = time.monotonic() + max(0.05, duration)
+        return self._aborted.get()
 
     def flush_after_ai_esc(self) -> None:
-        """AI 发送完 Esc 快捷键后读一次清掉低位标志。"""
-        self._user32.GetAsyncKeyState(_VK_ESCAPE)
+        """Consume injected key history at key-up, without a timed blind spot."""
+        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
+        physical = activity.request_aborted()
+        if physical or (physical is None and state & 0x8000):
+            self.abort()
 
     def pressed(self) -> bool:
-        """返回本批次是否已急停或自上次检查以来检测到按下物理 Esc。"""
-        if self._aborted:
+        if self.is_aborted():
             return True
         physical = activity.request_aborted()
-        if physical is not None:
-            self._aborted = physical
-            return physical
-        if time.monotonic() < self._ignore_until:
-            # 屏蔽窗内仍消耗掉低位标志，防止窗结束后误报
-            self._user32.GetAsyncKeyState(_VK_ESCAPE)
-            return False
-        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        if state & 0x8001:
-            self._aborted = True
-            return True
-        return False
+        if physical is None:
+            physical = bool(self._user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8001)
+        if physical:
+            self.abort()
+        return physical
 
     def check(self) -> None:
         if self.pressed():

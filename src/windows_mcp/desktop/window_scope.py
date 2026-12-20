@@ -73,3 +73,32 @@ def popup_hit(root, active, x, y):
         return surface, pid
     except Exception:
         return None
+
+
+def activation_target(root):
+    """Choose the last active owned modal only when a disabled root cannot activate."""
+    try:
+        if win32gui.IsWindowEnabled(root):
+            return root
+        import ctypes
+        from ctypes import wintypes
+
+        last = ctypes.WinDLL("user32").GetLastActivePopup
+        last.argtypes = [wintypes.HWND]
+        last.restype = wintypes.HWND
+        # GW_ENABLEDPOPUP may be a non-activating tip above the actual
+        # modal. Walk back to the enabled dialog blocking its owner.
+        for child in (last(root), win32gui.GetWindow(root, 6)):
+            for _ in range(8):
+                if not child or child == root:
+                    break
+                parent = win32gui.GetWindow(child, win32con.GW_OWNER)
+                if not parent:
+                    break
+                if (not win32gui.IsWindowEnabled(parent) and owned_by(root, child)
+                        and not win32gui.GetWindowLong(child, win32con.GWL_EXSTYLE) & 0x08000000):
+                    return child
+                child = parent
+    except Exception:
+        pass
+    return root
