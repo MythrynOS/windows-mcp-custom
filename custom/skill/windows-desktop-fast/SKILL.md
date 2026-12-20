@@ -18,7 +18,7 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 - 在同一窗口内把确定的快捷键写成一组，例如 {"op":"shortcut","keys":["ctrl+home","shift+end","ctrl+b"]}。每个元素是一个组合键，最多 16 个。只在已知菜单路径连续使用。新文档、提交、覆盖、陌生菜单前先停下来读界面。
 - [BACKGROUND] 或目标不在前台时，先单独调用 Batch，绑定原窗口完整标题，steps 只传 switch(name=完整标题)，return_state=true。若返回 [OWNED_POPUP]，已定位弹窗，核对最新 rev 和按钮再操作。不要向未核实的前台使用裸 Click 或 Shortcut。
 - 遇无标题附属窗口，先核对弹窗内容和操作权限。若最新状态显示目标按钮 [inv]，用原窗口标题和单步 click_idx(index,rev)，填入实际编号和最新版本。不带偏移，不猜编号。操作后读回。不能自动接受许可、覆盖文件或确认未知弹窗。
-- Alt 菜单键默认留出加载时间，必要时给 shortcut 加 interval=0.15（秒）。按键已派发不代表操作已生效。菜单仍展开时先核对界面。单项受阻先继续其他独立步骤，保存前确认完整路径，不能为减少调用而跳过交付项。
+- Alt 菜单键默认间隔 0.15 秒，需等菜单稳定，慢应用可用 interval=0.25。颜色面板和浮动工具栏先用局部图核对选中项，再确认并核对关闭，勿紧接下一组 Alt。按键已派发不代表操作已生效。菜单仍展开时先核对界面。单项受阻先继续其他独立步骤，保存前确认完整路径，不能为减少调用而跳过交付项。
 - 系统会核对菜单归属。已知对话框可保留外层 window，在步骤里另写精确标题，例如 {"op":"shortcut","window":"另存为","keys":"alt+n"}。未识别时先查 WindowState，单独绑定已确认的弹窗，完成后回原窗口。不要为消除报错而关闭校验。
 - ensure_window 可用 name、title 或已绑定的 window。shortcut 接受 shortcut 或 keys。缺失的行尾仅在确认可清空时用 pad_rows=true 补空。遇 [VIRTUAL_UNSUPPORTED] 查看新控件树改用具名操作或快捷键，未知结果禁止补点。
 
@@ -27,6 +27,7 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 - 只在目标工作表和可覆盖范围已确认后录入。示例为 {"window":"实际工作簿标题","progress":"录入并核对金额","steps":[{"op":"paste_grid","sheet":"Sheet1","start":"A1","rows":[["单价","数量","金额"],[12,3,"=A2*B2"]]},{"op":"read_cells","sheet":"Sheet1","cells":["C2"]}]}。仅运行用户授权的公式。display 仅核对显示值，sample 仅抽查，公式只检查结果变化。遇 GRID_UNVERIFIED 先读回，只补缺项，勿整块重贴。
 - select_cell(cell,sheet) 可选可见单格或矩形（如 A1:D1），横纵合计最多扩选 32 步，核对后再应用格式。read_cells 每次核对 1–16 格界面值。切表用 shortcut 的 ctrl+pageup 或 ctrl+pagedown，紧接带目标 sheet 的 read_cells 验证，可在同批执行。地址或工作表不符时会停止后续输入。离屏、合并单元格或格式颜色用定位后局部核验。
 - 图表等对象被选中时，先用带 sheet 的 read_cells 读取可见区域，不要直接发按键恢复。读取不会切回单元格。写入前必须确认单元格选区，优先传 sheet 和 start。连续粘贴只有两次显示读回一致才继续。出现 [CLIPBOARD_CHANGED] 先核对焦点与内容。
+- 移动图表或其他对象优先使用布局控件。必须剪切时，先核实选中对象和目标位置，在同一批内用 Ctrl+X、可靠定位、Ctrl+V，勿猜坐标。遇 CLIPBOARD_UNVERIFIED 或 CLIPBOARD_CHANGED 先检查原对象与目标，不再剪切。粘贴后核对对象已在目标位置，缺失时禁止保存或关闭。
 - 图表应避开已有数据。要求颜色、小数位、布局时，用清晰局部图逐项核对，不能凭快捷键或缩略图认定成功。未验证项在结果中单列。
 - 完成前根据原始数据复算。用户要求保存时核对完整路径，按要求重开复验。模型推算、读值、公式和样式证据应区分。
 

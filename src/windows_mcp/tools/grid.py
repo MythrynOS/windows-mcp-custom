@@ -238,9 +238,7 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
             raise GridUnavailable("缺少扩选操作。")
     targets = ([cell] if cell else []) if select else step.get("cells", [])
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-    focus = worksheet(hwnd)
-    if not focus:
-        raise GridUnavailable("需要 Excel 工作表焦点。")
+    focus = None
 
     def guard():
         check()
@@ -261,10 +259,15 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
             node = _visible_anchor(focus, pid, expected, guard)
         return node
 
-    # Poll only the read-only precondition during a page change, never a sent action.
-    deadline = time.monotonic() + (0.45 if expected else 0.1)
+    # Poll only the read-only precondition during a page/menu change, never a sent action.
+    # Also wait briefly for worksheet(hwnd) itself instead of failing at 0ms during focus recovery.
+    deadline = time.monotonic() + (0.65 if expected else 0.35)
     while True:
+        check()
         try:
+            focus = worksheet(hwnd)
+            if not focus:
+                raise GridUnavailable("需要 Excel 工作表焦点。")
             active = read_anchor()
             sheet, plane, dr, dc = _locate(active, expected, P)
             break

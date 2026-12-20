@@ -42,9 +42,19 @@ def menu_of(root, child):
         style = win32gui.GetWindowLong(child, win32con.GWL_STYLE)
         if cls == "#32770" or not style & win32con.WS_POPUP or style & win32con.WS_CAPTION:
             return False
+        # 复杂菜单、颜色选择器、浮动工具栏在 Office/WinUI/Qt 中可能表现为无标题弹出 Pane/List/Custom/DataGrid
+        if (win32gui.GetWindowText(child) or "").strip():
+            return False
         node = uia.ControlFromHandle(child)
-        return bool(node and node.ControlType in (uia.ControlType.MenuControl,
-                                                   uia.ControlType.ToolBarControl))
+        return bool(node and node.ControlType in (
+            uia.ControlType.MenuControl,
+            uia.ControlType.ToolBarControl,
+            uia.ControlType.PaneControl,
+            uia.ControlType.ListControl,
+            uia.ControlType.DataGridControl,
+            uia.ControlType.TableControl,
+            uia.ControlType.CustomControl,
+        ))
     except Exception:
         return False
 

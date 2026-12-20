@@ -404,7 +404,8 @@ def _step_guard(cfg, step, idx, owner):
             and cfg.get("last_shortcut") and owned_by(parent, fg)):
         # After a menu shortcut an owned window can survive briefly. Only wait
         # for it to close; never send Esc, refocus, or replay the shortcut.
-        for _ in range(6):
+        for _ in range(18):
+            escape_guard.check()
             owner.checkpoint_current()
             _check_selection(owner)
             _sleep_interruptible(0.025)
@@ -431,6 +432,9 @@ def _step_guard(cfg, step, idx, owner):
             return "[FOCUS_CHANGED] 尚未进入指定对话框，先读取窗口状态。"
     if parent == fg:
         return None
+    if (cfg.get("menu_confirmed") and step["op"] == "shortcut" and not child
+            and "alt" in _chords(step)[0].lower().split("+") and menu_of(parent, fg)):
+        return "[FOCUS_CHANGED] 上一菜单确认后仍处于前台，未打开下一菜单，请先核对当前选项。"
     allowed = False
     if child and child != root:
         # Explicit full dialog title. A similarly named sibling still fails.
@@ -458,53 +462,97 @@ def _step_guard(cfg, step, idx, owner):
     return None
 
 
-def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
-    seq = _chords(step)
-    _charge_op(cfg, len(seq) - 1)
+def _sequence_target(owner, step, cfg, dest, fg, pos, total, settle):
+    """Wait for a stable authorized menu *before* sending the next key."""
     root = cfg.get("default_window")
-    # Ribbon / menu navigation is asynchronous, unlike ordinary text chords.
-    menu_sequence = any("alt" in k.lower().split("+") for k in seq)
-    interval = _parse_wait(step.get("interval"), 0.085 if menu_sequence else 0.025)
-    for pos, chord in enumerate(seq):
+    follow = (pos and root and not cfg.get("explicit_expect")
+              and step.get("window", root) == root)
+    prefix = f"[FOCUS_CHANGED] 已派发 {pos}/{total} 个键，"
+    previous = None
+    for _ in range(12):
         escape_guard.check()
         owner.checkpoint_current()
         _check_selection(owner)
         current = _foreground_root()
         if not current and pos:
-            for _ in range(4):
-                owner.checkpoint_current()
-                _sleep_interruptible(0.015)
-                current = _foreground_root()
-                if current:
-                    break
-        if not pos:
-            allowed = current == fg
-        else:
-            allowed = current == dest or (
-                root and not cfg.get("explicit_expect") and step.get("window", root) == root
-                and menu_of(dest, current)
-            )
-        if not allowed:
-            raise _BatchYield(f"[FOCUS_CHANGED] 已派发 {pos}/{len(seq)} 个键，核对前台后只补余下按键。")
+            previous = None
+            _sleep_interruptible(0.025)
+            continue
+        if not current or not (current == (dest if pos else fg)
+                               or (follow and menu_of(dest, current))):
+            raise _BatchYield(prefix + "核对前台后只补余下按键。")
         if pos and (warning := input_warning(current)):
             raise _BatchYield(warning)
+        if settle and current != previous:
+            previous = current
+            _sleep_interruptible(0.04)
+            continue
         escape_guard.check()
         owner.checkpoint_current()
         _check_selection(owner)
-        if _foreground_root() != current:
-            raise _BatchYield(f"[FOCUS_CHANGED] 已派发 {pos}/{len(seq)} 个键，前台再次变化。")
+        observed = _foreground_root()
+        if observed == current:
+            return current
+        if not settle or (observed and observed != dest and not (follow and menu_of(dest, observed))):
+            raise _BatchYield(prefix + "前台再次变化。")
+        previous = None
+    raise _BatchYield(prefix + "菜单尚未稳定，未发送下一键。")
+
+
+def _clipboard_after_transfer(owner, hwnd, before):
+    """Observe only a sequence number. Do not read copied files, pictures or text."""
+    previous = None
+    for _ in range(14):
+        _sleep_interruptible(0.05)
+        escape_guard.check()
+        owner.checkpoint_current()
+        _check_selection(owner)
+        if _foreground_root() != hwnd:
+            raise _BatchYield("[FOCUS_CHANGED] 复制或剪切已发出，窗口已变化，请核对，勿重放。")
+        current = _clipboard_seq()
+        if before > 0 and current > 0 and current != before and previous == current:
+            return current
+        previous = current
+    return None
+
+
+def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
+    seq = _chords(step)
+    _charge_op(cfg, len(seq) - 1)
+    menu_sequence = any("alt" in k.lower().split("+") for k in seq)
+    page_keys = {"ctrl+pageup", "ctrl+pagedown", "ctrl+pgup", "ctrl+pgdn", "ctrl+tab", "ctrl+shift+tab"}
+    interval = _parse_wait(step.get("interval"), 0.15 if menu_sequence else 0.025)
+    for pos, chord in enumerate(seq):
+        key = chord.lower().replace(" ", "").replace("control+", "ctrl+")
+        current = _sequence_target(owner, step, cfg, dest, fg, pos, len(seq), bool(pos and menu_sequence))
+        if key == "ctrl+v" and "transfer_seq" in cfg:
+            expected = cfg["transfer_seq"]
+            if not expected or _clipboard_seq() != expected:
+                raise _BatchYield("[CLIPBOARD_CHANGED] 复制或剪切后剪贴板未就绪或已变化。未发粘贴，请先核对原对象，勿重复剪切。")
+        transfer = key in ("ctrl+x", "ctrl+c")
+        if transfer:
+            before = _clipboard_seq()
         try:
             desktop.shortcut(chord)
         except (ControlBlocked, EscapeAbortedError):
             raise
         except Exception as exc:
             raise _BatchYield(f"[ACTION_UNCERTAIN] 第 {pos+1}/{len(seq)} 个键可能已发出，核对结果，禁止重放。") from exc
+        if key == "ctrl+v":
+            # 本次复制/剪切已完成粘贴派发，清理旧序号避免后续合法操作被过期状态误拦
+            cfg.pop("transfer_seq", None)
+        if transfer:
+            cfg["transfer_seq"] = _clipboard_after_transfer(owner, current, before)
+            if cfg["transfer_seq"] is None:
+                raise _BatchYield("[CLIPBOARD_UNVERIFIED] 复制或剪切已派发，未确认剪贴板更新，核对原对象，勿重复剪切。")
+        pause = 0.35 if key == "ctrl+v" else 0.18 if key in page_keys else 0
         if pos + 1 < len(seq):
-            _sleep_interruptible(interval)
-    if menu_sequence and "wait_after" not in step:
-        wait_after = max(wait_after, 0.10)
+            _sleep_interruptible(interval if "interval" in step else max(interval, pause))
+        elif "wait_after" not in step:
+            wait_after = max(wait_after, pause, 0.2 if menu_sequence else 0)
     if wait_after:
         _sleep_interruptible(wait_after)
+    cfg["menu_confirmed"] = menu_sequence and key in ("enter", "return")
     return f"shortcut({', '.join(seq)})"
 
 
@@ -773,11 +821,11 @@ def _paste_text(
         if confirm_grid is not None:
             confirm_grid(lambda: check_target(settling=True))
         else:
-            _sleep_interruptible(0.15)
+            _sleep_interruptible(0.28)
         if verify:
             # Compare in memory only. Never include field contents in batch diagnostics.
             expected = text.replace("\r\n", "\n")
-            for attempt in range(3):
+            for attempt in range(4):
                 check_field()
                 actual = desktop._read_value(field)
                 if actual is None:
@@ -787,8 +835,8 @@ def _paste_text(
                 if actual.replace("\r\n", "\n") == expected:
                     status = ",verified"
                     break
-                if attempt < 2:
-                    _sleep_interruptible(0.04)
+                if attempt < 3:
+                    _sleep_interruptible(0.06)
             else:
                 raise _BatchYield("[PASTE_MISMATCH] 读回内容与预期不符，未发 Enter。请检查输入框，勿重复粘贴。")
         if press_enter:
@@ -909,6 +957,7 @@ def _run_nested_steps(
                     raise _BatchYield(f"{err} ({label})")
                 raise RuntimeError(f"{label}: {err}")
         summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
+        ctx_cfg["last_shortcut"] = sub["op"] == "shortcut"
         results.append(summary)
     return results
 
@@ -923,6 +972,7 @@ def _run_step(
 ) -> str:
     cfg = ctx_cfg if ctx_cfg is not None else {}
     op = step["op"]
+    cfg.pop("menu_confirmed", None)
     wait_after = _parse_wait(step.get("wait_after"), _DEFAULT_WAIT_AFTER)
     escape_guard.check()
     _charge_op(cfg, 1)
@@ -1521,9 +1571,24 @@ def _run_step(
             return f"select_cell({sheet!r},{step['cell']})"
 
     if op == "paste_grid":
+        if cfg.get("transfer_seq") is not None:
+            raise _BatchYield("[CLIPBOARD_PENDING] 前一步复制或剪切的对象尚未粘贴，为防止图表/对象丢失未覆盖剪贴板。")
         rows = step.get("rows")
         text = grid_text(rows)
         focus = worksheet(fg) if bound else None
+        if bound and not focus:
+            # 仅在瞬态失去工作表焦点时动态等待恢复（避免切页/关菜单后 0ms 秒抛 GRID_FOCUS）
+            wait_deadline = time.monotonic() + 0.6
+            while True:
+                escape_guard.check()
+                owner.checkpoint_current()
+                _check_selection(owner)
+                if _foreground_root() != fg:
+                    raise _BatchYield("[FOCUS_CHANGED] 粘贴前窗口已变化，未发送。")
+                focus = worksheet(fg)
+                if focus or time.monotonic() >= wait_deadline:
+                    break
+                _sleep_interruptible(0.03)
         if not focus:
             raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口并选中起始单元格，请退出编辑状态。")
         def preflight():
@@ -1554,6 +1619,8 @@ def _run_step(
                 f"formula_results_changed={formulas})")
 
     if op == "paste":
+        if cfg.get("transfer_seq") is not None:
+            raise _BatchYield("[CLIPBOARD_PENDING] 前一步复制或剪切的对象尚未粘贴，为防止图表/对象丢失未覆盖剪贴板。")
         return _paste_text(desktop, owner, step, wait_after, hwnd=fg)
 
     if op == "drag":

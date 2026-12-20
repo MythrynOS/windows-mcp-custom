@@ -1009,7 +1009,7 @@ def test_menu_can_settle_without_replay(scene,run_batch,monkeypatch):
     result = run_batch(window="Doc",steps=[dict(op="shortcut",keys=["alt+f","b"]),dict(op="shortcut",keys="tab")])
     assert result.startswith("Batch 完成"),result
     assert scene.desktop.shortcut.call_args_list == [call("alt+f"),call("b"),call("tab")]
-    batch._sleep_interruptible.assert_any_call(0.085)
+    batch._sleep_interruptible.assert_any_call(0.15)
 
 
 def test_interval_and_modal_paste(scene,run_batch,monkeypatch):
@@ -1272,3 +1272,130 @@ def test_esc_during_second_check_does_not_replay_or_continue(scene, monkeypatch)
     with pytest.raises(batch.EscapeAbortedError):
         batch._run_step(scene.desktop, Mock(), dict(op="paste_grid", window="doc", rows=[[1]]))
     scene.desktop.shortcut.assert_called_once_with("ctrl+v")
+
+
+@pytest.mark.parametrize("other", [13, 0, 44])
+def test_menu_changes_during_last_check(scene, monkeypatch, other):
+    # Parent and child both belong to the bound document. 44 is unrelated.
+    monkeypatch.setattr(batch, "menu_of", lambda root, child: (root, child) == (12, 13))
+    scene.fg.side_effect = [12, 12, other, 13, 13, 13]
+    args = (Mock(), {}, {"default_window": "doc"}, 12, 12, 2, 3, True)
+    if other == 44:
+        with pytest.raises(batch._BatchYield, match="FOCUS_CHANGED.*2/3"):
+            batch._sequence_target(*args)
+    else:
+        assert batch._sequence_target(*args) == 13
+    scene.desktop.shortcut.assert_not_called()
+
+
+def test_never_send_into_flapping_menus(scene, monkeypatch):
+    monkeypatch.setattr(batch, "menu_of", lambda root, child: (root, child) == (12, 13))
+    scene.fg.side_effect = [12, 13] * 6
+    with pytest.raises(batch._BatchYield, match="菜单尚未稳定"):
+        batch._sequence_target(Mock(), {}, {"default_window": "doc"}, 12, 12, 2, 3, True)
+    scene.desktop.shortcut.assert_not_called()
+
+
+def test_menu_does_not_swallow_the_next_alt_sequence(scene, run_batch, monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd": 12}])
+    monkeypatch.setattr(batch, "menu_of", lambda root, child: (root, child) == (12, 13))
+    monkeypatch.setattr(batch, "owned_by", lambda root, child: (root, child) == (12, 13))
+    scene.desktop.shortcut.side_effect = lambda _: setattr(scene.fg, "return_value", 13)
+    result = run_batch(window="doc", steps=[dict(op="shortcut", keys=["alt+h", "enter"]),
+                                             dict(op="shortcut", keys=["alt+f", "c"])])
+    assert "FOCUS_CHANGED" in result
+    assert scene.desktop.shortcut.call_args_list == [call("alt+h"), call("enter")]
+
+
+@pytest.mark.parametrize("copy", ["ctrl+c", "ctrl+x"])
+def test_transfer_waits_for_stable_clipboard_then_pastes_once(scene, run_batch, copy):
+    batch._clipboard_seq.side_effect = [10, 10, 11, 12, 12, 12]
+    result = run_batch(steps=[dict(op="shortcut", keys=copy),
+                              dict(op="shortcut", keys=["ctrl+pagedown", "ctrl+v"])])
+    assert result.startswith("Batch 完成"), result
+    assert scene.desktop.shortcut.call_args_list == [call(copy), call("ctrl+pagedown"), call("ctrl+v")]
+    batch._sleep_interruptible.assert_any_call(0.18)
+    batch._sleep_interruptible.assert_any_call(0.35)
+
+
+@pytest.mark.parametrize("seq, reason", [
+    ([10, 12, 12, 13], "CLIPBOARD_CHANGED"),
+    ([10] * 15, "CLIPBOARD_UNVERIFIED"),
+    ([0] * 15, "CLIPBOARD_UNVERIFIED"),
+])
+def test_invalid_transfer_stops_even_permissive_batches(scene, run_batch, seq, reason):
+    batch._clipboard_seq.side_effect = seq
+    result = run_batch(steps=[dict(op="shortcut", keys="ctrl+x"), dict(op="shortcut", keys="ctrl+v"),
+                              dict(op="shortcut", keys="ctrl+s")], stop_on_error=False)
+    assert reason in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+x")
+
+
+def test_transfer_esc_after_cut_never_pastes(scene, run_batch):
+    batch._sleep_interruptible.side_effect = batch.EscapeAbortedError("stop")
+    result = run_batch(steps=[dict(op="shortcut", keys=["ctrl+x", "ctrl+v"])])
+    assert "ESC_ABORT" in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+x")
+
+
+def test_menu_of_accepts_untitled_popup_pane_and_rejects_titled_popup(monkeypatch):
+    from windows_mcp.desktop import window_scope as ws
+    from windows_mcp import uia
+    gw = ws.win32gui
+    monkeypatch.setattr(gw, "IsWindowVisible", lambda _: True)
+    monkeypatch.setattr(gw, "IsWindowEnabled", lambda _: True)
+    monkeypatch.setattr(gw, "GetWindow", lambda h, _: 12 if h in (13, 14) else 0)
+    monkeypatch.setattr(gw, "GetClassName", lambda _: "NetUIHWND")
+    monkeypatch.setattr(gw, "GetWindowLong", lambda *_: ws.win32con.WS_POPUP)
+    monkeypatch.setattr(gw, "GetWindowText", lambda h: "" if h == 13 else "另存为")
+    monkeypatch.setattr(ws.win32process, "GetWindowThreadProcessId", lambda _: (3, 7))
+    monkeypatch.setattr(uia, "ControlFromHandle", lambda _: SimpleNamespace(ControlType=uia.ControlType.PaneControl))
+    assert ws.menu_of(12, 13)
+    assert not ws.menu_of(12, 14)
+
+
+def test_paste_blocked_while_cut_transfer_pending(scene, run_batch):
+    batch._clipboard_seq.side_effect = [10, 11, 11, 11]
+    result = run_batch(steps=[dict(op="shortcut", keys="ctrl+x"),
+                              dict(op="paste", text="overwrite")])
+    assert "CLIPBOARD_PENDING" in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+x")
+
+
+def test_paste_grid_waits_for_transient_missing_worksheet_focus(scene, run_batch, monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd": 12}])
+    monkeypatch.setattr(batch, "worksheet", Mock(side_effect=[None, None, 99, 99, 99, 99]))
+    monkeypatch.setattr(batch, "grid_action", lambda *a, **k: ("Sheet1", {"A1": "1"}, {"A1": ""}))
+    monkeypatch.setattr(batch, "_paste_text", lambda *a, **k: None)
+    result = run_batch(window="doc", steps=[dict(op="paste_grid", rows=[["1"]])])
+    assert result.startswith("Batch 完成"), result
+
+
+def test_grid_action_waits_for_transient_missing_worksheet(monkeypatch):
+    from windows_mcp.tools import grid
+    from windows_mcp import uia
+    from windows_mcp.uia.enums import PatternId as P
+    import win32process
+
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda _: (1, 100))
+    monkeypatch.setattr(grid, "worksheet", Mock(side_effect=[None, None, 55, 55, 55, 55, 55]))
+    val_pat = SimpleNamespace(Value="42")
+    item_pat = SimpleNamespace(Row=1, Column=1)
+    pane = SimpleNamespace(ClassName="ExcelGrid", AutomationId="Sheet1", GetParentControl=lambda: None)
+    grid_ctrl = SimpleNamespace(
+        ClassName="XLSpreadsheetGrid",
+        GetParentControl=lambda: SimpleNamespace(ClassName="", AutomationId="Sheet1", GetParentControl=lambda: pane),
+        GetPattern=lambda pid: SimpleNamespace(RowCount=10, ColumnCount=10, GetItem=lambda r, c: cell) if pid == P.GridPattern else None,
+    )
+    cell = SimpleNamespace(
+        ClassName="XLSpreadsheetCell",
+        Name="A1",
+        ProcessId=100,
+        IsOffscreen=False,
+        IsPassword=False,
+        GetParentControl=lambda: grid_ctrl,
+        GetPattern=lambda pid: item_pat if pid == P.GridItemPattern else (val_pat if pid == P.ValuePattern else None),
+    )
+    monkeypatch.setattr(uia, "GetFocusedControl", lambda: cell)
+    sheet, values = grid.grid_action({"op": "read_cells", "cells": ["A1"]}, 12, lambda: None, None)
+    assert sheet == "Sheet1" and values == {"A1": "42"}
