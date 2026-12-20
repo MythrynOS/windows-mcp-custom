@@ -1,3 +1,11 @@
+# Windows-MCP Custom security
+
+This independent edition is maintained by [hufeiy](https://github.com/hufeiy). Report issues in custom code privately to the maintainer. Avoid sharing credentials, logs containing private data, or screenshots of sensitive applications. Use GitHub private vulnerability reporting if enabled.
+
+The exported profiles allow real desktop input. They restrict directly registered tools but cannot sandbox an AI that can interact with a desktop. The speed preset disables additional control coordination. Prefer standard privileges. Only enable elevation for a trusted client, project and working directory. Do not expose the desktop server to the network.
+
+The following policy is preserved for upstream components. References to the upstream project or its contacts apply to that project.
+
 # Security Policy
 
 ## Overview

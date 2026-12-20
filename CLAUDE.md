@@ -1,3 +1,7 @@
+[Windows-MCP Custom · 最新安装包 / Latest ZIP](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip) · [使用说明 / Guide](README.md) · [Credits](NOTICE.md)
+
+See [AGENTS.md](AGENTS.md) for this edition. The reference below describes the upstream base. Custom also registers Batch and WindowState.
+
 # CLAUDE.md
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.

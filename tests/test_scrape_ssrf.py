@@ -186,6 +186,8 @@ def test_safe_get_ignores_dns_that_changes_after_validation(monkeypatch) -> None
     connect that re-resolves the hostname lands on TEST-NET-3 and fails; a
     connect pinned to the validated address reaches the server.
     """
+    # This local fixture must reach its own loopback server even on proxy-managed hosts.
+    monkeypatch.setenv("no_proxy", "rebind.example,127.0.0.1,localhost")
     seen_hosts: list[str] = []
 
     def record_host(request: BaseHTTPRequestHandler) -> None:

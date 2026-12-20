@@ -172,3 +172,10 @@ node_modules
 experiment
 .harness
 .pi
+
+# Machine-specific exported configs and distribution files
+/client-config*/
+/local-admin/
+/local-standard/
+/Windows-MCP-Custom.zip
+/SHA256SUMS.txt

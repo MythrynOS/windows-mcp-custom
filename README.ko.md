@@ -1,3 +1,7 @@
+[Windows-MCP Custom · 最新安装包 / Latest ZIP](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip) · [使用说明 / Guide](README.md) · [Credits](NOTICE.md)
+
+> The following is the original upstream guide. For this edition, use the ZIP above.
+
 <div align="center">
   <h1>🪟 Windows-MCP</h1>
 

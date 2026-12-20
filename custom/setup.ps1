@@ -8,6 +8,7 @@
     - 默认合并更新 Antigravity 的 ~/.gemini/config/mcp_config.json（UTF-8 无 BOM），并保留其他 MCP 服务及原文件备份。
 .EXAMPLE
     .\custom\setup.ps1
+    .\custom\setup.ps1 -ExportClients .\local-admin -AdminDesktop -GsudoPath C:\Tools\gsudo.exe
     .\custom\setup.ps1 -PrintSnippets
     .\custom\setup.ps1 -SkipWriteConfig
 #>
@@ -17,12 +18,19 @@ param(
     [switch]$SkipSkill,
     [switch]$PrintSnippets,
     [string]$AntigravityConfigPath = (Join-Path $HOME ".gemini\config\mcp_config.json"),
-    [string]$AntigravitySkillDir = (Join-Path $HOME ".gemini\config\skills\windows-desktop-fast")
+    [string]$AntigravitySkillDir = (Join-Path $HOME ".gemini\config\skills\windows-desktop-fast"),
+    [string]$ExportClients,
+    [switch]$AdminDesktop,
+    [string]$GsudoPath
 )
 
 $ErrorActionPreference = "Stop"
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+if (($AdminDesktop -or $GsudoPath) -and -not $ExportClients) {
+    throw "请指定 -ExportClients 导出目录，管理员模式不直接改写客户端。"
+}
+if ($ExportClients -and $PrintSnippets) { throw "请分开使用 -PrintSnippets 和 -ExportClients。" }
 $CustomDir = $PSScriptRoot
 $RepoRoot = Split-Path -Parent $CustomDir
 $SettingsPath = Join-Path $CustomDir "settings.json"
@@ -81,6 +89,11 @@ if (-not $SkipInstall) {
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
     throw "未找到可执行文件: $ExePath（请勿传 -SkipInstall 或先运行 uv sync --frozen --no-dev）"
+}
+
+if ($ExportClients) {
+    & (Join-Path $CustomDir 'export-clients.ps1') -OutputDir $ExportClients -AdminDesktop:$AdminDesktop -GsudoPath $GsudoPath
+    return
 }
 
 # 组装启动参数与非空环境变量

@@ -5,7 +5,7 @@
 - 默认开启增量 diff（diff=True）：对比上一次抓取结果，只返回新增/消失/变化的控件，
   多页面切换时大幅压缩 token，并一眼看清界面变化。
 - 缓存每个窗口最新控件的 [#idx] 索引映射，供 Batch 直接调用 click_idx / set_value。
-- include_screenshot=True 时自动只截目标窗口矩形，并自适应压到 <=9.2KB 直内联免 read_file。
+- include_screenshot=True 时自动只截目标窗口矩形，并自适应压到 <=8000B 直内联免 read_file。
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from PIL import ImageGrab
 
 from windows_mcp import uia
 from windows_mcp.desktop.text_finder import escape_guard
+from windows_mcp.desktop.window_access import input_warning
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
 
@@ -96,6 +97,23 @@ def _is_window_cloaked(hwnd: int) -> bool:
         return False
 
 
+def _best_matches(found, targets):
+    """Do not let a chat/document mentioning the app outrank its actual title."""
+    def rank(item):
+        title = item["title"].lower()
+        if title in targets:
+            return 0
+        if any(title.startswith(t + "_") for t in targets):
+            return 1
+        if any(title.startswith(t) for t in targets):
+            return 2
+        return 3
+    if not found:
+        return []
+    best = min(map(rank, found))
+    return [m for m in found if rank(m) == best]
+
+
 def find_matching_windows(window: str) -> list[dict[str, Any]]:
     """查找所有标题包含目标子串（支持 'a|b' 多别名）的真实可见顶层窗口（自动过滤 DWM cloaked 幽灵窗口）。"""
     user32 = ctypes.windll.user32
@@ -127,7 +145,7 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
 
     user32.EnumWindows(EnumWindowsProc(cb), 0)
     found.sort(key=lambda item: (0 if item["is_fg"] else 1, 0 if not item["iconic"] else 1))
-    return found
+    return _best_matches(found, targets)
 
 
 def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int, int, int, int] | None]:
@@ -142,6 +160,8 @@ def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int,
     found = find_matching_windows(window)
     if not found:
         raise RuntimeError(f"未找到标题包含 {window!r} 的可见窗口。")
+    if len(found) != 1:
+        raise RuntimeError(f"[WINDOW_AMBIGUOUS] {window!r} 匹配多个窗口，请指定更完整的标题。")
     top = found[0]
     return top["hwnd"], top["title"], top["rect"]
 
@@ -506,6 +526,9 @@ def capture_window_state_text(
 
     dt_ms = (time.perf_counter() - t0) * 1000
     settle_tag = f" Settled={settle_status}" if settle_status else ""
+    warning = input_warning(hwnd)
+    if warning:
+        lines.append(warning)
     lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
     return "\n".join(lines), hwnd, region
 
@@ -513,11 +536,7 @@ def capture_window_state_text(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="WindowState",
-        description=(
-            "按窗口获取精简 UIA 控件树（支持增量 diff、选中态 selected 与 wait_settled 异步稳定等待），"
-            "可选同时截该窗口局部自适应 <=9.2KB 内联图（免 read_file、免手算全屏 region）。"
-            "返回的 [#idx] 可直接在 Batch 的 click_idx / set_value 中按编号调用。"
-        ),
+        description='Read a window by title, with incremental controls, selected state, revisioned indices and optional inline screenshot. window, diff, wait_settled, include_screenshot, [#idx], rev, Batch.',
         annotations=ToolAnnotations(
             title="WindowState",
             readOnlyHint=True,
@@ -559,10 +578,13 @@ def register(mcp, *, get_desktop, get_analytics):
             dt_ms = (time.perf_counter() - t0) * 1000
             text_out = f"Window={title!r} hwnd={hwnd}\nElapsed={dt_ms:.0f}ms Region={region}"
 
+            warning = input_warning(hwnd)
+            if warning:
+                text_out += "\n" + warning
         if not want_shot or not region:
             return text_out
 
-        # 复用 Batch 的自适应 <=9.2KB 内联压缩器
+        # 复用 Batch 的自适应 <=8000B 内联压缩器
         from windows_mcp.tools.batch import _encode_image_bytes
 
         bbox = tuple(region)

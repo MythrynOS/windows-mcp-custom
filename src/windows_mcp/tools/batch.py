@@ -17,7 +17,7 @@
 - `expect_window` 支持单个字符串、`"a|b"` 或字符串数组（如 `["微信", "Weixin"]`），
   解决部分软件弹窗改标题导致的误拦截，同时失焦立即中止防误点。
 - `paste` 专治微信等自绘输入控件 `clear=True` 失效或输入法吞字问题（自动保存并恢复原剪贴板）。
-- `screenshot_after=True` 默认启用自适应 JPEG 内联压缩（`inline_max_bytes=9200`），
+- `screenshot_after=True` 默认启用自适应 JPEG 内联压缩（`inline_max_bytes=8000`），
   稳稳卡在 Antigravity 宿主 ~10 KB 图片内联阈值以下，避免图被落盘而多跑一轮 `read_file`！
   传 `inline_max_bytes=0` 或 `image_format="png"` 可关闭自适应压缩获取原图。
 - 返回精简元数据文本（不再输出冗长 Desktop/Window 占位信息），进一步节省 token。
@@ -41,6 +41,7 @@ from windows_mcp import uia
 from windows_mcp.desktop import control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
+from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
 from windows_mcp.desktop.text_finder import (
     EscapeAbortedError,
     escape_guard,
@@ -184,9 +185,15 @@ def _check_expect_window(
     if not patterns:
         return None
     actual = _foreground_title()
-    actual_low = actual.lower()
-    if any(p.lower() in actual_low for p in patterns):
-        return None
+    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    candidates = find_matching_windows("|".join(patterns))
+    if len(candidates) > 1:
+        return f"[WINDOW_AMBIGUOUS] 第 {step_index} 步前中止，请指定完整窗口标题。"
+    if candidates:
+        target = candidates[0]["hwnd"]
+        if target == fg:
+            return None
+        return input_warning(target) or f"[FOCUS_CHANGED] 第 {step_index} 步前中止，前台 HWND 与目标不符。"
     return (
         f"第 {step_index} 步前中止：前台窗口已变为 {actual!r}，"
         f"不包含预期的 {patterns!r}。"
@@ -385,8 +392,8 @@ def _resolve_step_scope(
             eff_hwnd, _, _ = resolve_window_hwnd(eff_window)
             if region_raw is None and eff_region is None:
                 eff_region = get_window_capture_region(eff_window)
-        except Exception:
-            eff_hwnd = None
+        except Exception as exc:
+            raise RuntimeError(f"无法绑定目标窗口 {eff_window!r}，拒绝回退前台。") from exc
     return eff_window, eff_hwnd, eff_region
 
 
@@ -427,6 +434,15 @@ def _run_step(
     escape_guard.check()
     _charge_op(cfg, 1)
 
+    if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
+              "paste", "type", "shortcut", "scroll", "drag", "move"}:
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        bound = step.get("window") or cfg.get("default_window")
+        dest = resolve_window_hwnd(bound)[0] if bound else fg
+        warning = input_warning(dest)
+        if warning or not fg or fg != dest:
+            raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
+
     if op == "ensure_window":
         name = str(step.get("name") or step.get("window") or "").strip()
         if not name:
@@ -440,6 +456,9 @@ def _run_step(
         if len(matches) == 1:
             target_hwnd = matches[0]["hwnd"]
             target_title = matches[0]["title"]
+            warning = input_warning(target_hwnd)
+            if warning:
+                raise _BatchYield(warning)
             owner.checkpoint_current()
             if matches[0].get("iconic"):
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
@@ -447,9 +466,11 @@ def _run_step(
             deadline = time.monotonic() + min(1.0, timeout)
             while time.monotonic() < deadline:
                 escape_guard.check()
-                if name.lower() in _foreground_title().lower():
+                if int(ctypes.windll.user32.GetForegroundWindow() or 0) == target_hwnd:
                     break
                 time.sleep(0.025)
+            if int(ctypes.windll.user32.GetForegroundWindow() or 0) != target_hwnd:
+                raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
             owner.record_step_current()
             cfg["default_window"] = cfg.get("default_window") or name
             if cfg.get("expect_window") is None:
@@ -463,7 +484,15 @@ def _run_step(
         while time.monotonic() < deadline:
             escape_guard.check()
             found = find_matching_windows(name)
+            if len(found) > 1:
+                raise _BatchYield("[WINDOW_AMBIGUOUS] 启动后发现多个候选。")
             if found:
+                warning = input_warning(found[0]["hwnd"])
+                if warning:
+                    raise _BatchYield(warning)
+                if int(ctypes.windll.user32.GetForegroundWindow() or 0) != found[0]["hwnd"]:
+                    _sleep_interruptible(0.08)
+                    continue
                 cfg["default_window"] = cfg.get("default_window") or name
                 if cfg.get("expect_window") is None:
                     cfg["expect_window"] = name
@@ -1009,14 +1038,20 @@ def _run_step(
         if not name:
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
+        switch_hwnd = resolve_window_hwnd(name)[0]
+        warning = input_warning(switch_hwnd)
+        if warning:
+            raise _BatchYield(warning)
         desktop.app(mode="switch", name=name)
         # 轮询确认目标窗口进入前台（最多 0.5s），切完立刻进入下一步
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             escape_guard.check()
-            if name.lower() in _foreground_title().lower():
+            if int(ctypes.windll.user32.GetForegroundWindow() or 0) == switch_hwnd:
                 break
             time.sleep(0.02)
+        if int(ctypes.windll.user32.GetForegroundWindow() or 0) != switch_hwnd:
+            raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
         owner.record_step_current()
         if wait_after > 0:
             _sleep_interruptible(wait_after)
@@ -1127,16 +1162,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description=(
-            "单次 MCP 调用按顺序执行多步桌面操作（`op` 兼容别名 `action`）："
-            "基础 click/click_idx/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch；"
-            "UIA 原生直调 invoke_text（含 SelectionItemPattern 侧边栏/Tab 直切）/expand_text/set_value；"
-            "有界流程控制 if_text/while_not_text（支持 safe_margin_bottom 底部安全边距，嵌套<=2，循环<=20，全程 Esc 急停）。"
-            "传 `window` 可自动绑定窗口及弹窗矩形、默认失焦中止并缩小定位范围。"
-            "设 `return_state=True`（可配 `wait_settled=True`）可在同一次返回里直接带回最新增量 Diff 和 [#idx]，免多跑一轮 WindowState。"
-            "支持可随时覆盖的本地配方：`save_recipe`（成功自动保存/覆盖，version+1）、`recipe` + `recipe_vars`（{{var}} 替换；失败自动附带最新 Diff 便于接管修复）以及 `recipe_action`（list/get/delete）。"
-            "收到 `[ESC_ABORT]` 必须立刻停止并告知用户，不要自动重试。"
-        ),
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste, shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -1248,6 +1274,31 @@ def register(mcp, *, get_desktop, get_analytics):
         # 清理历史 Esc 低位状态与粘性取消标志；如当前正按住 Esc 则直接退出控制
         if escape_guard.reset():
             return "[ESC_ABORT] 检测到你正按住 Esc，已中止本次屏幕控制 (0/0 步)。"
+
+        privileged_ops = {"reviewed_pointer", "pointer_begin", "pointer_send", "pointer_end"}
+        if any(s["op"] in privileged_ops for s in parsed_steps):
+            if (len(parsed_steps) != 1 or recipe or save_recipe or recipe_vars
+                    or expect_window is not None or want_shot or want_state or save_path):
+                raise ValueError("管理员窗口操作仅支持独立、非配方请求。")
+            step = parsed_steps[0]
+            op = step["op"]
+            if op == "pointer_end" and set(step) == {"op"}:
+                return session_request(op, None)
+            keys = {"op", "hwnd"} if op == "pointer_begin" else {"op", "hwnd", "points"}
+            if op == "pointer_end" or not win_bind or set(step) != keys or type(step.get("hwnd")) is not int:
+                raise ValueError("请检查 window、hwnd 和操作参数。")
+            hwnd, title, _ = resolve_window_hwnd(win_bind)
+            if title != win_bind or hwnd != step["hwnd"]:
+                return "[TARGET_CHANGED] 标题或 HWND 不符，未操作。"
+            owner.checkpoint_current()
+            if escape_guard.pressed():
+                return "[ESC_ABORT] 用户急停。"
+            try:
+                if op == "reviewed_pointer":
+                    return request_pointer(hwnd, step["points"])
+                return session_request(op, hwnd, step.get("points"))
+            except Exception as exc:
+                return f"[REVIEW_FAILED] {exc}。检查现场，禁止自动重试。"
 
         for idx, step in enumerate(parsed_steps, start=1):
             try:

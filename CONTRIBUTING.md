@@ -1,3 +1,5 @@
+For this independent edition, target the custom branch of hufeiy/windows-mcp-custom. The following upstream guidance is provided for reference.
+
 # Contributing to Windows-MCP
 
 Thank you for your interest in contributing to Windows-MCP! We welcome contributions from the community to help make this project better. This document provides guidelines and instructions for contributing.

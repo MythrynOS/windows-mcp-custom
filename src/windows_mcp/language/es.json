@@ -20,6 +20,9 @@
         "App": {
           "description": "Abre, inicia o ejecuta aplicaciones y administra ventanas. Palabras clave: open, start, launch, program, application, window, foreground, focus, resize, abrir, iniciar, ejecutar, programa, aplicación, ventana, primer plano, foco, cambiar tamaño. Cuatro modos: 'launch' (abre una aplicación por su nombre en el menú Inicio), 'launch_executable' (ejecuta estrictamente una ruta de ejecutable con argv separado y cwd opcional), 'resize' (ajusta una ventana indicada por nombre o la ventana activa) y 'switch' (pone el foco en una ventana concreta). Prefiere la ejecución en segundo plano cuando se admita. Si se sabe que iniciar una aplicación toma el foco o interrumpe al usuario, obtén permiso primero, reutilizando la autorización existente. La directiva relajada no restringe los modos de inicio; esta indicación no es una aprobación aplicada por el servidor."
         },
+        "Batch": {
+          "description": "Ejecuta pasos de escritorio en orden. Vincula el título, comprueba los cambios y detente en [ESC_ABORT]. El control elevado del ratón requiere autorización explícita. window, steps=[{\"op\":\"click\",\"loc\":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste, shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end."
+        },
         "Click": {
           "description": "Hace clic con el mouse en las coordenadas indicadas [x, y] o pasando el label/id de un elemento de la UI. Admite tipos de botón: 'left' para seleccionar/activar, 'right' para menús contextuales, 'middle'. Admite clics: 0=solo mantener el puntero encima (sin clic), 1=clic simple (seleccionar/dar el foco), 2=doble clic (abrir/activar). Proporciona loc o label."
         },
@@ -84,6 +87,9 @@
         },
         "WaitFor": {
           "description": "Espera hasta que se cumpla una condición de la UI, sondeando el árbol de accesibilidad de Windows dentro de la herramienta para evitar llamadas repetidas a Snapshot. Condiciones: text_exists, active_window, element_exists, element_enabled, focused_element. Proporciona text o window_name, o ambos, según la condición. Establece use_dom=True para el texto del DOM del explorador."
+        },
+        "WindowState": {
+          "description": "Lee una ventana por título, incluidos cambios, selección, índices con revisión y una captura opcional. window, diff, wait_settled, include_screenshot, [#idx], rev, Batch."
         }
       }
     }

@@ -1,0 +1,17 @@
+# Windows-MCP Custom · 安装与更新
+
+**首选下载 [Windows-MCP-Custom.zip](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip)**。这是 hufeiy 维护的增强版，基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)（Jeomon George，MIT）。[最新 Release](https://github.com/hufeiy/windows-mcp-custom/releases/latest) 包含 SHA256SUMS.txt。
+
+- 用户要求安装或更新本仓库时，选择最新正式 Release 的上述同名资产。私有仓库需要已获访问权限的账号，可用已登录的 GitHub CLI 在一个新目录中下载。
+- 若用户已经提供了解压后的发布包，直接检查本地的 VERSION、README.md、LICENSE.md 和 Install.cmd。开发本地源码时使用当前工作树。
+- GitHub 自动生成的源码归档、`main`、上游 PyPI 包和上游清单与增强版发布包用途不同。遇到权限错误请说明情况，避免无提示地换成别的项目。
+
+```powershell
+gh release download -R hufeiy/windows-mcp-custom -p Windows-MCP-Custom.zip -p SHA256SUMS.txt
+$expected = ((Get-Content -LiteralPath .\SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath .\Windows-MCP-Custom.zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
+```
+
+在新的稳定目录解压。确认用户需要安装后，运行 `Install.cmd --no-pause`，按 README.md 合并选定客户端的配置。保留其他 MCP、用户授权开关及已有工具限制。不要将用户密钥、会话内容或本机路径写进仓库。管理员模式需用户单独选择。不得替用户确认系统授权。
+
+连接后验证 `tools/list` 有 `WindowState` 和 `Batch`，再只读检查目标窗口。看到 `[ESC_ABORT]` 立即停手。切换窗口后重新观察。操作细节见 [SKILL.md](custom/skill/windows-desktop-fast/SKILL.md)。

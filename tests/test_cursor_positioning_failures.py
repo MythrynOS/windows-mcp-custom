@@ -132,7 +132,10 @@ def test_drag_releases_button_after_native_positioning_failure(
         desktop.drag([100, 200], from_loc=[10, 20], duration=0.1)
 
     assert position.call_count == 2
-    assert event.call_count == 2
-    assert event.call_args_list[0].args[0] & core.MouseEventFlag.LeftDown
-    assert event.call_args_list[1].args[0] & core.MouseEventFlag.LeftUp
+    # The Windows 11 drag path sends a hover before pressing the button.
+    flags = [call.args[0] for call in event.call_args_list]
+    assert len(flags) == 3
+    assert flags[0] & core.MouseEventFlag.Move
+    mask = core.MouseEventFlag.LeftDown | core.MouseEventFlag.LeftUp
+    assert [flag & mask for flag in flags] == [0, core.MouseEventFlag.LeftDown, core.MouseEventFlag.LeftUp]
     assert owner.input_ledger.pending() == ()

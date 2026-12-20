@@ -4,7 +4,7 @@ description: >-
   当需要通过 windows-mcp 操作 Windows 原生桌面软件时按需激活：直接在当前对话使用
   WindowState（窗口绑定+增量 UI 树 Diff+[#idx] 索引）、Batch 批量动作（含 UIA 原生直调、
   if_text/while_not_text 轻量控制流、window 自动绑定矩形）、click_text/wait_text 离线文字定位、
-  Esc 急停与自适应 <=9.2KB 内联 JPEG 截图（免额外 read_file）。
+  Esc 急停与自适应 默认上限 8000B 内联 JPEG 截图（免额外 read_file）。
 ---
 
 # Windows 桌面极速操作规范
@@ -67,3 +67,13 @@ description: >-
 ## 4. 安全急停（Esc）与隐私
 - 用户在执行过程中按下物理 **`Esc`** 会立即中止操作并返回 **`[ESC_ABORT]`**。**一旦看到 `[ESC_ABORT]`，必须立刻停手并向用户汇报，严禁自动重试或继续操作屏幕。**
 - 涉及发消息、删除、提交等操作，必须先核对目标窗口/收件人标题正确；结束后清理含隐私内容的临时截图文件（如使用了 `save_path`）。
+
+## 高权限窗口
+
+先用 WindowState 核对完整标题、hwnd 与截图。窗口重名、[ACCESS_UNKNOWN] 或控件缺失时，禁止盲点、最小化其他窗口或关闭焦点检查。普通窗口继续用原有工具。遇到 [UIPI] 时，只有用户已经明确要求控制该管理员窗口才可发起授权。不要提升整个宿主权限或代点系统 / 本机授权框。
+
+用户要求连续操作时，保持同一个 MCP 连接。以下每项是单独一次 Batch 的 steps，开始和发送须传 window=完整标题，12345 替换为刚读取的 hwnd。不要用配方、其他步骤、screenshot_after 或 return_state 混用。
+1. [{"op":"pointer_begin","hwnd":12345}]。仅一次，用户核对本机弹窗。收到 [SESSION_READY] 后再读 WindowState 截图。
+2. [{"op":"pointer_send","hwnd":12345,"points":[[x,y],[x1,y1,x2,y2]]}]。替换为实测物理屏幕坐标。每批 1 到 4 组左击或左键拖拽。根据每次截图自动继续发后续批次，不必逐步向用户确认。收到 [INPUT_SENT] 仅表示已派发，随后读 WindowState 或截图核对结果。普通 Click 和 Drag 不走此通道。
+3. [{"op":"pointer_end"}]。任务一结束就关闭，不需要传 window。上限 20 分钟或 128 批。失焦、窗口移位、切换到独立弹窗、Esc、超时、MCP 断开会终止会话。出错或拒绝后停手，不重放，不自动重新申请。不能输入文字、触发外部命令或控制其他窗口。
+只做一批时也可用 [{"op":"reviewed_pointer","hwnd":12345,"points":[[x,y]]}]，指定完整标题，由用户确认该批坐标。
