@@ -38,7 +38,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
-from windows_mcp.desktop import control_overlay
+from windows_mcp.desktop import control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.text_finder import (
@@ -57,6 +57,7 @@ from windows_mcp.tools._snapshot_helpers import (
     capture_desktop_state,
 )
 from windows_mcp.tools.window_state import (
+    capture_window_state_text,
     get_cached_element,
     get_window_capture_region,
     resolve_window_hwnd,
@@ -437,7 +438,7 @@ def _run_step(
             owner.record_step_current()
             if wait_after > 0:
                 _sleep_interruptible(wait_after)
-            return f"invoke_text({query!r},uia_invoke)"
+            return f"invoke_text({query!r},{hit['source']})"
         if fallback_click:
             fhit = find_text(
                 query,
@@ -663,14 +664,27 @@ def _run_step(
         check_first = _as_bool(step.get("check_first", True), "check_first")
         optional = _as_bool(step.get("optional", False), "optional")
         wait_between = _parse_wait(step.get("wait_between"), 0.08)
+        safe_margin_bottom = max(0, int(step.get("safe_margin_bottom", 0)))
+        margin_scroll_wheels = max(1, min(10, int(step.get("margin_scroll_wheels", 3))))
         _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+
+        def _maybe_margin_scroll(hit_item: dict[str, Any]) -> str:
+            if safe_margin_bottom <= 0:
+                return ""
+            bottom_edge = eff_region[3] if eff_region else uia.GetVirtualScreenRect()[3]
+            if int(hit_item["y"]) > bottom_edge - safe_margin_bottom:
+                desktop.scroll(loc=None, type="vertical", direction="down", wheel_times=margin_scroll_wheels)
+                _sleep_interruptible(0.06)
+                return f",margin_scroll({margin_scroll_wheels})"
+            return ""
 
         for i in range(1, max_iters + 1):
             escape_guard.check()
             if check_first or i > 1:
                 hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=0.0)
                 if hit:
-                    return f"while_not_text({query!r}: found@{hit['x']},{hit['y']} after {i-1} iters)"
+                    extra = _maybe_margin_scroll(hit)
+                    return f"while_not_text({query!r}: found@{hit['x']},{hit['y']} after {i-1} iters{extra})"
             _run_nested_steps(desktop, owner, body_steps, cfg, depth, f"while_not_text#{i}")
             if wait_between > 0:
                 _sleep_interruptible(wait_between)
@@ -678,7 +692,8 @@ def _run_step(
         # 循环结束后再复检一次，避免最后一步恰好把目标翻出来却误报超时
         hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=0.0)
         if hit:
-            return f"while_not_text({query!r}: found@{hit['x']},{hit['y']} after {max_iters} iters)"
+            extra = _maybe_margin_scroll(hit)
+            return f"while_not_text({query!r}: found@{hit['x']},{hit['y']} after {max_iters} iters{extra})"
         if optional:
             return f"while_not_text({query!r}): not found after {max_iters} iters (optional)"
         raise RuntimeError(f"while_not_text({query!r}) 达最大轮数 {max_iters} 仍未出现。")
@@ -885,13 +900,12 @@ def register(mcp, *, get_desktop, get_analytics):
         description=(
             "单次 MCP 调用按顺序执行多步桌面操作（`op` 兼容别名 `action`）："
             "基础 click/click_idx/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch；"
-            "UIA 原生直调 invoke_text/expand_text/set_value（优先 1ms Pattern 直调，不支持自动回落 click_text/paste）；"
-            "有界流程控制 if_text/while_not_text（嵌套<=2，循环<=20，全程受物理 Esc 急停）。"
-            "传 `window`（如 `'设置'` 或 `'微信|Weixin'`）可自动绑定窗口及弹窗矩形截图、默认失焦中止并缩小定位范围。"
-            "`click_idx` 与 `set_value(index=...)` 可直接消费 `WindowState` 返回的 `[#idx]`。"
-            "执行途中用户按下物理 Esc 会立即急停并返回 `[ESC_ABORT]`，收到后应立刻停止并告知用户，不要自动重试。"
-            "输入中文到自绘控件优先用 `op:'paste'`（自动恢复原剪贴板）。"
-            "设 `screenshot_after=True` 可带回自适应 <=9.2KB 内联图，无需再调 `read_file`。"
+            "UIA 原生直调 invoke_text（含 SelectionItemPattern 侧边栏/Tab 直切）/expand_text/set_value；"
+            "有界流程控制 if_text/while_not_text（支持 safe_margin_bottom 底部安全边距，嵌套<=2，循环<=20，全程 Esc 急停）。"
+            "传 `window` 可自动绑定窗口及弹窗矩形、默认失焦中止并缩小定位范围。"
+            "设 `return_state=True`（可配 `wait_settled=True`）可在同一次返回里直接带回最新增量 Diff 和 [#idx]，免多跑一轮 WindowState。"
+            "支持可随时覆盖的本地配方：`save_recipe`（成功自动保存/覆盖，version+1）、`recipe` + `recipe_vars`（{{var}} 替换；失败自动附带最新 Diff 便于接管修复）以及 `recipe_action`（list/get/delete）。"
+            "收到 `[ESC_ABORT]` 必须立刻停止并告知用户，不要自动重试。"
         ),
         annotations=ToolAnnotations(
             title="Batch",
@@ -903,10 +917,13 @@ def register(mcp, *, get_desktop, get_analytics):
     )
     @with_analytics(get_analytics(), "Batch-Tool", run_sync_in_thread=False)
     def batch_tool(
-        steps: list[dict[str, Any]] | str,
+        steps: list[dict[str, Any]] | str | None = None,
         expect_window: str | list[str] | None = None,
         window: str | None = None,
         stop_on_error: bool | str = True,
+        return_state: bool | str = False,
+        wait_settled: bool | str = False,
+        settle_timeout: float = 1.5,
         screenshot_after: bool | str = False,
         region: list[int] | str | None = None,
         display: list[int] | str | None = None,
@@ -915,10 +932,65 @@ def register(mcp, *, get_desktop, get_analytics):
         jpeg_quality: int = 75,
         max_width: int | None = None,
         inline_max_bytes: int = _DEFAULT_INLINE_MAX_BYTES,
+        recipe: str | None = None,
+        recipe_vars: dict[str, Any] | str | None = None,
+        save_recipe: str | None = None,
+        recipe_description: str | None = None,
+        recipe_action: str | None = None,
         ctx: Context = None,
     ):
-        parsed_steps = _parse_steps(steps)
+        # 轻量配方管理模式（list / get / delete）
+        if recipe_action:
+            ract = recipe_action.strip().lower()
+            if ract == "list":
+                items = recipe_store.list_recipes()
+                if not items:
+                    return f"当前没有已保存的配方（目录: {recipe_store.get_recipe_dir()}）。"
+                lines = [f"配方列表 ({len(items)} 项, 目录: {recipe_store.get_recipe_dir()}):"]
+                for it in items:
+                    lines.append(
+                        f"- {it['name']} v{it['version']} ({it['steps']} 步, window={it['window']!r}, "
+                        f"ok={it['success_count']}, fail={it['fail_count']}) {it['description']}"
+                    )
+                return "\n".join(lines)
+            if ract == "get":
+                if not recipe:
+                    raise ValueError("recipe_action='get' 需要传入 recipe 名称。")
+                return json.dumps(recipe_store.load_recipe(recipe), ensure_ascii=False, indent=2)
+            if ract == "delete":
+                if not recipe:
+                    raise ValueError("recipe_action='delete' 需要传入 recipe 名称。")
+                removed = recipe_store.delete_recipe(recipe)
+                return f"已删除配方 {recipe!r}。" if removed else f"未找到配方 {recipe!r}。"
+            raise ValueError(f"不支持的 recipe_action={recipe_action!r}，可选: list/get/delete。")
+
+        # 加载配方或解析直接传入的 steps
+        loaded_recipe_name: str | None = None
+        raw_steps_template: list[dict[str, Any]] | None = None
+        if recipe and steps is None:
+            rec = recipe_store.load_recipe(recipe)
+            loaded_recipe_name = rec["name"]
+            if window is None and rec.get("window"):
+                window = str(rec["window"])
+            vars_dict: dict[str, Any] | None = None
+            if recipe_vars is not None:
+                vars_dict = json.loads(recipe_vars) if isinstance(recipe_vars, str) else dict(recipe_vars)
+            raw_steps_template = rec["steps"]
+            parsed_steps = _parse_steps(recipe_store.apply_recipe_vars(rec["steps"], vars_dict))
+        elif steps is not None:
+            raw_parsed = _parse_steps(steps)
+            raw_steps_template = raw_parsed
+            if recipe_vars is not None:
+                vars_dict = json.loads(recipe_vars) if isinstance(recipe_vars, str) else dict(recipe_vars)
+                parsed_steps = _parse_steps(recipe_store.apply_recipe_vars(raw_parsed, vars_dict))
+            else:
+                parsed_steps = raw_parsed
+        else:
+            raise ValueError("请提供 steps 或 recipe（或使用 recipe_action='list'/'get'/'delete'）。")
+
         stop_flag = _as_bool(stop_on_error, "stop_on_error")
+        want_state = _as_bool(return_state, "return_state")
+        use_settle = _as_bool(wait_settled, "wait_settled")
         want_shot = _as_bool(screenshot_after, "screenshot_after")
         parsed_region = _as_region(region) if region is not None else None
         parsed_display = _as_int_list(display, "display") if display is not None else None
@@ -936,6 +1008,7 @@ def register(mcp, *, get_desktop, get_analytics):
         started = time.perf_counter()
         done_summaries: list[str] = []
         aborted_reason: str | None = None
+        esc_aborted = False
 
         # 清理历史 Esc 低位状态；如当前正按住 Esc 则直接退出控制
         if escape_guard.reset():
@@ -946,6 +1019,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 escape_guard.check()
             except EscapeAbortedError as exc:
                 aborted_reason = str(exc)
+                esc_aborted = True
                 break
             owner.checkpoint_current()
             if step["op"] != "switch":
@@ -959,6 +1033,7 @@ def register(mcp, *, get_desktop, get_analytics):
             except EscapeAbortedError as exc:
                 done_summaries.append(f"{idx}. ABORTED(esc)")
                 aborted_reason = str(exc)
+                esc_aborted = True
                 break
             except ControlBlocked:
                 raise
@@ -970,13 +1045,65 @@ def register(mcp, *, get_desktop, get_analytics):
                     break
 
         elapsed = time.perf_counter() - started
+        succeeded = aborted_reason is None
         header = (
             f"Batch 中止 ({len(done_summaries)}/{len(parsed_steps)} 步, 耗时 {elapsed:.2f}s): {aborted_reason}"
             if aborted_reason
             else f"Batch 完成 ({len(done_summaries)}/{len(parsed_steps)} 步, 耗时 {elapsed:.2f}s)"
         )
+        if loaded_recipe_name:
+            header = f"[Recipe={loaded_recipe_name}] " + header
+            if not esc_aborted:
+                recipe_store.record_recipe_outcome(loaded_recipe_name, succeeded=succeeded)
+
+        # 保存/覆盖配方（仅在执行成功且未中止时落盘，避免把半截失败步骤覆盖掉好配方）
+        recipe_saved_note = ""
+        if save_recipe and succeeded and raw_steps_template is not None:
+            saved_rec = recipe_store.save_recipe(
+                save_recipe,
+                raw_steps_template,
+                window=win_bind,
+                description=recipe_description,
+                overwrite=True,
+            )
+            recipe_saved_note = (
+                f"\n[RecipeSaved] {saved_rec['name']} v{saved_rec['version']} "
+                f"({len(saved_rec['steps'])} 步, 可随时覆盖更新)"
+            )
+
         detail = "\n".join(done_summaries)
-        report = f"{header}\n{detail}" if detail else header
+        report = (f"{header}\n{detail}" if detail else header) + recipe_saved_note
+
+        # 配方失败时自动附带目标窗口最新 Diff，让主模型无缝接管修复并原地覆盖旧配方
+        need_state_text = want_state or (bool(loaded_recipe_name) and not succeeded and not esc_aborted)
+        state_block = ""
+        if need_state_text:
+            try:
+                state_window = win_bind
+                if state_window is None:
+                    ew = _parse_expect_windows(eff_expect_window)
+                    state_window = "|".join(ew) if ew else None
+                state_txt, _hwnd, _reg = capture_window_state_text(
+                    state_window,
+                    diff=True,
+                    wait_settled=use_settle and not esc_aborted,
+                    settle_timeout=settle_timeout,
+                )
+                state_block = f"\n---\n{state_txt}"
+            except EscapeAbortedError as exc:
+                state_block = f"\n{exc}"
+            except Exception as exc:
+                state_block = f"\n[State 抓取失败: {exc}]"
+        elif use_settle and want_shot and not esc_aborted:
+            try:
+                state_window = win_bind
+                capture_window_state_text(
+                    state_window, diff=True, wait_settled=True, settle_timeout=settle_timeout
+                )
+            except Exception:
+                pass
+
+        report = report + state_block
 
         if not want_shot and not save_path:
             return report

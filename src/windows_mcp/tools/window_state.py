@@ -23,6 +23,7 @@ from mcp.types import ToolAnnotations
 from PIL import ImageGrab
 
 from windows_mcp import uia
+from windows_mcp.desktop.text_finder import escape_guard
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
 
@@ -171,21 +172,29 @@ def get_cached_element(index: int, window: str | None = None) -> dict[str, Any] 
     return table.get(int(index))
 
 
-def _detect_patterns(ctrl: Any) -> list[str]:
+def _detect_patterns(ctrl: Any) -> tuple[list[str], bool]:
     tags: list[str] = []
+    is_selected = False
     for attr, label in (
         ("GetInvokePattern", "inv"),
+        ("GetSelectionItemPattern", "sel"),
         ("GetValuePattern", "val"),
         ("GetExpandCollapsePattern", "exp"),
         ("GetTogglePattern", "tog"),
     ):
         try:
             fn = getattr(ctrl, attr, None)
-            if fn and fn() is not None:
+            pat = fn() if fn else None
+            if pat is not None:
                 tags.append(label)
+                if label == "sel":
+                    try:
+                        is_selected = bool(getattr(pat, "IsSelected", False))
+                    except Exception:
+                        pass
         except Exception:
             continue
-    return tags
+    return tags, is_selected
 
 
 _KEEP_TYPES = {
@@ -243,9 +252,10 @@ def _extract_window_tree(hwnd: int, max_nodes: int = 260, max_depth: int = 9) ->
                 # 签名按 类型+名称+粗略位置，避免微小抖动造成假 diff
                 key = f"{short_type}|{name}|{cx // 16}|{cy // 16}"
                 line_val = f" val={val_str!r}" if val_str else ""
-                patterns = _detect_patterns(ctrl)
+                patterns, is_selected = _detect_patterns(ctrl)
+                sel_str = " selected" if is_selected else ""
                 pat_str = f" [{','.join(patterns)}]" if patterns else ""
-                desc = f"[#{idx}] {short_type} {name!r} ({cx},{cy}){line_val}{pat_str}"
+                desc = f"[#{idx}] {short_type} {name!r} ({cx},{cy}){line_val}{sel_str}{pat_str}"
                 elements[idx] = {
                     "index": idx,
                     "type": short_type,
@@ -253,11 +263,12 @@ def _extract_window_tree(hwnd: int, max_nodes: int = 260, max_depth: int = 9) ->
                     "x": cx,
                     "y": cy,
                     "value": val_str,
+                    "selected": is_selected,
                     "patterns": patterns,
                     "key": key,
                     "desc": desc,
                 }
-                sig_map[key] = f"{short_type}|{name}|{val_str}"
+                sig_map[key] = f"{short_type}|{name}|{val_str}|{1 if is_selected else 0}"
                 idx += 1
             if depth < max_depth:
                 children = ctrl.GetChildren()
@@ -268,11 +279,94 @@ def _extract_window_tree(hwnd: int, max_nodes: int = 260, max_depth: int = 9) ->
     return elements, sig_map
 
 
+def _extract_settled_tree(
+    hwnd: int,
+    *,
+    max_nodes: int = 240,
+    wait_settled: bool = False,
+    settle_timeout: float = 1.5,
+) -> tuple[dict[int, dict[str, Any]], dict[str, str], bool]:
+    """提取窗口 UIA 树；开启 wait_settled 时按 ~80ms 轮询至连续两次快照一致（防异步加载未完）。"""
+    elements, sig_map = _extract_window_tree(hwnd, max_nodes=max_nodes)
+    if not wait_settled:
+        return elements, sig_map, True
+    timeout = max(0.0, min(5.0, float(settle_timeout)))
+    deadline = time.monotonic() + timeout
+    prev_sig = sig_map
+    settled = False
+    while time.monotonic() < deadline:
+        escape_guard.check()
+        end_sleep = min(deadline, time.monotonic() + 0.08)
+        while time.monotonic() < end_sleep:
+            escape_guard.check()
+            time.sleep(0.025)
+        elements, sig_map = _extract_window_tree(hwnd, max_nodes=max_nodes)
+        if sig_map and sig_map == prev_sig:
+            settled = True
+            break
+        prev_sig = sig_map
+    return elements, sig_map, settled
+
+
+def capture_window_state_text(
+    window: str | None = None,
+    *,
+    diff: bool = True,
+    max_nodes: int = 240,
+    wait_settled: bool = False,
+    settle_timeout: float = 1.5,
+) -> tuple[str, int, list[int] | None]:
+    """抓取目标窗口精简 UIA 树并更新全局 Diff/[#idx] 缓存，供 WindowState 与 Batch(return_state) 共用。"""
+    global _LAST_HWND
+    t0 = time.perf_counter()
+    hwnd, title, _ = resolve_window_hwnd(window)
+    _LAST_HWND = hwnd
+    region = get_window_capture_region(window)
+    clamped_max = max(20, min(500, int(max_nodes)))
+
+    elements, sig_map, settled = _extract_settled_tree(
+        hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
+    )
+    prev = _LAST_SNAPSHOTS.get(hwnd)
+    _LAST_SNAPSHOTS[hwnd] = sig_map
+    _LAST_ELEMENTS[hwnd] = elements
+
+    lines: list[str] = []
+    if diff and prev is not None:
+        added = [e for e in elements.values() if e["key"] not in prev]
+        changed = [
+            e for e in elements.values() if e["key"] in prev and prev[e["key"]] != sig_map[e["key"]]
+        ]
+        removed_keys = [k for k in prev if k not in sig_map]
+        if not added and not changed and not removed_keys:
+            lines.append(f"Window={title!r} hwnd={hwnd} Diff=无变化 (共 {len(elements)} 项)")
+        else:
+            lines.append(
+                f"Window={title!r} hwnd={hwnd} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
+            )
+            for e in added[:80]:
+                lines.append(f"+ {e['desc']}")
+            for e in changed[:40]:
+                lines.append(f"~ {e['desc']}")
+            for rk in removed_keys[:25]:
+                parts = rk.split("|")
+                lines.append(f"- {parts[0]} {parts[1]!r}")
+    else:
+        lines.append(f"Window={title!r} hwnd={hwnd} Full ({len(elements)} 项)")
+        for e in list(elements.values())[:120]:
+            lines.append(e["desc"])
+
+    dt_ms = (time.perf_counter() - t0) * 1000
+    settle_tag = "" if not wait_settled else (" Settled=True" if settled else " Settled=Timeout")
+    lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
+    return "\n".join(lines), hwnd, region
+
+
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="WindowState",
         description=(
-            "按窗口获取精简 UIA 控件树（支持增量 diff，类似 Codex Window API），"
+            "按窗口获取精简 UIA 控件树（支持增量 diff、选中态 selected 与 wait_settled 异步稳定等待），"
             "可选同时截该窗口局部自适应 <=9.2KB 内联图（免 read_file、免手算全屏 region）。"
             "返回的 [#idx] 可直接在 Batch 的 click_idx / set_value 中按编号调用。"
         ),
@@ -290,6 +384,8 @@ def register(mcp, *, get_desktop, get_analytics):
         diff: bool | str = True,
         include_text: bool | str = True,
         include_screenshot: bool | str = False,
+        wait_settled: bool | str = False,
+        settle_timeout: float = 1.5,
         max_nodes: int = 240,
         ctx: Context = None,
     ):
@@ -297,49 +393,23 @@ def register(mcp, *, get_desktop, get_analytics):
         use_diff = _as_bool(diff, "diff")
         want_text = _as_bool(include_text, "include_text")
         want_shot = _as_bool(include_screenshot, "include_screenshot")
-
-        t0 = time.perf_counter()
-        hwnd, title, _ = resolve_window_hwnd(window)
-        _LAST_HWND = hwnd
-
-        lines: list[str] = []
-        region = get_window_capture_region(window) if (want_shot or want_text) else None
+        use_settle = _as_bool(wait_settled, "wait_settled")
 
         if want_text:
-            elements, sig_map = _extract_window_tree(hwnd, max_nodes=max(20, min(500, int(max_nodes))))
-            prev = _LAST_SNAPSHOTS.get(hwnd)
-            _LAST_SNAPSHOTS[hwnd] = sig_map
-            _LAST_ELEMENTS[hwnd] = elements
-
-            if use_diff and prev is not None:
-                added = [e for e in elements.values() if e["key"] not in prev]
-                changed = [
-                    e for e in elements.values() if e["key"] in prev and prev[e["key"]] != sig_map[e["key"]]
-                ]
-                removed_keys = [k for k in prev if k not in sig_map]
-                if not added and not changed and not removed_keys:
-                    lines.append(f"Window={title!r} hwnd={hwnd} Diff=无变化 (共 {len(elements)} 项)")
-                else:
-                    lines.append(
-                        f"Window={title!r} hwnd={hwnd} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
-                    )
-                    for e in added[:80]:
-                        lines.append(f"+ {e['desc']}")
-                    for e in changed[:40]:
-                        lines.append(f"~ {e['desc']}")
-                    for rk in removed_keys[:25]:
-                        parts = rk.split("|")
-                        lines.append(f"- {parts[0]} {parts[1]!r}")
-            else:
-                lines.append(f"Window={title!r} hwnd={hwnd} Full ({len(elements)} 项)")
-                for e in list(elements.values())[:120]:
-                    lines.append(e["desc"])
+            text_out, _hwnd, region = capture_window_state_text(
+                window,
+                diff=use_diff,
+                max_nodes=max_nodes,
+                wait_settled=use_settle,
+                settle_timeout=settle_timeout,
+            )
         else:
-            lines.append(f"Window={title!r} hwnd={hwnd}")
-
-        dt_ms = (time.perf_counter() - t0) * 1000
-        lines.append(f"Elapsed={dt_ms:.0f}ms Region={region}")
-        text_out = "\n".join(lines)
+            t0 = time.perf_counter()
+            hwnd, title, _ = resolve_window_hwnd(window)
+            _LAST_HWND = hwnd
+            region = get_window_capture_region(window) if want_shot else None
+            dt_ms = (time.perf_counter() - t0) * 1000
+            text_out = f"Window={title!r} hwnd={hwnd}\nElapsed={dt_ms:.0f}ms Region={region}"
 
         if not want_shot or not region:
             return text_out

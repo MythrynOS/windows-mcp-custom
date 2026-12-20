@@ -14,16 +14,24 @@ description: >-
 2. **网页操作**优先使用内置 Browser 工具，不要截屏点浏览器。
 3. **原生桌面软件**才使用 `windows-mcp`，且**直接在当前主对话执行，不要派发子代理**。
 
-## 2. WindowState（多页面 / 复杂窗口首选状态工具）
-- `WindowState(window="设置", diff=True, include_text=True, include_screenshot=False)`：
+## 2. WindowState（多页面 / 复杂窗口状态工具）
+- `WindowState(window="设置", diff=True, include_text=True, include_screenshot=False, wait_settled=False)`：
   - 按窗口标题子串自动锁定目标窗口（支持 `"微信|Weixin"` 多别名），免手算全屏 `region`。
-  - 默认 `diff=True`：首次返回精简 `Full` 控件树，后续只返回 `+新增 / ~变化 / -消失`，多页面切换极省 token。
-  - 返回的 `[#idx]`（及 `[inv,val,exp,tog]` Pattern 标记）可直接传给 `Batch` 的 `click_idx` / `set_value(index=...)`。
+  - 默认 `diff=True`：首次返回精简 `Full` 控件树，后续只返回 `+新增 / ~变化 / -消失`，并带 `selected` 选中态和 `[inv,sel,val,exp,tog]` Pattern 标记。
+  - 返回的 `[#idx]` 可直接传给 `Batch` 的 `click_idx` / `set_value(index=...)`。
   - 需要看视觉画面时设 `include_screenshot=True`：自动合并同进程可见弹窗/菜单矩形并压到 `≤9.2KB` 直内联。
+  - 页面刚跳转怕还在加载时设 `wait_settled=True`（本地自动等 UIA 树连续两帧稳定再返回）。
 
-## 3. Batch 速查（无需先读多个 schema）
+## 3. Batch 速查（动作 + 状态合一，砍掉空转回合）
 直接调用 `windows-mcp` 的 `Batch`，把确定连贯的步骤合并进 1 次调用：
-- 顶层 `window`: 传入窗口名（如 `"设置"` 或 `"微信|Weixin"`）即可自动绑定窗口及弹窗矩形截图、默认失焦中止（同 `expect_window`）并缩小文字定位范围。
+- 顶层常用开关：
+  - `window`: 传入窗口名（如 `"设置"` 或 `"微信|Weixin"`）自动绑定窗口及弹窗矩形截图、默认失焦中止并缩小定位范围。
+  - **`return_state: true`**：执行完直接在同一轮返回目标窗口的增量 `Diff` 与最新 `[#idx]`，**省掉紧接着再调一次 `WindowState` 的整整一轮思考！**
+  - **`wait_settled: true`**（可配 `settle_timeout: 1.5`）：切换页面后自动等异步控件加载稳定再抓 `Diff` / 截图。
+  - **可覆盖本地配方（绝不锁死）**：
+    - `save_recipe: "名称"`（可配 `recipe_description`）：执行成功后保存为通用配方，支持 `{{var}}` 占位符；软件改版后同名保存自动**覆盖更新**（`version+1`）。
+    - `recipe: "名称"` + `recipe_vars: {"query": "蓝牙"}`：1 轮直接跑完已沉淀流程；若因软件更新失败，会自动返回失败步骤 + 最新窗口 `Diff`，接管修复后用同名 `save_recipe` 原地覆盖即可。
+    - `recipe_action: "list" | "get" | "delete"`：随时查看、检查或删除旧配方。
 - `steps`: 数组，每项含 `op`（或别名 `action`）：
   - **基础定位与输入**：
     - `{"op": "switch", "name": "设置"}`（自动轮询切前台）
@@ -38,12 +46,12 @@ description: >-
     - `{"op": "scroll", "loc": [x, y], "direction": "down", "wheel_times": 3}`
     - `{"op": "wait", "duration": 0.2}`
   - **UIA 原生直调（1ms Pattern 优先，失败自动回落 click_text/paste）**：
-    - `{"op": "invoke_text", "text": "系统", "fallback_click": true}`
+    - `{"op": "invoke_text", "text": "系统", "fallback_click": true}`（支持 `InvokePattern` 与 `SelectionItemPattern` 侧边栏/Tab 原生直切）
     - `{"op": "expand_text", "text": "更多选项", "state": "expand", "fallback_click": true}`（支持 `"expand"`/`"collapse"`）
     - `{"op": "set_value", "index": 5, "value": "蓝牙", "press_enter": true}`（也支持 `"target"`/`"name"`/`"text"` 或 `"loc"` 定位）
   - **有界轻量控制流（最大嵌套深度 2，循环上限 20，全程受 Esc 急停）**：
     - `{"op": "if_text", "text": "允许", "then": [{"op": "click_text", "text": "允许"}], "else": []}`
-    - `{"op": "while_not_text", "text": "关于", "steps": [{"op": "scroll", "direction": "down", "wheel_times": 5}], "max_iters": 8}`
+    - `{"op": "while_not_text", "text": "关于", "steps": [{"op": "scroll", "direction": "down", "wheel_times": 5}], "max_iters": 8, "safe_margin_bottom": 120}`
 - `expect_window`: 允许的标题子串，支持 `"微信|Weixin"` 或 `["微信", "Weixin"]`，失焦立即中止防误点（未传时默认继承 `window`）。
 - `screenshot_after: true`（配合 `window` 或 `region`）：**默认自适应压到 ≤ 9.2KB JPEG**（若原 PNG 更小则直返无损 PNG），宿主直接内联显示图片，**不需要再调 `read_file`！**
   - 按返回文本 `Origin=(ox,oy)` 和 `Scale=s` 换算坐标：`屏幕坐标 = 图片像素 * s + Origin`。

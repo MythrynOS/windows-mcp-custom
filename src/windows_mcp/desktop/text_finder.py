@@ -439,43 +439,57 @@ def _find_in_uia(
     ]
 
 
-def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> bool:
-    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回 True，不支持返回 False。"""
+def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> str | None:
+    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回实际命中的方式名，不支持返回 None。"""
     act = (action or "").strip().lower()
     try:
         if act == "invoke":
             pat = ctrl.GetInvokePattern()
-            if pat is None:
-                return False
-            pat.Invoke()
-            return True
+            if pat is not None:
+                pat.Invoke()
+                return "invoke"
+            # 侧边栏 ListItem / TabItem / TreeItem 常见为 SelectionItemPattern，顺手兜底直切
+            try:
+                sel = ctrl.GetSelectionItemPattern()
+                if sel is not None:
+                    sel.Select()
+                    return "select"
+            except Exception:
+                pass
+            return None
+        if act == "select":
+            sel = ctrl.GetSelectionItemPattern()
+            if sel is None:
+                return None
+            sel.Select()
+            return "select"
         if act == "expand":
             pat = ctrl.GetExpandCollapsePattern()
             if pat is None:
-                return False
+                return None
             pat.Expand()
-            return True
+            return "expand"
         if act == "collapse":
             pat = ctrl.GetExpandCollapsePattern()
             if pat is None:
-                return False
+                return None
             pat.Collapse()
-            return True
+            return "collapse"
         if act == "toggle":
             pat = ctrl.GetTogglePattern()
             if pat is None:
-                return False
+                return None
             pat.Toggle()
-            return True
+            return "toggle"
         if act == "set_value":
             pat = ctrl.GetValuePattern()
             if pat is None:
-                return False
+                return None
             pat.SetValue("" if value is None else str(value))
-            return True
+            return "set_value"
     except Exception:
-        return False
-    return False
+        return None
+    return None
 
 
 def uia_action_by_text(
@@ -516,14 +530,15 @@ def uia_action_by_text(
             continue
         cur = ctrl
         for _ in range(3):
-            if _invoke_uia_pattern(cur, action, value=value):
+            used = _invoke_uia_pattern(cur, action, value=value)
+            if used:
                 return {
                     "ok": True,
                     "name": item["text"],
                     "x": item["x"],
                     "y": item["y"],
                     "rect": item["rect"],
-                    "source": f"uia_{action}",
+                    "source": f"uia_{used}",
                     "control_type": item.get("control_type", ""),
                 }
             try:
@@ -552,7 +567,8 @@ def uia_action_by_point(
     for _ in range(3):
         if cur is None:
             break
-        if _invoke_uia_pattern(cur, action, value=value):
+        used = _invoke_uia_pattern(cur, action, value=value)
+        if used:
             try:
                 name = (cur.Name or "").strip()
                 ctype = (cur.ControlTypeName or "").replace("Control", "")
@@ -564,7 +580,7 @@ def uia_action_by_point(
                 "name": name,
                 "x": int(x),
                 "y": int(y),
-                "source": f"uia_{action}",
+                "source": f"uia_{used}",
                 "control_type": ctype,
             }
         try:
