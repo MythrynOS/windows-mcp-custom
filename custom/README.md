@@ -5,16 +5,21 @@
 每台 Windows 电脑在本地生成配置。以下命令从仓库根目录执行，选择一个新的导出目录。使用 -ExportClients 时只准备运行环境和导出配置，不写入 Antigravity、DSH 或其他客户端。已有环境可追加 -SkipInstall。
 
 ~~~powershell
-# 按当前客户端权限运行
-.\custom\setup.ps1 -ExportClients .\local-standard
+# 默认在连接时申请管理员权限
+.\custom\setup.ps1 -ExportClients .\local-admin
 
-# 由安装者明确选择管理员版。将 gsudo 路径换成本机路径
-.\custom\setup.ps1 -ExportClients .\local-admin -AdminDesktop -GsudoPath 'C:\Tools\gsudo.exe'
+# 继承客户端当前权限，无需 gsudo
+.\custom\setup.ps1 -ExportClients .\local-standard -StandardDesktop
+
+# 指定已有的 gsudo。旧参数 -AdminDesktop 仍可使用
+.\custom\setup.ps1 -ExportClients .\local-explicit -AdminDesktop -GsudoPath 'C:\Tools\gsudo.exe'
 ~~~
 
 ## 管理员模式
 
-管理员版使用 [gsudo 官方发行版](https://github.com/gerardog/gsudo/releases/tag/v2.6.1)，本机验证版本为 2.6.1 x64。可解压官方便携包，将对应架构的 gsudo.exe 留在可信的固定路径。已安装到 PATH 时可省略 -GsudoPath。导出器核验签名和发布者，不下载、不安装、不启用权限缓存。更新或更换路径后重新导出。无须给客户端本身加管理员权限。若现有客户端已经被设为管理员，普通版会继承该权限。
+默认通过 [gsudo](https://github.com/gerardog/gsudo/releases/tag/v2.6.1) 请求管理员权限。请使用 PowerShell 7 和只有可信用户能修改的本机目录。先检查 -GsudoPath 指定的文件或 PATH 中的 gsudo.exe 并核验发布者签名。没有现成程序时从官方 GitHub 下载 2.6.1 便携 ZIP，核对 ZIP 与对应架构程序的 SHA-256 及签名，缓存到 %LOCALAPPDATA%\Windows-MCP-Custom\gsudo\2.6.1 下。校验失败时停止。离线环境可提前准备好官方签名程序。安装器不启动 gsudo，不启用权限缓存，不修改 UAC。
+
+双击 Install.cmd 生成管理员配置。运行 Install.cmd --standard 可生成普通配置，此时服务器继承宿主分配的权限。重新生成后须替换已有的 Windows-MCP 条目并重连，旧条目不会自动变更。
 
 | 片段 | 合并位置 |
 | --- | --- |
@@ -25,7 +30,7 @@
 
 备份已有配置，只合并一个条目。不要把带本机绝对路径的文件发给其他用户。保留客户端自身的工具许可与桌面授权。DSH 已禁用的桥应由用户决定是否启用。管理员配置在每次启动服务器时正常请求提升权限，UAC 或管理员凭据由本人确认，取消后停止。DSH 片段关闭自动重连以免重复弹窗，其他客户端请按需设置启动超时与重连。恢复普通模式时替换为普通片段，结束旧连接并重启客户端。
 
-这四份片段均面向允许启动本机 stdio 子进程的客户端。仅 HTTP/SSE、远程沙盒、WSL 或云端客户端不能直接使用。没有开放网络端口或设置自启动。使用 gsudo 默认通信模式，避免强制 --piped，本机实测后者在初始化时超时。
+这四份片段均面向允许启动本机 stdio 子进程的客户端。仅 HTTP/SSE、远程沙盒、WSL 或云端客户端不能直接使用。没有开放网络端口或设置自启动。受限客户端可能禁止申请管理员权限。DSH 普通配置使用独立临时目录，能启动不代表能控制桌面。遇到 SetCursorPos、[UIPI] 或授权被拒时停止重试，检查宿主是否允许本地进程进行桌面操作。使用 gsudo 默认通信模式，避免强制 --piped，本机实测后者在初始化时超时。
 
 导出器只列入桌面操作工具，保留 WindowState、Batch、键盘鼠标和截图，ControlStatus 由服务自动提供。不直接开放 App、PowerShell、FileSystem、Registry、Process。工具筛选不构成安全隔离，Batch 与键鼠仍能操作管理员桌面。只用可信仓库、插件和客户端，避免多个客户端同时控制桌面。若不需要控制高权限窗口，优先普通模式。使用后断开 MCP，操作中按 Esc 急停。
 
@@ -34,4 +39,4 @@
 
 ## 其他安装选项
 
-直接调用 setup.ps1 且省略 -ExportClients 时会沿用旧模式，写入 Antigravity 配置和技能。只使用导出片段时请保留 -ExportClients。已有虚拟环境可直接运行 export-clients.ps1 并指定 -OutputDir。开发者同步脚本 sync-upstream.ps1 仅限维护者在 Git 工作区使用。
+直接调用 setup.ps1 且省略 -ExportClients 时会沿用旧模式，写入 Antigravity 配置和技能，默认也申请管理员权限。只使用导出片段时请保留 -ExportClients。已有虚拟环境可直接运行 export-clients.ps1 并指定 -OutputDir。开发者同步脚本 sync-upstream.ps1 仅限维护者在 Git 工作区使用。

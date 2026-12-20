@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
     一键安装/修复 Windows-MCP 本地运行环境，并自动写入优化后的 MCP 客户端配置。
@@ -21,15 +21,14 @@ param(
     [string]$AntigravitySkillDir = (Join-Path $HOME ".gemini\config\skills\windows-desktop-fast"),
     [string]$ExportClients,
     [switch]$AdminDesktop,
+    [switch]$StandardDesktop,
     [string]$GsudoPath
 )
 
 $ErrorActionPreference = "Stop"
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-if (($AdminDesktop -or $GsudoPath) -and -not $ExportClients) {
-    throw "请指定 -ExportClients 导出目录，管理员模式不直接改写客户端。"
-}
+if ($StandardDesktop -and ($AdminDesktop -or $GsudoPath)) { throw '普通模式不能与管理员配置同时使用。' }
 if ($ExportClients -and $PrintSnippets) { throw "请分开使用 -PrintSnippets 和 -ExportClients。" }
 $CustomDir = $PSScriptRoot
 $RepoRoot = Split-Path -Parent $CustomDir
@@ -92,7 +91,7 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 
 if ($ExportClients) {
-    & (Join-Path $CustomDir 'export-clients.ps1') -OutputDir $ExportClients -AdminDesktop:$AdminDesktop -GsudoPath $GsudoPath
+    & (Join-Path $CustomDir 'export-clients.ps1') -OutputDir $ExportClients -AdminDesktop:$AdminDesktop -StandardDesktop:$StandardDesktop -GsudoPath $GsudoPath
     return
 }
 
@@ -107,6 +106,13 @@ foreach ($k in $EnvMap.Keys) {
     if (-not [string]::IsNullOrWhiteSpace($EnvMap[$k])) {
         $CleanEnv[$k] = $EnvMap[$k]
     }
+}
+
+if (-not $StandardDesktop -and ($PrintSnippets -or -not $SkipWriteConfig)) {
+    $entry = & (Join-Path $CustomDir 'export-clients.ps1') -AsEntry -GsudoPath $GsudoPath
+    $ExePath = $entry.command
+    $ArgsList = $entry.args
+    $CleanEnv = $entry.env
 }
 
 # 写入 Antigravity mcp_config.json（UTF-8 无 BOM，保留其他 MCP 服务）
@@ -178,10 +184,10 @@ if ($PrintSnippets) {
     $Generic | ConvertTo-Json -Depth 10
 
     Write-Host "`n=== Codex config.toml 配置片段（按需手动追加到 ~/.codex/config.toml）==="
-    $TomlArgs = ($ArgsList | ForEach-Object { "'$_'" }) -join ", "
+    $TomlArgs = ConvertTo-Json -InputObject $ArgsList -Compress
     Write-Host "[mcp_servers.windows-mcp]"
-    Write-Host "command = '$ExePath'"
-    Write-Host "args = [$TomlArgs]"
+    Write-Host "command = $(ConvertTo-Json -InputObject $ExePath -Compress)"
+    Write-Host "args = $TomlArgs"
     Write-Host ""
     Write-Host "[mcp_servers.windows-mcp.env]"
     foreach ($k in $CleanEnv.Keys) {
@@ -189,4 +195,4 @@ if ($PrintSnippets) {
     }
 }
 
-Write-Host "`n完成！如 Antigravity 正在运行，请重启一次以加载新的直连配置。"
+Write-Host "`n完成！如 Antigravity 正在运行，请重启一次以加载新的配置。"

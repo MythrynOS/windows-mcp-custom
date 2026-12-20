@@ -11,7 +11,7 @@ FIXED = {
     "README.md", "README.zh-CN.md", "AGENTS.md", "NOTICE.md", "VERSION", "LICENSE.md",
     "Install.cmd", "pyproject.toml", "uv.lock", ".python-version",
     "custom/README.md", "custom/settings.json", "custom/setup.ps1",
-    "custom/export-clients.ps1", "custom/skill/windows-desktop-fast/SKILL.md",
+    "custom/resolve-gsudo.ps1", "custom/export-clients.ps1", "custom/skill/windows-desktop-fast/SKILL.md",
 }
 
 
