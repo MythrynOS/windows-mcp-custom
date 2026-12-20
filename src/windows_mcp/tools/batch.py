@@ -1,7 +1,12 @@
 """Batch 工具：单次 MCP 调用按顺序执行多步桌面操作，兼顾极速、省额度与稳定性。
 
 设计原则（个人私有增强模块，尽量零侵入上游代码）：
-- 单次调用可顺序执行最多 100 步：click / drag / move / type / paste / shortcut / scroll / wait / switch。
+- 单次调用可顺序执行最多 100 步：
+  click / click_text / wait_text / drag / move / type / paste / shortcut / scroll / wait / switch。
+- `click_text` 与 `wait_text` 采用“UIA 控件名优先 + Windows 自带离线中文 OCR 兜底”，
+  抗窗口移动/缩放/弹窗改标题，大幅砍掉“截图→肉眼猜坐标→再点”的 LLM 往返。
+- 全流程内置零开销物理 `Esc` 急停（GetAsyncKeyState）：执行途中按下 Esc 立即松开按键并中止，
+  返回 `[ESC_ABORT]`；AI 自身发送 `esc` 快捷键时自动屏蔽 0.35s 避免误触发。
 - `op` 同时兼容别名 `action`，减少 LLM 拼写失误导致的重试轮次。
 - `expect_window` 支持单个字符串、`"a|b"` 或字符串数组（如 `["微信", "Weixin"]`），
   解决部分软件弹窗改标题导致的误拦截，同时失焦立即中止防误点。
@@ -30,6 +35,7 @@ from windows_mcp import uia
 from windows_mcp.desktop import control_overlay
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
+from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard, find_text
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.desktop.utils import as_int_list as _as_int_list
 from windows_mcp.infrastructure import with_analytics
@@ -219,29 +225,118 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     return f"paste(len={len(text)}{',enter' if press_enter else ''})"
 
 
+def _sleep_interruptible(seconds: float) -> None:
+    """支持物理 Esc 毫秒级打断的睡眠。"""
+    if seconds <= 0:
+        escape_guard.check()
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        escape_guard.check()
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.025, rem))
+
+
+def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
+    """支持物理 Esc 急停的拖拽实现（补发真实 MOUSEEVENTF_MOVE，兼容 Win11 画图/WinUI）。"""
+    end_loc = _parse_point(step.get("loc"), "loc")
+    from_raw = step.get("from_loc")
+    from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else uia.GetCursorPos()
+    desktop._validate_screen_point(*from_loc)
+    desktop._validate_screen_point(*end_loc)
+    duration = float(step.get("duration", 0.08))
+    duration = max(0.0, min(10.0, duration))
+
+    cx, cy = from_loc
+    ex, ey = end_loc
+    steps_n = max(2, min(120, max(1, round(duration / 0.01)))) if duration > 0 else max(
+        2, min(40, max(abs(ex - cx), abs(ey - cy)) // 25)
+    )
+    interval = (duration / steps_n) if duration > 0 else 0.008
+
+    escape_guard.check()
+    owner.checkpoint_current()
+    uia.AbsoluteMouseEvent(0, cx, cy)
+    _sleep_interruptible(0.02)
+    uia.PressMouse(cx, cy, waitTime=0.03)
+    try:
+        for i in range(1, steps_n + 1):
+            escape_guard.check()
+            owner.checkpoint_current()
+            tx = cx + round((ex - cx) * i / steps_n)
+            ty = cy + round((ey - cy) * i / steps_n)
+            uia.SetCursorPos(tx, ty)
+            uia.AbsoluteMouseEvent(0, tx, ty)
+            owner.record_step_current()
+            if interval > 0:
+                _sleep_interruptible(interval)
+    finally:
+        # 无论正常结束还是被 Esc 急停，都保证立刻松开左键！
+        uia.ReleaseMouse(waitTime=0.04)
+    if wait_after > 0:
+        _sleep_interruptible(wait_after)
+    return f"drag({from_loc}->{end_loc})"
+
+
 def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
     op = step["op"]
     wait_after = _parse_wait(step.get("wait_after"), _DEFAULT_WAIT_AFTER)
+    escape_guard.check()
 
     if op == "click":
-        return _fast_click(desktop, owner, step, wait_after)
+        res = _fast_click(desktop, owner, step, wait_after)
+        return res
+
+    if op == "click_text":
+        query = str(step.get("text", "")).strip()
+        if not query:
+            raise ValueError("click_text 操作缺少 'text' 字段。")
+        mode = str(step.get("mode", "auto"))
+        exact = _as_bool(step.get("exact", False), "exact")
+        index = int(step.get("index", 0))
+        timeout = _parse_wait(step.get("timeout"), 2.0)
+        optional = _as_bool(step.get("optional", False), "optional")
+        region_raw = step.get("region")
+        region = _as_region(region_raw) if region_raw is not None else None
+        hit = find_text(query, region=region, mode=mode, exact=exact, index=index, timeout=timeout)
+        if not hit:
+            if optional:
+                return f"click_text({query!r}): skipped(not found)"
+            raise RuntimeError(f"未找到文字 {query!r} (mode={mode}, timeout={timeout:.1f}s)")
+        dx = int(step.get("dx", 0))
+        dy = int(step.get("dy", 0))
+        click_step = {
+            "loc": [hit["x"] + dx, hit["y"] + dy],
+            "button": step.get("button", "left"),
+            "clicks": step.get("clicks", 1),
+        }
+        _fast_click(desktop, owner, click_step, wait_after)
+        return f"click_text({query!r}@{hit['x']+dx},{hit['y']+dy},{hit['source']})"
+
+    if op == "wait_text":
+        query = str(step.get("text", "")).strip()
+        if not query:
+            raise ValueError("wait_text 操作缺少 'text' 字段。")
+        mode = str(step.get("mode", "auto"))
+        exact = _as_bool(step.get("exact", False), "exact")
+        timeout = _parse_wait(step.get("timeout"), 3.0)
+        optional = _as_bool(step.get("optional", False), "optional")
+        region_raw = step.get("region")
+        region = _as_region(region_raw) if region_raw is not None else None
+        hit = find_text(query, region=region, mode=mode, exact=exact, timeout=timeout)
+        if not hit:
+            if optional:
+                return f"wait_text({query!r}): skipped(timeout)"
+            raise RuntimeError(f"等待文字 {query!r} 超时 ({timeout:.1f}s)")
+        return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
     if op == "paste":
         return _paste_text(desktop, owner, step, wait_after)
 
     if op == "drag":
-        end_loc = _parse_point(step.get("loc"), "loc")
-        from_raw = step.get("from_loc")
-        from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else None
-        duration = step.get("duration", 0.08)
-        desktop.drag(
-            loc=list(end_loc),
-            from_loc=list(from_loc) if from_loc else None,
-            duration=duration,
-        )
-        if wait_after > 0:
-            time.sleep(wait_after)
-        return f"drag({from_loc}->{end_loc})"
+        return _fast_drag(desktop, owner, step, wait_after)
 
     if op == "move":
         loc = _parse_point(step.get("loc"), "loc")
@@ -251,7 +346,7 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         uia.AbsoluteMouseEvent(0, *loc)
         owner.record_step_current()
         if wait_after > 0:
-            time.sleep(wait_after)
+            _sleep_interruptible(wait_after)
         return f"move({loc})"
 
     if op == "type":
@@ -268,16 +363,22 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
             press_enter=press_enter,
         )
         if wait_after > 0:
-            time.sleep(wait_after)
+            _sleep_interruptible(wait_after)
         return f"type({loc},len={len(text)})"
 
     if op == "shortcut":
         shortcut = str(step.get("shortcut", "")).strip()
         if not shortcut:
             raise ValueError("shortcut 操作缺少 'shortcut' 字段。")
+        # 避免 AI 自己发的 Esc 被急停器误判为用户按下 Esc
+        is_esc = "esc" in [part.strip().lower() for part in shortcut.split("+")]
+        if is_esc:
+            escape_guard.mark_ai_esc(0.35)
         desktop.shortcut(shortcut)
+        if is_esc:
+            escape_guard.flush_after_ai_esc()
         if wait_after > 0:
-            time.sleep(wait_after)
+            _sleep_interruptible(wait_after)
         return f"shortcut({shortcut})"
 
     if op == "scroll":
@@ -288,13 +389,13 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         wheel_times = int(step.get("wheel_times", 3))
         desktop.scroll(loc=loc, type=scroll_type, direction=direction, wheel_times=wheel_times)
         if wait_after > 0:
-            time.sleep(wait_after)
+            _sleep_interruptible(wait_after)
         return f"scroll({scroll_type},{direction}x{wheel_times})"
 
     if op == "wait":
         duration = _parse_wait(step.get("duration"), 0.2)
         owner.checkpoint_current()
-        time.sleep(duration)
+        _sleep_interruptible(duration)
         owner.record_step_current()
         return f"wait({duration:.2f}s)"
 
@@ -307,16 +408,17 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         # 轮询确认目标窗口进入前台（最多 0.5s），切完立刻进入下一步
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
+            escape_guard.check()
             if name.lower() in _foreground_title().lower():
                 break
             time.sleep(0.02)
         owner.record_step_current()
         if wait_after > 0:
-            time.sleep(wait_after)
+            _sleep_interruptible(wait_after)
         return f"switch({name})"
 
     raise ValueError(
-        f"不支持的操作类型 op={op!r}，可选: click/drag/move/type/paste/shortcut/scroll/wait/switch。"
+        f"不支持的操作类型 op={op!r}，可选: click/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch。"
     )
 
 
@@ -413,13 +515,13 @@ def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
-            "单次 MCP 调用按顺序执行多步桌面操作（click/drag/move/type/paste/shortcut/scroll/wait/switch；"
+            "单次 MCP 调用按顺序执行多步桌面操作（click/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch；"
             "`op` 兼容别名 `action`）。"
-            "强烈建议传入 `expect_window`（支持单个字符串、`'微信|Weixin'` 或字符串数组），失焦立即中止防误点。"
-            "输入中文到微信等自绘控件请优先用 `op:'paste'`（自动恢复原剪贴板）。"
-            "设 `screenshot_after=True` 并配合 `region=[l,t,r,b]` 可在结束后直接带回自适应 <=9.2KB JPEG 截图，"
-            "确保宿主直接内联显示画面、无需再多跑一轮 `read_file`。"
-            "传 `inline_max_bytes=0` 或 `image_format='png'` 可获取未压缩原图。"
+            "`click_text` 与 `wait_text` 支持 UIA 优先 + Windows 离线中文 OCR 兜底，可带 `region`/`mode`/`index`/`timeout`/`optional`。"
+            "执行途中用户按下物理 Esc 会立即急停并返回 `[ESC_ABORT]`，收到后应立刻停止并告知用户，不要自动重试。"
+            "强烈建议传入 `expect_window`（支持字符串、`'微信|Weixin'` 或数组），失焦立即中止防误点。"
+            "输入中文到自绘控件优先用 `op:'paste'`（自动恢复原剪贴板）。"
+            "设 `screenshot_after=True` 可带回自适应 <=9.2KB 内联图，无需再调 `read_file`。"
         ),
         annotations=ToolAnnotations(
             title="Batch",
@@ -457,7 +559,16 @@ def register(mcp, *, get_desktop, get_analytics):
         done_summaries: list[str] = []
         aborted_reason: str | None = None
 
+        # 清理历史 Esc 低位状态；如当前正按住 Esc 则直接退出控制
+        if escape_guard.reset():
+            return "[ESC_ABORT] 检测到你正按住 Esc，已中止本次屏幕控制 (0/0 步)。"
+
         for idx, step in enumerate(parsed_steps, start=1):
+            try:
+                escape_guard.check()
+            except EscapeAbortedError as exc:
+                aborted_reason = str(exc)
+                break
             owner.checkpoint_current()
             if step["op"] != "switch":
                 err = _check_expect_window(expect_window, idx)
@@ -467,6 +578,10 @@ def register(mcp, *, get_desktop, get_analytics):
             try:
                 summary = _run_step(desktop, owner, step)
                 done_summaries.append(f"{idx}. {summary}")
+            except EscapeAbortedError as exc:
+                done_summaries.append(f"{idx}. ABORTED(esc)")
+                aborted_reason = str(exc)
+                break
             except ControlBlocked:
                 raise
             except Exception as exc:

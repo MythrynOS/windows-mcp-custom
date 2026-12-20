@@ -26,8 +26,9 @@
 | `WINDOWS_MCP_UIA_CONNECTION_TIMEOUT_MS` | `"1200"` | UIA 连接超时（上游默认 2000ms） |
 | `WINDOWS_MCP_UIA_TRANSACTION_TIMEOUT_MS` | `"2500"` | UIA 单次调用超时（上游默认 5000ms） |
 | `WINDOWS_MCP_CONTROL` | `"false"` | 关闭默认防抢鼠标指示器层（实测首次接管从 2.2～5.7s 降至 **53ms**，消除 `CONTROL_PREEMPTED`；如需恢复提示框改为 `"true"`） |
-| `Batch` 工具（`src/windows_mcp/tools/batch.py`） | 内置 | 单次 MCP 调用执行多步操作（兼容 `op`/`action`、`expect_window` 多别名、`paste` 自动恢复剪贴板、自适应 ≤9.2KB JPEG 直内联省去 `read_file` 轮次） |
-| `windows-desktop-fast` 技能（`custom/skill/`） | 自动安装 | 按需渐进式加载，主对话直用 `Batch` 速查表 + 内联 JPEG（不派子代理，`setup.ps1` 自动同步） |
+| `Batch` 工具（`src/windows_mcp/tools/batch.py`） | 内置 | 单次 MCP 调用执行多步操作（兼容 `op`/`action`、`click_text`/`wait_text`、`expect_window` 多别名、`paste` 自动恢复剪贴板、自适应 ≤9.2KB 内联图省去 `read_file`） |
+| `text_finder` + `Esc` 急停（`src/windows_mcp/desktop/text_finder.py`） | 内置 | UIA 优先 + Windows 自带离线中文 OCR（零新依赖）；执行中按物理 **`Esc`** 立即松开按键并退出屏幕控制（返回 `[ESC_ABORT]`） |
+| `windows-desktop-fast` 技能（`custom/skill/`） | 自动安装 | 按需渐进式加载，主对话直用 `Batch` + `click_text` + 内联图（不派子代理，`setup.ps1` 自动同步） |
 | `WINDOWS_MCP_EXCLUDE_PROCESSES` | `""` | 后续遇到 UIA 卡死的软件，直接填入进程名（逗号分隔）跳过其树解析 |
 | `excludeTools` | `[]` | 如需隐藏与终端重叠的工具，可填 `["PowerShell", "FileSystem", "Registry", "Process"]` |
 
