@@ -38,6 +38,8 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
+from windows_mcp.desktop import independent_pointer as pointer_ops
+from windows_mcp.desktop.independent_pointer import _check_selection, _cooperating, click as _virtual_click
 from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, validate_grid_step, worksheet
 from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
@@ -82,8 +84,7 @@ _MAX_WAIT_SECONDS = 10.0
 _DEFAULT_INLINE_MAX_BYTES = 8000
 
 
-class _BatchYield(RuntimeError):
-    """Encountered an intentional yield or ambiguity pause; preserve collected data."""
+_BatchYield = pointer_ops.PointerStop
 
 
 def _charge_op(ctx_cfg: dict[str, Any], count: int = 1) -> None:
@@ -139,7 +140,7 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
         if op == "point":
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
-            op not in ("click", "click_idx", "click_text")
+            op not in ("click", "click_idx", "click_text", "drag", "move", "scroll")
             or step["pointer"] not in ("auto", "virtual", "system")
         ):
             raise ValueError("点击可选 pointer=auto/virtual/system。")
@@ -253,21 +254,6 @@ def _check_expect_window(
     )
 
 
-def _cooperating(owner):
-    return getattr(owner, "cooperative", False) is True and owner.enabled
-
-
-def _check_selection(owner):
-    if not _cooperating(owner):
-        return
-    if owner._mouse_down or any(vk in owner._pressed for vk in (
-        0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5
-    )):
-        raise _BatchYield("[RECHECK_TARGET] 用户仍按着鼠标或修饰键，请稍候再定位。")
-    if owner.interaction_epoch != owner.checked_epoch:
-        raise _BatchYield("[RECHECK_TARGET] 界面可能已变化，请重新确认目标控件、选区和插入点。")
-
-
 def _recovery_report(owner, target, idx, total, reason, prior, *, dispatched):
     """Give the client a continuation point, without replaying a partial step."""
     escape_guard.check()
@@ -304,43 +290,6 @@ def _shared(owner):
         owner.checkpoint_current()
 
 
-def _virtual_click(owner, x, y, hwnd):
-    """Dispatch once to the exact visible element. Never walk up or retry a sent action."""
-    import win32gui
-
-    def guard():
-        escape_guard.check()
-        owner.checkpoint_current()
-        target = win32gui.WindowFromPoint((x, y))
-        _check_selection(owner)
-        if (not hwnd or hwnd != _foreground_root() or not target
-                or win32gui.GetAncestor(target, 2) != hwnd or not win32gui.IsWindowEnabled(target)):
-            raise _BatchYield("[FOCUS_CHANGED] 指针目标被遮挡、禁用或已失焦。")
-
-    guard()
-    ctrl = uia.ControlFromPoint(x, y)
-    if ctrl is None:
-        return None
-    if not ctrl.IsEnabled or ctrl.IsOffscreen:
-        raise _BatchYield("[VIRTUAL_UNSUPPORTED] 控件不可用，未派发输入。")
-    for getter, method in (("GetInvokePattern", "Invoke"), ("GetSelectionItemPattern", "Select")):
-        pattern = getattr(ctrl, getter, lambda: None)()
-        if pattern is None:
-            continue
-        action = getattr(pattern, method)
-        guard()
-        activity.update(hit={"x": x, "y": y})
-        try:
-            success = action(waitTime=0)
-        except Exception as exc:
-            raise _BatchYield("[ACTION_UNCERTAIN] 已尝试调用控件，请先核对界面，禁止重放。") from exc
-        if not success:
-            raise _BatchYield("[ACTION_UNCERTAIN] 控件未确认，请先检查结果，禁止重放。")
-        owner.record_step_current()
-        return method
-    return None
-
-
 def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
     """低延迟点击实现：保留边界校验、移动对齐与控制权检查，支持自定义 wait_after。"""
     x, y = _parse_point(step.get("loc"), "loc")
@@ -352,20 +301,17 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         raise ValueError(f"clicks 必须在 0~3 之间: {clicks}")
     desktop._validate_screen_point(x, y)
     pointer = step.get("pointer", "auto")
-    native = pointer == "virtual" or (pointer == "auto" and getattr(owner, "cooperative", False)
-                                      and getattr(owner, "enabled", False) and step.get("_bound_hwnd"))
-    if native and button == "left" and clicks == 1:
+    if pointer == "virtual" or (pointer == "auto" and _cooperating(owner)):
+        if button != "left" or clicks != 1:
+            pointer_ops.unsupported()
         used = _virtual_click(owner, x, y, step.get("_bound_hwnd"))
-        if used:
-            if wait_after > 0:
-                _sleep_interruptible(wait_after)
-            return f"virtual({x},{y},{used})"
-    if pointer == "virtual":
-        raise _BatchYield("[VIRTUAL_UNSUPPORTED] 无可用的单击控件，未移动系统鼠标。")
+        if not used:
+            pointer_ops.unsupported()
+        if wait_after > 0:
+            _sleep_interruptible(wait_after)
+        return f"virtual({x},{y},{used})"
     _shared(owner)
     _check_selection(owner)
-    if native and step.get("_bound_hwnd") != _foreground_root():
-        raise _BatchYield("[FOCUS_CHANGED] 原生定位后窗口已切换，未移动系统鼠标。")
     if clicks == 0:
         activity.update(hit={"x": x, "y": y, "pulse": False})
         owner.checkpoint_current()
@@ -406,12 +352,17 @@ def _fast_scroll(
     direction: str = "down",
     wheel_times: int = 3,
     interval: float = 0.04,
+    pointer: str = "auto",
+    hwnd: int | None = None,
 ) -> str:
     """低延迟滚动封装：显式传 waitTime=0 避开上游 uia.WheelDown 每格 500ms 隐藏睡眠，保留逐格急停检查。"""
-    _shared(owner)
     st = (scroll_type or "vertical").strip().lower()
     dr = (direction or "down").strip().lower()
     n = max(1, min(30, int(wheel_times)))
+    if pointer == "virtual" or (_cooperating(owner) and pointer != "system"):
+        pointer_ops.scroll(owner, hwnd or pointer_ops.checked_window(), loc, st, dr, n)
+        return f"virtual-scroll({dr},{n})"
+    _shared(owner)
     if loc is not None:
         desktop._validate_screen_point(*loc)
         uia.SetCursorPos(*loc)
@@ -455,12 +406,15 @@ def _paste_text(
 
     check_target()
     if loc_raw is not None:
-        _shared(owner)
         x, y = _parse_point(loc_raw, "loc")
-        activity.update(hit={"x": x, "y": y})
         desktop._validate_screen_point(x, y)
-        uia.AbsoluteMouseEvent(0, x, y)
-        uia.Click(x, y, waitTime=0.04)
+        if _cooperating(owner):
+            pointer_ops.focus_field(desktop, owner, hwnd, x, y)
+        else:
+            _shared(owner)
+            activity.update(hit={"x": x, "y": y})
+            uia.AbsoluteMouseEvent(0, x, y)
+            uia.Click(x, y, waitTime=0.04)
         check_target()
 
     field = desktop._focused_control() if clear_all else None
@@ -552,6 +506,8 @@ def _sleep_interruptible(seconds: float) -> None:
 
 def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
     """支持物理 Esc 急停的拖拽实现（补发真实 MOUSEEVENTF_MOVE，兼容 Win11 画图/WinUI）。"""
+    if step.get("pointer") == "virtual" or (_cooperating(owner) and step.get("pointer") != "system"):
+        pointer_ops.unsupported()
     _shared(owner)
     end_loc = _parse_point(step.get("loc"), "loc")
     from_raw = step.get("from_loc")
@@ -909,7 +865,7 @@ def _run_step(
                     desktop,
                     owner,
                     {
-                        "loc": [fhit["x"] + dx, fhit["y"] + dy],
+                        "loc": [fhit["x"] + dx, fhit["y"] + dy], "_bound_hwnd": fg,
                         "button": step.get("button", "left"),
                         "clicks": step.get("clicks", 1),
                     },
@@ -956,7 +912,7 @@ def _run_step(
             )
             if fhit:
                 _fast_click(
-                    desktop, owner, {"loc": [fhit["x"], fhit["y"]], "button": "left", "clicks": 1}, wait_after
+                    desktop, owner, {"loc": [fhit["x"], fhit["y"]], "_bound_hwnd": fg}, wait_after
                 )
                 return f"expand_text({query!r}->click@{fhit['x']},{fhit['y']},{fhit['source']})"
         if optional:
@@ -1244,6 +1200,13 @@ def _run_step(
         return _fast_drag(desktop, owner, step, wait_after)
 
     if op == "move":
+        if step.get("pointer") == "virtual" or (_cooperating(owner) and step.get("pointer") != "system"):
+            loc = _parse_point(step.get("loc"), "loc")
+            desktop._validate_screen_point(*loc)
+            pointer_ops.point(owner, *loc)
+            if wait_after > 0:
+                _sleep_interruptible(wait_after)
+            return f"point({loc},visual only)"
         _shared(owner)
         loc = _parse_point(step.get("loc"), "loc")
         activity.update(hit={"x": loc[0], "y": loc[1], "pulse": False})
@@ -1257,13 +1220,11 @@ def _run_step(
         return f"move({loc})"
 
     if op == "type":
-        _shared(owner)
         loc = _parse_point(step.get("loc"), "loc")
         text = str(step.get("text", ""))
         clear = _as_bool(step.get("clear", False), "clear")
         press_enter = _as_bool(step.get("press_enter", False), "press_enter")
         caret_position = str(step.get("caret_position", "idle"))
-        activity.update(hit={"x": loc[0], "y": loc[1]})
         desktop.type(
             loc=loc,
             text=text,
@@ -1303,6 +1264,7 @@ def _run_step(
             scroll_type=scroll_type,
             direction=direction,
             wheel_times=wheel_times,
+            pointer=step.get("pointer", "auto"), hwnd=fg,
         )
         if wait_after > 0:
             _sleep_interruptible(wait_after)

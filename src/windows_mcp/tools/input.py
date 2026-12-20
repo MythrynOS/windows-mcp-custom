@@ -413,7 +413,8 @@ def register(
                 f"over {effective_duration:.3f} seconds."
             )
         else:
-            desktop.move(loc)
+            if desktop.move(loc) == "AI pointer only":
+                return f"AI pointer at ({x},{y}). No mouse movement or hover event."
             return f"Moved the mouse pointer to ({x},{y})."
 
     @mcp.tool(

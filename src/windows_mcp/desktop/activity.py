@@ -39,12 +39,7 @@ def begin(request, name, args):
             _point, _sequence = None, 0
         _task, _start = request, time.monotonic()
         _label, _step = " ".join(words.split())[:36], _ACTIONS.get(name, "桌面操作")
-        _system = name not in ("Batch", "Shortcut")
-        if isinstance(args, dict):
-            loc = args.get("loc")
-            if (isinstance(loc, (tuple, list)) and len(loc) == 2
-                    and all(type(x) is int and abs(x) <= 100000 for x in loc)):
-                _point = tuple(loc)
+        _system = False
 
 
 def update(op=None, index=0, total=0, hit=None):

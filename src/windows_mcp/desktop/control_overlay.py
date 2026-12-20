@@ -252,7 +252,9 @@ def _build_layers(
                 if beat is not None:
                     beat()
         point = wintypes.POINT()
-        if not _user32.GetCursorPos(ctypes.byref(point)):
+        if activity.ENABLED:
+            point.x = point.y = -32000
+        elif not _user32.GetCursorPos(ctypes.byref(point)):
             raise RuntimeError("cannot locate cursor for AI control indicator")
         ring = _Layer(
             point.x - _CURSOR_SIZE // 2,
@@ -521,14 +523,15 @@ class _Indicator:
                         if not amber:
                             point = wintypes.POINT()
                             if state and state[-1]:
-                                _user32.GetCursorPos(ctypes.byref(point))
+                                # The renderer never samples the user's cursor in cooperative mode.
+                                tx, ty = state[-1]
                                 (x, y), pulse = flight.frame(
-                                    time.monotonic(), (point.x, point.y), state[-1], state[-2]
+                                    time.monotonic(), (tx - 24, ty + 18), (tx, ty), state[-2]
                                 )
                                 ring.move(x - _CURSOR_SIZE // 2, y - _CURSOR_SIZE // 2)
                                 if pulse:
                                     ripple = (x, y)
-                            elif state and state[0] != "共用鼠标":
+                            elif state:
                                 ring.move(-32000, -32000)
                             elif _user32.GetCursorPos(ctypes.byref(point)):
                                 ring.move(point.x - _CURSOR_SIZE // 2, point.y - _CURSOR_SIZE // 2)

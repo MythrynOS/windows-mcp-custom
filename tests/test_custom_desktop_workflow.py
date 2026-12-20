@@ -569,3 +569,90 @@ def test_grid_mismatch_stops_remaining_input(scene, run_batch, monkeypatch):
     assert "GRID_UNAVAILABLE" in result
     scene.desktop.shortcut.assert_not_called()
     batch.uia.SetClipboardText.assert_not_called()
+
+
+# Keep the real entry point: the scene fixture stubs the fast path for unrelated tests.
+_real_click = batch._fast_click
+
+
+@pytest.fixture
+def isolated_cursor(scene, monkeypatch):
+    import win32gui
+    from windows_mcp.desktop import service
+
+    owner = Mock(cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+                 interaction_epoch=0, checked_epoch=0)
+    monkeypatch.setattr(service, "get_controller", lambda: owner)
+    monkeypatch.setattr(batch, "_fast_click", _real_click)
+    monkeypatch.setattr(batch.pointer_ops, "input_warning", lambda hwnd: None)
+    monkeypatch.setattr(batch.pointer_ops, "escape_guard", batch.escape_guard)
+    for name, value in [("GetForegroundWindow", 12), ("WindowFromPoint", 30),
+                        ("GetAncestor", 12), ("IsWindowEnabled", True)]:
+        monkeypatch.setattr(win32gui, name, Mock(return_value=value))
+    for name in ("Click", "RightClick", "MiddleClick", "SetCursorPos", "GetCursorPos",
+                 "AbsoluteMouseEvent", "PressMouse", "WheelDown", "WheelUp"):
+        monkeypatch.setattr(batch.uia, name, Mock(side_effect=AssertionError("physical input: " + name)))
+    scene.app.ControlType = batch.uia.ControlType.ButtonControl
+    scene.app.NativeWindowHandle = 30
+    scene.owner = owner
+    scene.service = service.Desktop
+    return scene
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+@pytest.mark.parametrize("mode", ["invoke", "unsupported", "double", "right", "stale", "changed", "toggle"])
+def test_independent_click_never_falls_back(isolated_cursor, standalone, mode):
+    sc = isolated_cursor
+    action = Mock(return_value=True)
+    if mode == "toggle":
+        sc.app.GetTogglePattern = lambda: SimpleNamespace(Toggle=action)
+    elif mode != "unsupported":
+        sc.app.GetInvokePattern = lambda: SimpleNamespace(Invoke=action)
+    if mode == "changed":
+        sc.point.side_effect = [sc.app, Element("other", [3])]
+    if mode == "stale":
+        sc.owner.interaction_epoch += 1
+    args = dict(loc=[20, 30], button="right" if mode == "right" else "left",
+                clicks=2 if mode == "double" else 1)
+
+    def send():
+        if standalone:
+            return sc.service.click(sc.desktop, **args)
+        return batch._run_step(sc.desktop, sc.owner, dict(op="click", **args))
+
+    if mode in ("invoke", "toggle"):
+        assert "virtual" in send()
+        action.assert_called_once_with(waitTime=0)
+    else:
+        with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED|RECHECK_TARGET"):
+            send()
+        action.assert_not_called()
+
+
+def test_independent_text_focus_no_warp(isolated_cursor):
+    sc = isolated_cursor
+    sc.app.SetFocus = Mock(return_value=True)
+    sc.desktop._focused_element_at.return_value = sc.app
+    batch.pointer_ops.focus_field(sc.desktop, sc.owner, 12, 20, 30)
+    sc.app.SetFocus.assert_called_once()
+    sc.desktop._focused_element_at.return_value = None
+    with pytest.raises(batch._BatchYield, match="RECHECK_TARGET"):
+        batch._run_step(sc.desktop, sc.owner, dict(op="paste", loc=[20, 30], text="test"))
+    sc.desktop.shortcut.assert_not_called()
+
+
+def test_independent_point_drag_scroll(isolated_cursor):
+    sc = isolated_cursor
+    loc = [20, 30]
+    assert "AI pointer" in sc.service.move(sc.desktop, loc)
+    assert "point" in batch._run_step(sc.desktop, sc.owner, dict(op="move", loc=loc))
+    with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
+        sc.service.drag(sc.desktop, loc)
+    with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
+        batch._run_step(sc.desktop, sc.owner, dict(op="drag", loc=loc))
+    sc.app.GetScrollPattern = Mock(return_value=Mock(VerticallyScrollable=True))
+    batch._run_step(sc.desktop, sc.owner, dict(op="scroll", loc=loc, wheel_times=2))
+    assert sc.app.GetScrollPattern.return_value.Scroll.call_count == 2
+    sc.app.GetScrollPattern.return_value = None
+    with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
+        sc.service.scroll(sc.desktop, loc)

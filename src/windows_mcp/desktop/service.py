@@ -23,7 +23,7 @@ from windows_mcp.desktop import screenshot as screenshot_capture
 from windows_mcp.desktop.control import get_controller
 from windows_mcp.desktop import flash_overlay
 from windows_mcp.infrastructure import safe_get
-from windows_mcp.desktop import control_overlay
+from windows_mcp.desktop import control_overlay, independent_pointer as pointer_ops
 from urllib.parse import urljoin
 from locale import getpreferredencoding
 from typing import Literal
@@ -1003,6 +1003,11 @@ class Desktop:
         else:
             x, y = loc
         self._validate_screen_point(x, y)
+        if pointer_ops._cooperating(owner):
+            if button != "left" or clicks != 1:
+                pointer_ops.unsupported()
+            method = pointer_ops.click(owner, x, y, pointer_ops.checked_window())
+            return f"virtual({method})"
         if clicks == 0:
             owner.checkpoint_current()
             uia.SetCursorPos(x, y)
@@ -1072,8 +1077,11 @@ class Desktop:
         self._validate_screen_point(x, y)
         # The modal's focused field would take the keys, so refuse before any input.
         self._refuse_if_blocked(x, y)
-        uia.Click(x, y)
-        owner.record_step_current()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.focus_field(self, owner, pointer_ops.checked_window(), x, y)
+        else:
+            uia.Click(x, y)
+            owner.record_step_current()
         if caret_position in ("start", "end"):
             key = "{Home}" if caret_position == "start" else "{End}"
             # In a multi-line field Home and End stop at the ends of the clicked
@@ -1420,6 +1428,10 @@ class Desktop:
             raise ValueError(f'Invalid direction. Use "{first}" or "{second}".')
         if wheel_times < 1:
             raise ValueError("wheel_times must be 1 or more")
+        if pointer_ops._cooperating(owner):
+            if loc:
+                self._validate_screen_point(*loc)
+            return pointer_ops.scroll(owner, pointer_ops.checked_window(), loc, type, direction, wheel_times)
         if loc:
             self.move(loc)
         match type:
@@ -1497,6 +1509,8 @@ class Desktop:
         duration: float | int | str | None = None,
     ) -> dict[str, object]:
         owner = get_controller()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.unsupported()
         x, y = self._normalize_drag_point(loc, "loc")
         normalized_from_loc = (
             None if from_loc is None else self._normalize_drag_point(from_loc, "from_loc")
@@ -1551,6 +1565,9 @@ class Desktop:
         x, y = loc
         self._validate_screen_point(x, y)
         owner.checkpoint_current()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.point(owner, x, y)
+            return "AI pointer only"
         cx, cy = uia.GetCursorPos()
         steps = max(1, min(80, max(abs(x - cx), abs(y - cy)) // 20))
         for step in range(1, steps + 1):
@@ -1594,6 +1611,8 @@ class Desktop:
     def multi_select(self, press_ctrl: bool | str = False, locs: list[tuple[int, int]] = []):
         owner = get_controller()
         owner.checkpoint_current()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.unsupported()
         press_ctrl = press_ctrl is True or (
             isinstance(press_ctrl, str) and press_ctrl.lower() == "true"
         )

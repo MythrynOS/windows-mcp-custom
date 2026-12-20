@@ -11,7 +11,7 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 - 每批传公开短句 progress，禁止隐私、原文或内部推理。用完整标题绑定 window，steps 为动作数组。可把确定的连续操作合并，但弹窗、未知菜单、文件覆盖前先确认目标。
 - 首次定位可用 {"op":"ensure_window","name":"Excel","launch":true}。已有多个工作簿时按完整标题选取。不得覆盖无关文件。窗口、控件不明才用 WindowState。使用最新的 click_idx(index,rev)，[STALE_INDEX] 后按新状态重选。
 - 常规批次不截图。screenshot_after="auto" 在失败且目标仍在前台时尝试截图，视觉判断和最终凭证显式用 true。需要控件树才用 return_state=true，优先局部 region。像素按本次图片的原点和比例换算，控件坐标直接用。
-- 优先 invoke_text、set_value。click 可传 pointer="virtual" 保留用户指针，point 仅指示。双击、拖动和自绘控件可能共用鼠标。type 必须传 loc，已有焦点用 paste(text)，仅替换整栏时 clear=true。
+- 优先 invoke_text、set_value。协作模式下 Click 和 Batch 默认只用原生单击，point 和 move 仅指示。遇 [VIRTUAL_UNSUPPORTED] 改用控件或快捷键，不重放。只有用户明确同意共用鼠标时才可用 Batch 的 pointer="system"。type 必须传 loc，已有焦点用 paste(text)，仅替换整栏时 clear=true。
 
 ## Excel
 
