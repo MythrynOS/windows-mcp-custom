@@ -25,6 +25,7 @@ from PIL import ImageGrab
 from windows_mcp import uia
 from windows_mcp.desktop.text_finder import escape_guard
 from windows_mcp.desktop.window_access import input_warning
+from windows_mcp.desktop.window_scope import popup_hit
 from windows_mcp.desktop.window_identity import application, matches_application
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 _LAST_SNAPSHOTS: dict[int, dict[str, str]] = {}
 _LAST_ELEMENTS: dict[int, dict[int, dict[str, Any]]] = {}
 _LAST_REVS: dict[int, int] = {}
+_LAST_SURFACE: dict[int, int] = {}
 _LAST_HWND: int | None = None
 _REV_SEQ = 0
 
@@ -277,6 +279,43 @@ def get_cached_element(
     if hwnd != ctypes.windll.user32.GetForegroundWindow() or table is not _LAST_ELEMENTS.get(hwnd):
         return None
     return element
+
+
+def popup_action(root, active, index, rev):
+    """Resolve a snapshot button to a single Invoke, without sending any input."""
+    if (not rev or _LAST_REVS.get(root) != rev or _LAST_SURFACE.get(root) != active
+            or root == active):
+        return None
+    element = _LAST_ELEMENTS.get(root, {}).get(index)
+    if (not element or not element["enabled"] or "inv" not in element["patterns"]
+            or element["type"] not in ("Button", "MenuItem") or not element["name"]
+            or not element["key"].startswith("rid:")):
+        return None
+    x, y = element["x"], element["y"]
+    hit = popup_hit(root, active, x, y)
+    if not hit or input_warning(hit[0]):
+        return None
+    try:
+        node = uia.ControlFromPoint(x, y)
+        for _ in range(3):
+            if not node or node.ProcessId != hit[1] or not node.IsEnabled or node.IsOffscreen:
+                return None
+            if (node.ControlTypeName == element["type"] + "Control"
+                    and (node.Name or "").strip() == element["name"]
+                    and _stable_element_key(node, element["type"], element["name"], {}) == element["key"]):
+                rect = node.BoundingRectangle
+                if element["bounds"] != (rect.left, rect.top, rect.right, rect.bottom):
+                    return None
+                pattern = node.GetInvokePattern()
+                if pattern and popup_hit(root, active, x, y) == hit and _LAST_REVS.get(root) == rev:
+                    return element, pattern
+                return None
+            if node.ControlTypeName not in ("ImageControl", "TextControl"):
+                return None
+            node = node.GetParentControl()
+    except Exception:
+        logger.debug("Popup target could not be verified", exc_info=True)
+    return None
 
 
 def get_last_rev(hwnd: int) -> int:
@@ -536,6 +575,7 @@ def capture_window_state_text(
     region = get_window_capture_region(window)
     clamped_max = max(20, min(500, int(max_nodes)))
 
+    active = ctypes.windll.user32.GetForegroundWindow() if update_cache else None
     elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
@@ -545,6 +585,7 @@ def capture_window_state_text(
         _REV_SEQ += 1
         rev = _REV_SEQ
         _LAST_HWND = hwnd
+        _LAST_SURFACE[hwnd] = active if active == ctypes.windll.user32.GetForegroundWindow() else 0
         _LAST_REVS[hwnd] = rev
         _LAST_SNAPSHOTS[hwnd] = sig_map
         _LAST_ELEMENTS[hwnd] = elements

@@ -33,7 +33,7 @@ def scene(monkeypatch):
         monkeypatch.setattr(module, "input_warning", lambda hwnd: "")
         monkeypatch.setattr(module, "resolve_window_hwnd", lambda title: (12, "app", None))
         monkeypatch.setattr(module, "get_window_capture_region", lambda title: None)
-    for name in ("_LAST_ELEMENTS", "_LAST_REVS", "_LAST_SNAPSHOTS"):
+    for name in ("_LAST_ELEMENTS", "_LAST_REVS", "_LAST_SNAPSHOTS", "_LAST_SURFACE"):
         monkeypatch.setattr(state, name, {})
     monkeypatch.setattr(state, "_LAST_HWND", None)
     monkeypatch.setattr(state, "_REV_SEQ", 0)
@@ -937,3 +937,86 @@ def test_bound_ensure_accepts_missing_name(scene,run_batch,monkeypatch):
     result=run_batch(window="App",steps=[dict(op="ensure_window",launch=False)])
     assert result.startswith("Batch 完成")
     scene.desktop.app.assert_not_called()
+
+@pytest.mark.parametrize("case", ["ok","stale","no_rev","moved","offset","double","system","foreign",
+                                  "renamed","owner_lost","other_popup","other_pid","uncertain","strict"])
+def test_nested_popup_dispatch_is_scoped(scene, run_batch, monkeypatch, case):
+    scene.fg.return_value = 21
+    invoke = Mock(return_value=case != "uncertain")
+    scene.app.GetInvokePattern = lambda: SimpleNamespace(Invoke=invoke)
+    scene.app.ProcessId = 44
+    state.capture_window_state_text()
+    monkeypatch.setattr(batch,"find_matching_windows",lambda _: [{"hwnd":12}])
+    monkeypatch.setattr(batch,"owned_by",lambda root, child: case!="foreign" and (root,child)==(12,21))
+    monkeypatch.setattr(batch,"surface_title",lambda _:"")
+    monkeypatch.setattr(state,"popup_hit",Mock(side_effect=[(22,44),None] if case=="owner_lost"
+                                            else [(22,44),(22,44)]))
+    step = dict(op="click_idx",index=0,rev=2)
+    if case == "no_rev":
+        step.pop("rev")
+    if case == "stale":
+        step["rev"] = 1
+    if case == "offset":
+        step["dx"] = 1
+    if case == "double":
+        step["clicks"] = 2
+    if case == "system":
+        step["pointer"] = "system"
+    if case == "other_pid":
+        scene.app.ProcessId = 87
+    if case == "other_popup":
+        state._LAST_SURFACE[12] = 22
+    if case == "renamed":
+        scene.app.Name = "Another button"
+    if case == "moved":
+        scene.app.BoundingRectangle.left += 1
+    result = run_batch(window="Doc",steps=[step],expect_window="Doc" if case=="strict" else None)
+    if case == "ok":
+        assert "owned Invoke" in result
+    if case == "uncertain":
+        assert "ACTION_UNCERTAIN" in result
+    assert invoke.call_count == int(case in ("ok","uncertain")), result
+    batch._fast_click.assert_not_called()
+
+
+def test_hit_must_be_active_or_its_popup(monkeypatch):
+    from windows_mcp.desktop import window_scope as ws
+    g = ws.win32gui
+    monkeypatch.setattr(g,"GetForegroundWindow",lambda:20)
+    monkeypatch.setattr(g,"WindowFromPoint",lambda _:42)
+    monkeypatch.setattr(g,"IsWindowEnabled",lambda _:True)
+    monkeypatch.setattr(ws.win32process,"GetWindowThreadProcessId",lambda _:(4,5))
+    monkeypatch.setattr(ws,"owned_by",lambda a,b:(a,b) in ((10,20),(20,21),(10,23)))
+    for target in (10,20,21,23):
+        monkeypatch.setattr(g,"GetAncestor",lambda *_:target)
+        assert ws.popup_hit(10,20,5,5) == ((target,5) if target in (20,21) else None)
+
+
+def test_menu_can_settle_without_replay(scene,run_batch,monkeypatch):
+    monkeypatch.setattr(batch,"find_matching_windows",lambda _: [{"hwnd":12}])
+    monkeypatch.setattr(batch,"owned_by",lambda a,b:(a,b)==(12,21))
+    def switch(key):
+        if key == "b":
+            scene.fg.return_value = 21
+    scene.desktop.shortcut.side_effect = switch
+    def settle(delay):
+        if delay == 0.025:
+            scene.fg.return_value = 12
+    batch._sleep_interruptible.side_effect = settle
+    result = run_batch(window="Doc",steps=[dict(op="shortcut",keys=["alt+f","b"]),dict(op="shortcut",keys="tab")])
+    assert result.startswith("Batch 完成"),result
+    assert scene.desktop.shortcut.call_args_list == [call("alt+f"),call("b"),call("tab")]
+    batch._sleep_interruptible.assert_any_call(0.085)
+
+
+def test_interval_and_modal_paste(scene,run_batch,monkeypatch):
+    with pytest.raises(ValueError):
+        run_batch(steps=[dict(op="shortcut",keys=["alt+f","o"],interval=3)])
+    scene.fg.return_value = 21
+    monkeypatch.setattr(batch,"find_matching_windows",lambda _: [{"hwnd":12}])
+    monkeypatch.setattr(batch,"owned_by",lambda a,b:(a,b)==(12,21))
+    monkeypatch.setattr(batch,"surface_title",lambda _:"")
+    result=run_batch(window="Doc",steps=[dict(op="paste",text="sensitive")])
+    assert "click_idx(index,rev)" in result
+    batch.uia.SetClipboardText.assert_not_called()
+    scene.desktop.shortcut.assert_not_called()

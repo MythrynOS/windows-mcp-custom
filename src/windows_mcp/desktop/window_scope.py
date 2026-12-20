@@ -54,3 +54,22 @@ def surface_title(hwnd):
         return win32gui.GetWindowText(hwnd)[:100]
     except Exception:
         return ""
+
+
+def popup_hit(root, active, x, y):
+    """Only the active owned popup or a popup it owns, never the underlying document."""
+    try:
+        if not owned_by(root, active) or win32gui.GetForegroundWindow() != active:
+            return None
+        hit = win32gui.WindowFromPoint((x, y))
+        if not hit or not win32gui.IsWindowEnabled(hit):
+            return None
+        surface = win32gui.GetAncestor(hit, win32con.GA_ROOT)
+        if surface != active and not owned_by(active, surface):
+            return None
+        pid = win32process.GetWindowThreadProcessId(hit)[1]
+        if pid != win32process.GetWindowThreadProcessId(root)[1]:
+            return None
+        return surface, pid
+    except Exception:
+        return None

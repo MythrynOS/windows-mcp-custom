@@ -69,6 +69,7 @@ from windows_mcp.tools.window_state import (
     extract_window_section_text,
     find_matching_windows,
     get_cached_element,
+    popup_action,
     get_window_capture_region,
     resolve_window_hwnd,
 )
@@ -190,6 +191,8 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
                     _validate_input_steps(nested, depth + 1)
         if op == "shortcut":
             _chords(step)
+            if "interval" in step and not 0.025 <= _parse_wait(step["interval"]) <= 0.5:
+                raise ValueError("shortcut.interval 需要 0.025 到 0.5 秒。")
         if "window" in step and not (isinstance(step["window"], str) and step["window"].strip()):
             raise ValueError("步骤 window 需要非空标题。")
         if op in ("ensure_window", "switch") and not str(step.get("name") or step.get("window") or "").strip():
@@ -313,6 +316,36 @@ def _check_expect_window(
     )
 
 
+def _invoke_popup(owner, step, root, active, wait_after):
+    idx, rev = int(step["index"]), int(step["rev"])
+    resolved = popup_action(root, active, idx, rev)
+    if not resolved:
+        raise _BatchYield("[STALE_INDEX] 附属窗口按钮、位置或版本已变，未派发。按最新状态重新定位。")
+    el, pattern = resolved
+    escape_guard.check()
+    owner.checkpoint_current()
+    _check_selection(owner)
+    if _foreground_root() != active or not owned_by(root, active):
+        raise _BatchYield("[FOCUS_CHANGED] 附属窗口已变化，未派发。")
+    activity.update(hit={"x": el["x"], "y": el["y"], "pulse": True})
+    try:
+        confirmed = pattern.Invoke(waitTime=0)
+    except Exception as exc:
+        raise _BatchYield("[ACTION_UNCERTAIN] 附属控件可能已触发，先核对结果，禁止重放。") from exc
+    if not confirmed:
+        raise _BatchYield("[ACTION_UNCERTAIN] 附属控件未确认，先核对结果，禁止重放。")
+    owner.record_step_current()
+    _sleep_interruptible(wait_after)
+    return f"click_idx(#{idx} owned Invoke, rev={rev})"
+
+
+def _popup_index(step):
+    return (step["op"] == "click_idx" and step.get("rev") is not None
+            and step.get("pointer", "auto") in ("auto", "virtual")
+            and step.get("button", "left") == "left" and step.get("clicks", 1) == 1
+            and not step.get("dx") and not step.get("dy"))
+
+
 def _step_guard(cfg, step, idx, owner):
     """Only the implicit window guard follows a verified owned surface."""
     expected = cfg.get("expect_window")
@@ -334,6 +367,20 @@ def _step_guard(cfg, step, idx, owner):
             _sleep_interruptible(0.015)
             fg = _foreground_root()
             if fg:
+                break
+    if (fg != parent and not child and not _popup_index(step)
+            and cfg.get("last_shortcut") and owned_by(parent, fg)):
+        # After a menu shortcut an owned window can survive briefly. Only wait
+        # for it to close; never send Esc, refocus, or replay the shortcut.
+        for _ in range(6):
+            owner.checkpoint_current()
+            _check_selection(owner)
+            _sleep_interruptible(0.025)
+            current = _foreground_root()
+            if current != fg:
+                if current != parent:
+                    return "[FOCUS_CHANGED] 附属窗口已切换，先核对新窗口。"
+                fg = current
                 break
     if parent == fg and child and child != root and step["op"] not in ("if_text", "while_not_text"):
         aliases = find_matching_windows(child)
@@ -358,13 +405,15 @@ def _step_guard(cfg, step, idx, owner):
         windows = find_matching_windows(child)
         allowed = (len(windows) == 1 and windows[0]["hwnd"] == fg
                    and windows[0]["title"] == child and owned_by(parent, fg))
+    elif _popup_index(step):
+        allowed = owned_by(parent, fg)
     elif step["op"] in ("shortcut", "click", "wait"):
         allowed = menu_of(parent, fg)
     if not allowed:
         if owned_by(parent, fg) and not input_warning(fg):
             title = surface_title(fg)
             hint = (f"已确认所属弹窗，核对后将步骤 window 设为 {title!r}。" if title
-                    else "出现无标题附属窗口，先用窗口截图核对或切换到控件操作。")
+                    else "无标题附属窗口。先核对当前界面，用原窗口和最新 click_idx(index,rev) 单击已确认的 [inv] 按钮。不要用坐标或向未确认的弹窗粘贴。")
             return f"[FOCUS_CHANGED] 第 {idx} 步未执行。{hint}"
         return input_warning(parent) or f"[FOCUS_CHANGED] 第 {idx} 步未执行，核对弹窗完整标题后用步骤 window 指定。"
     warning = input_warning(parent) or input_warning(fg)
@@ -378,6 +427,9 @@ def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
     seq = _chords(step)
     _charge_op(cfg, len(seq) - 1)
     root = cfg.get("default_window")
+    # Ribbon / menu navigation is asynchronous, unlike ordinary text chords.
+    menu_sequence = any("alt" in k.lower().split("+") for k in seq)
+    interval = _parse_wait(step.get("interval"), 0.085 if menu_sequence else 0.025)
     for pos, chord in enumerate(seq):
         escape_guard.check()
         owner.checkpoint_current()
@@ -419,7 +471,9 @@ def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
             if is_esc:
                 escape_guard.flush_after_ai_esc()
         if pos + 1 < len(seq):
-            _sleep_interruptible(0.025)
+            _sleep_interruptible(interval)
+    if menu_sequence and "wait_after" not in step:
+        wait_after = max(wait_after, 0.10)
     if wait_after:
         _sleep_interruptible(wait_after)
     return f"shortcut({', '.join(seq)})"
@@ -828,6 +882,13 @@ def _run_step(
         transition = cfg.pop("transition", None)
         if transition:
             parent, active = transition
+            if dest == parent and _popup_index(step):
+                if fg != active or not owned_by(parent, fg):
+                    raise _BatchYield("[FOCUS_CHANGED] 附属窗口已变化，未派发。")
+                warning = input_warning(parent) or input_warning(active)
+                if warning:
+                    raise _BatchYield(warning)
+                return _invoke_popup(owner, step, parent, active, wait_after)
             if (fg != active or (dest == parent and not menu_of(parent, fg))
                     or (dest != parent and (dest != fg or not owned_by(parent, fg)))):
                 raise _BatchYield("[FOCUS_CHANGED] 菜单或对话框已变化。")
@@ -1797,7 +1858,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 if step["op"] not in ("switch", "ensure_window"):
                     try:
                         err = _step_guard(ctx_cfg, step, idx, owner)
-                    except (EscapeAbortedError, ControlBlocked):
+                    except (EscapeAbortedError, ControlBlocked, _BatchYield):
                         raise
                     except Exception as exc:
                         raise _BatchYield("[FOCUS_CHANGED] 无法核实前台归属，未派发。") from exc
@@ -1808,6 +1869,7 @@ def register(mcp, *, get_desktop, get_analytics):
                         break
                 activity.update(step["op"], idx, len(parsed_steps))
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
+                ctx_cfg["last_shortcut"] = step["op"] == "shortcut"
                 done_summaries.append(f"{idx}. {summary}")
             except EscapeAbortedError as exc:
                 done_summaries.append(f"{idx}. ABORTED(esc)")

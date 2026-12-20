@@ -16,6 +16,8 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 ## 通用菜单、对话框和故障恢复
 
 - 在同一窗口内把确定的快捷键写成一组，例如 {"op":"shortcut","keys":["ctrl+home","shift+end","ctrl+b"]}。每个元素是一个组合键，最多 16 个。只在已知菜单路径连续使用。新文档、提交、覆盖、陌生菜单前先停下来读界面。
+- 遇无标题附属窗口，先核对弹窗内容和操作权限。若最新状态显示目标按钮 [inv]，用原窗口标题和单步 click_idx(index,rev)，填入实际编号和最新版本。不带偏移，不猜编号。操作后读回。不能自动接受许可、覆盖文件或确认未知弹窗。
+- Alt 菜单键默认留出加载时间，必要时给 shortcut 加 interval=0.15（秒）。按键已派发不代表操作已生效。菜单仍展开时先核对界面。单项受阻先继续其他独立步骤，保存前确认完整路径，不能为减少调用而跳过交付项。
 - 系统会核对菜单归属。已知对话框可保留外层 window，在步骤里另写精确标题，例如 {"op":"shortcut","window":"另存为","keys":"alt+n"}。未识别时先查 WindowState，单独绑定已确认的弹窗，完成后回原窗口。不要为消除报错而关闭校验。
 - ensure_window 可用 name、title 或已绑定的 window。shortcut 接受 shortcut 或 keys。缺失的行尾仅在确认可清空时用 pad_rows=true 补空。遇 [VIRTUAL_UNSUPPORTED] 查看新控件树改用具名操作或快捷键，未知结果禁止补点。
 
