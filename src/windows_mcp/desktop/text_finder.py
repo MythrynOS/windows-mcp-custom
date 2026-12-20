@@ -514,84 +514,37 @@ def _find_in_uia(
     ]
 
 
-def _call_pattern_no_wait(fn: Any, *args: Any) -> bool:
-    """调用 UIA Pattern 方法并显式传 waitTime=0，严格以返回值判断成败（杜绝 500ms 隐藏睡眠与假成功）。"""
-    ret = fn(*args, waitTime=0)
-    return bool(ret)
+class ActionUncertain(RuntimeError):
+    """A dispatched action must never fall through to a second invocation."""
 
 
 def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> str | None:
-    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回实际命中的方式名，不支持或失败返回 None。"""
     act = (action or "").strip().lower()
-    if act == "invoke":
-        get_inv = getattr(ctrl, "GetInvokePattern", None)
-        if callable(get_inv):
-            try:
-                pat = get_inv()
-                if pat is not None and _call_pattern_no_wait(pat.Invoke):
-                    return "invoke"
-            except Exception:
-                pass
-        # 侧边栏 ListItem / TabItem / TreeItem 常见为 SelectionItemPattern（即使控件缺 GetInvokePattern 也会探测）
-        get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
-        if callable(get_sel):
-            try:
-                sel = get_sel()
-                if sel is not None and _call_pattern_no_wait(sel.Select):
-                    return "select"
-            except Exception:
-                pass
-        return None
-    if act == "select":
-        get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
-        if callable(get_sel):
-            try:
-                sel = get_sel()
-                if sel is not None and _call_pattern_no_wait(sel.Select):
-                    return "select"
-            except Exception:
-                pass
-        return None
-    if act == "expand":
-        get_exp = getattr(ctrl, "GetExpandCollapsePattern", None)
-        if callable(get_exp):
-            try:
-                pat = get_exp()
-                if pat is not None and _call_pattern_no_wait(pat.Expand):
-                    return "expand"
-            except Exception:
-                pass
-        return None
-    if act == "collapse":
-        get_exp = getattr(ctrl, "GetExpandCollapsePattern", None)
-        if callable(get_exp):
-            try:
-                pat = get_exp()
-                if pat is not None and _call_pattern_no_wait(pat.Collapse):
-                    return "collapse"
-            except Exception:
-                pass
-        return None
-    if act == "toggle":
-        get_tog = getattr(ctrl, "GetTogglePattern", None)
-        if callable(get_tog):
-            try:
-                pat = get_tog()
-                if pat is not None and _call_pattern_no_wait(pat.Toggle):
-                    return "toggle"
-            except Exception:
-                pass
-        return None
-    if act == "set_value":
-        get_val = getattr(ctrl, "GetValuePattern", None)
-        if callable(get_val):
-            try:
-                pat = get_val()
-                if pat is not None and _call_pattern_no_wait(pat.SetValue, "" if value is None else str(value)):
-                    return "set_value"
-            except Exception:
-                pass
-        return None
+    patterns = {
+        "invoke": ("GetInvokePattern", "Invoke"),
+        "select": ("GetSelectionItemPattern", "Select"),
+        "expand": ("GetExpandCollapsePattern", "Expand"),
+        "collapse": ("GetExpandCollapsePattern", "Collapse"),
+        "toggle": ("GetTogglePattern", "Toggle"),
+        "set_value": ("GetValuePattern", "SetValue"),
+    }
+    for kind in (("invoke", "select") if act == "invoke" else (act,)):
+        if kind not in patterns:
+            continue
+        getter, method = patterns[kind]
+        try:
+            fn = getattr(getattr(ctrl, getter)(), method)
+        except Exception:
+            continue
+        args = ("" if value is None else str(value),) if kind == "set_value" else ()
+        escape_guard.check()
+        try:
+            ok = fn(*args, waitTime=0)
+        except Exception as exc:
+            raise ActionUncertain("控件操作结果未知，核对后继续，禁止重放。") from exc
+        if not ok:
+            raise ActionUncertain("控件未确认，先核对结果，禁止重放。")
+        return kind
     return None
 
 
@@ -608,7 +561,7 @@ def uia_action_by_text(
 ) -> dict[str, Any] | None:
     """按名称查找控件并优先执行原生 UIA Pattern 动作（waitTime=0，严格不跨同名控件重放）。
 
-    越界 index 返回 None，不静默回退到首项；找不到或执行失败返回 None，便于上层安全决定是否回落。
+    未派发时返回 None。派发后结果未知时抛出 ActionUncertain。
     """
     escape_guard.check()
     matches = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)

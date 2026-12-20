@@ -499,7 +499,7 @@ def test_ensure_uses_resolved_handle_not_fuzzy_title(scene, monkeypatch):
     scene.desktop.app.assert_not_called()
 
 
-@pytest.mark.parametrize("cell", ["A0", " X1", "XFE1", "Z1048577", "C2:D3", "=A2", None, "A2!B3"])
+@pytest.mark.parametrize("cell", ["A0", " X1", "XFE1", "Z1048577", "D3:C2", "A1:B3:C5", "A1:A34", "=A2", None, "A2!B3"])
 def test_malformed_cell_rejected_before_input(cell, run_batch):
     with pytest.raises(ValueError, match="Excel|单元格"):
         run_batch(steps=[{"op":"click", "loc":[5, 6]}, {"op":"select_cell", "cell":cell}])
@@ -737,3 +737,203 @@ def test_post_paste_waits_only_for_transient_missing_sheet(scene, monkeypatch, n
             batch._run_step(scene.desktop, Mock(), arg)
         batch._sleep_interruptible.assert_not_called()
     scene.desktop.shortcut.assert_called_once_with("ctrl+v")
+
+
+def test_batch_sequence_crosses_only_expected_menus(scene, run_batch, monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd": 12}])
+    monkeypatch.setattr(batch, "menu_of", lambda parent, popup: (parent, popup) == (12, 13))
+    scene.desktop.shortcut.side_effect = lambda k: setattr(scene.fg, "return_value", {"alt+f":13, "a":12}[k])
+    for steps in ([{"op":"shortcut","keys":["alt+f","a"]}],
+                  [{"op":"shortcut","key":"alt+f"}, {"op":"shortcut","keys":"a"}]):
+        scene.desktop.shortcut.reset_mock()
+        result = run_batch(window="app", steps=steps)
+        assert result.startswith("Batch 完成"), result
+        assert scene.desktop.shortcut.call_args_list == [call("alt+f"), call("a")]
+    scene.desktop.shortcut.reset_mock()
+    result = run_batch(window="app", expect_window="app", steps=[{"op":"shortcut","sequence":["alt+f","a"]}])
+    assert "FOCUS_CHANGED" in result
+    scene.desktop.shortcut.assert_called_once_with("alt+f")
+
+
+def test_cross_document_no_replay(scene, run_batch, monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd": 12}])
+    monkeypatch.setattr(batch, "menu_of", lambda *_: False)
+    scene.desktop.shortcut.side_effect = lambda k: setattr(scene.fg, "return_value", 17)
+    result = run_batch(window="app", steps=[{"op":"shortcut","keys":["alt+f","a","enter"]},
+                                            {"op":"shortcut","keys":"enter"}], stop_on_error=False)
+    assert "FOCUS_CHANGED" in result and "1/3" in result
+    scene.desktop.shortcut.assert_called_once_with("alt+f")
+
+
+@pytest.mark.parametrize("owned,child,ok", [(True,"Save copy",True), (False,"Save copy",False),
+                                             (True,"Save",False), (True,None,False)])
+def test_dialog_requires_title_and_owner(scene, run_batch, monkeypatch, owned, child, ok):
+    scene.fg.return_value = 21
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd":12}] if name=="doc"
+                        else [{"hwnd":21, "title":"Save copy"}])
+    monkeypatch.setattr(batch, "resolve_window_hwnd", lambda t:(21 if t==child else 12, t, None))
+    monkeypatch.setattr(batch, "owned_by", lambda a,b: owned and (a,b)==(12,21))
+    monkeypatch.setattr(batch, "menu_of", lambda *_:False)
+    step = {"op":"shortcut","keys":"tab"}
+    if child:
+        step["window"] = child
+    result = run_batch(window="doc", steps=[step])
+    assert result.startswith("Batch 完成") == ok
+    assert scene.desktop.shortcut.call_count == int(ok)
+
+
+@pytest.mark.parametrize("extra", [{"keys":[]}, {"keys":["a","nonesuch"]}, {"key":"b","shortcut":"a"},
+                                   {"sequence":["x"]*17}, {"keys":["a",12]}])
+def test_invalid_keys_fail_before_click(scene, run_batch, extra):
+    with pytest.raises(ValueError):
+        run_batch(steps=[{"op":"click","loc":[5,5]}, {"op":"shortcut",**extra}])
+    scene.desktop.shortcut.assert_not_called()
+    batch._fast_click.assert_not_called()
+
+
+def test_alias_conflicts_and_explicit_padding():
+    parsed = batch._parse_steps([{"op":"ensure_window","title":"Editor"}, {"op":"shortcut","keys":["ctrl","s"]},
+                                 {"op":"select_cell","range":"C2:D3"},
+                                 {"op":"paste_grid","pad_rows":True,"data":[[1],[2,3]]}])
+    batch._validate_input_steps(parsed)
+    assert parsed[0]["name"] == "Editor" and batch._chords(parsed[1]) == ["ctrl+s"]
+    assert parsed[2]["cell"] == "C2:D3" and parsed[3]["rows"] == [[1,None],[2,3]]
+    with pytest.raises(ValueError):
+        batch._parse_steps([{"op":"ensure_window","app":"Editor","name":"Other"}])
+
+
+def test_keyboard_sequence_charges_all_actions(scene):
+    with pytest.raises(RuntimeError, match="预算"):
+        batch._run_step(scene.desktop, Mock(), {"op":"shortcut","shortcut":["a","b"]},
+                        ctx_cfg={"ops_limit":1,"ops_used":0})
+    scene.desktop.shortcut.assert_not_called()
+
+
+def test_sequence_user_interaction_stops_next_key(scene, run_batch):
+    owner = batch.get_controller()
+    owner.cooperative = owner.enabled = True
+    owner._mouse_down, owner._pressed = set(), set()
+    owner.interaction_epoch = owner.checked_epoch = 1
+    scene.desktop.shortcut.side_effect = lambda k: setattr(owner,"interaction_epoch",2)
+    result = run_batch(steps=[{"op":"shortcut","keys":["alt+f","s"]}])
+    assert "[AUTO_RECOVER]" in result
+    scene.desktop.shortcut.assert_called_once_with("alt+f")
+
+
+def test_legacy_default_is_exactly_once(isolated_cursor):
+    sc = isolated_cursor
+    invoke = Mock(return_value=True)
+    sc.app.GetLegacyIAccessiblePattern = lambda: SimpleNamespace(Role=43,DefaultAction="Press",DoDefaultAction=invoke)
+    assert "LegacyDefault" in batch._run_step(sc.desktop,sc.owner,dict(op="click",loc=[20,30]))
+    invoke.assert_called_once_with(waitTime=0)
+    invoke.return_value = False
+    with pytest.raises(batch._BatchYield,match="ACTION_UNCERTAIN"):
+        batch._run_step(sc.desktop,sc.owner,dict(op="click",loc=[20,30]))
+    assert invoke.call_count == 2
+
+
+def test_label_resolves_only_direct_actionable_parent(isolated_cursor,monkeypatch):
+    sc = isolated_cursor
+    monkeypatch.setattr(batch.pointer_ops.win32process, "GetWindowThreadProcessId",lambda _: (2,9))
+    hit = Element("icon",[10],parent=sc.app,kind="Image")
+    hit.ProcessId = sc.app.ProcessId = 9
+    sc.point.return_value = hit
+    action = Mock(return_value=True)
+    sc.app.GetInvokePattern = lambda:SimpleNamespace(Invoke=action)
+    assert "Parent.Invoke" in batch._run_step(sc.desktop,sc.owner,dict(op="click",loc=[20,30]))
+    sc.app.ProcessId = 10
+    with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
+        batch._run_step(sc.desktop,sc.owner,dict(op="click",loc=[20,30]))
+    action.assert_called_once()
+
+
+def test_pattern_uncertainty_stops_fallback(scene,run_batch,monkeypatch):
+    from windows_mcp.desktop import text_finder as finder
+    monkeypatch.setattr(finder,"escape_guard",batch.escape_guard)
+    invoke = Mock(return_value=False)
+    scene.app.GetInvokePattern = lambda: SimpleNamespace(Invoke=invoke)
+    monkeypatch.setattr(finder,"_iter_uia_matches", lambda *a,**k:[{"ctrl":scene.app}])
+    result = run_batch(steps=[{"op":"invoke_text","text":"Save"},{"op":"shortcut","keys":"enter"}],
+                       stop_on_error=False)
+    assert "ACTION_UNCERTAIN" in result
+    invoke.assert_called_once()
+    batch._fast_click.assert_not_called()
+    scene.desktop.shortcut.assert_not_called()
+
+def test_owned_menu_chain_rejects_dialog_sibling_and_foreign_pid(monkeypatch):
+    from windows_mcp.desktop import window_scope as ws
+    gw = ws.win32gui
+    monkeypatch.setattr(gw,"IsWindowVisible",lambda _:True)
+    monkeypatch.setattr(gw,"IsWindowEnabled",lambda _:True)
+    monkeypatch.setattr(gw,"GetWindow",lambda h,_:{13:12,14:13,15:12,16:12}.get(h,0))
+    monkeypatch.setattr(gw,"GetClassName",lambda h:"#32770" if h==15 else "#32768")
+    monkeypatch.setattr(gw,"GetWindowLong",lambda *_:ws.win32con.WS_POPUP)
+    monkeypatch.setattr(ws.win32process,"GetWindowThreadProcessId",lambda h:(3,8 if h==16 else 7))
+    assert ws.menu_of(12,14)
+    assert not ws.menu_of(12,15)
+    assert not ws.menu_of(12,16)
+    assert not ws.menu_of(13,15)
+
+
+def test_missing_foreground_can_settle_before_input(scene, run_batch, monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd":12}])
+    scene.fg.side_effect = [0,12,12,12,12,12,12]
+    result = run_batch(window="app",steps=[dict(op="shortcut",keys="tab")])
+    assert result.startswith("Batch 完成")
+    scene.desktop.shortcut.assert_called_once_with("tab")
+
+
+def test_sequence_checks_escape_between_chords(scene,run_batch):
+    def after(_):
+        batch.escape_guard.check.side_effect = batch.EscapeAbortedError("stop")
+    scene.desktop.shortcut.side_effect = after
+    result = run_batch(steps=[dict(op="shortcut",keys=["ctrl+home","tab","enter"])])
+    assert "[ESC_ABORT]" in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+home")
+
+
+def test_native_button_race_and_timeout_never_repeat(isolated_cursor,monkeypatch):
+    sc = isolated_cursor
+    ptr = batch.pointer_ops
+    sc.point.return_value = None
+    send = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr(ptr.win32gui, "SendMessageTimeout", send)
+    monkeypatch.setattr(ptr, "_button_at", Mock(side_effect=[30,31,30,30]))
+    with pytest.raises(ptr.PointerStop,match="RECHECK_TARGET"):
+        ptr.click(sc.owner,20,30,12)
+    send.assert_not_called()
+    with pytest.raises(ptr.PointerStop,match="ACTION_UNCERTAIN"):
+        ptr.click(sc.owner,20,30,12)
+    send.assert_called_once()
+
+
+def test_visible_range_checks_both_endpoints_and_marks_progress(monkeypatch):
+    import win32process
+    from windows_mcp.tools import grid
+    from windows_mcp.uia.enums import PatternId as P
+    monkeypatch.setattr(win32process,"GetWindowThreadProcessId",lambda _: (1,42))
+    monkeypatch.setattr(grid,"worksheet",lambda _: 30)
+    cells = {}
+    for name in ("B2","D3"):
+        selection = SimpleNamespace(IsSelected=True,Select=Mock(return_value=True))
+        cells[name] = SimpleNamespace(Name=name,ProcessId=42,ClassName="XLSpreadsheetCell",
+                                     IsPassword=False,IsOffscreen=False,GetPattern=lambda _,p=selection:p)
+    plane = SimpleNamespace(RowCount=8,ColumnCount=8,GetItem=lambda r,c:cells[grid._cell_name(r,c)])
+    monkeypatch.setattr(grid,"_locate",lambda *_:("Page",plane,0,0))
+    monkeypatch.setattr(batch.uia,"GetFocusedControl",lambda:cells["B2"])
+    extend = Mock()
+    def run():
+        return grid.grid_action({"op":"select_cell","cell":"B2:D3"},12,Mock(),Mock(),extend=extend)
+    assert run()==("Page",{})
+    assert extend.call_args_list == [call("shift+right"),call("shift+right"),call("shift+down")]
+    cells["D3"].IsOffscreen = True
+    with pytest.raises(grid.GridUnavailable):
+        run()
+    cells["B2"].GetPattern(P.SelectionItemPattern).Select.assert_called_once()
+
+
+def test_bound_ensure_accepts_missing_name(scene,run_batch,monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda _: [{"hwnd":12,"title":"App"}])
+    result=run_batch(window="App",steps=[dict(op="ensure_window",launch=False)])
+    assert result.startswith("Batch 完成")
+    scene.desktop.app.assert_not_called()

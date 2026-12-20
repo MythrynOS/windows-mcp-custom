@@ -13,10 +13,16 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 - 常规批次不截图。screenshot_after="auto" 在失败且目标仍在前台时尝试截图，视觉判断和最终凭证显式用 true。需要控件树才用 return_state=true，优先局部 region。像素按本次图片的原点和比例换算，控件坐标直接用。
 - 优先 invoke_text、set_value。协作模式下 Click 和 Batch 默认只用原生单击，point 和 move 仅指示。遇 [VIRTUAL_UNSUPPORTED] 改用控件或快捷键，不重放。只有用户明确同意共用鼠标时才可用 Batch 的 pointer="system"。type 必须传 loc，已有焦点用 paste(text)，仅替换整栏时 clear=true。
 
+## 通用菜单、对话框和故障恢复
+
+- 在同一窗口内把确定的快捷键写成一组，例如 {"op":"shortcut","keys":["ctrl+home","shift+end","ctrl+b"]}。每个元素是一个组合键，最多 16 个。只在已知菜单路径连续使用。新文档、提交、覆盖、陌生菜单前先停下来读界面。
+- 系统会核对菜单归属。已知对话框可保留外层 window，在步骤里另写精确标题，例如 {"op":"shortcut","window":"另存为","keys":"alt+n"}。未识别时先查 WindowState，单独绑定已确认的弹窗，完成后回原窗口。不要为消除报错而关闭校验。
+- ensure_window 可用 name、title 或已绑定的 window。shortcut 接受 shortcut 或 keys。缺失的行尾仅在确认可清空时用 pad_rows=true 补空。遇 [VIRTUAL_UNSUPPORTED] 查看新控件树改用具名操作或快捷键，未知结果禁止补点。
+
 ## Excel
 
 - 只在目标工作表和可覆盖范围已确认后录入。示例为 {"window":"实际工作簿标题","progress":"录入并核对金额","steps":[{"op":"paste_grid","sheet":"Sheet1","start":"A1","rows":[["单价","数量","金额"],[12,3,"=A2*B2"]]},{"op":"read_cells","sheet":"Sheet1","cells":["C2"]}]}。仅运行用户授权的公式。display 仅核对显示值，sample 仅抽查，公式只检查结果变化。遇 GRID_UNVERIFIED 先读回，只补缺项，勿整块重贴。
-- select_cell(cell,sheet) 精确选中一个可见单元格。read_cells 每次核对 1–16 格界面值。切表用 shortcut 的 ctrl+pageup 或 ctrl+pagedown，紧接带目标 sheet 的 read_cells 验证，可在同批执行。地址或工作表不符时会停止后续输入。离屏、合并单元格或格式颜色用定位后局部核验。
+- select_cell(cell,sheet) 可选可见单格或矩形（如 A1:D1），横纵合计最多扩选 32 步，核对后再应用格式。read_cells 每次核对 1–16 格界面值。切表用 shortcut 的 ctrl+pageup 或 ctrl+pagedown，紧接带目标 sheet 的 read_cells 验证，可在同批执行。地址或工作表不符时会停止后续输入。离屏、合并单元格或格式颜色用定位后局部核验。
 - 完成前根据原始数据复算。用户要求保存时核对完整路径，按要求重开复验。模型推算、读值、公式和样式证据应区分。
 
 ## 接管与权限

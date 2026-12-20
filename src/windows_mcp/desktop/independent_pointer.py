@@ -1,6 +1,10 @@
 """Cooperative mouse operations target visible UIA elements, never the user's cursor."""
 
 import win32gui
+import win32con
+import win32process
+
+from windows_mcp.uia.enums import PatternId
 
 from windows_mcp import uia
 from windows_mcp.desktop import activity
@@ -64,9 +68,13 @@ def element(owner, hwnd, x, y):
     return ctrl
 
 
-def dispatch(owner, hwnd, x, y, ctrl, action, *, pulse=True):
+def dispatch(owner, hwnd, x, y, ctrl, action, *, pulse=True, parent=None):
     # Hit-testing again matters even when a popup shares the original HWND.
     current = element(owner, hwnd, x, y)
+    if parent is not None:
+        live = current.GetParentControl()
+        if not live or not live.IsEnabled or live.IsOffscreen or not uia.ControlsAreSame(parent, live):
+            raise PointerStop("[RECHECK_TARGET] 父控件已改变。")
     if not uia.ControlsAreSame(ctrl, current):
         raise PointerStop("[RECHECK_TARGET] 目标控件已改变。")
     guard(owner, hwnd, x, y)
@@ -80,25 +88,101 @@ def dispatch(owner, hwnd, x, y, ctrl, action, *, pulse=True):
     owner.record_step_current()
 
 
-def click(owner, x, y, hwnd):
-    ctrl = element(owner, hwnd, x, y)
+def _try_node(owner, hwnd, x, y, hit, ctrl, *, parent=False):
     for getter, method in (("GetInvokePattern", "Invoke"), ("GetSelectionItemPattern", "Select"),
                            ("GetTogglePattern", "Toggle"), ("GetExpandCollapsePattern", "Expand")):
-        pattern = getattr(ctrl, getter, lambda: None)()
-        if pattern is None:
-            continue
-        if method == "Expand":
-            if pattern.ExpandCollapseState not in (0, 1):
+        try:
+            get = getattr(ctrl, getter, None)
+            # Custom controls sometimes expose patterns without typed wrappers.
+            pattern = (get() if get else ctrl.GetPattern(getattr(PatternId, getter[3:])))
+            if pattern is None:
                 continue
-            if pattern.ExpandCollapseState == 1:
-                method = "Collapse"
-        action = getattr(pattern, method)
-        dispatch(owner, hwnd, x, y, ctrl, lambda: action(waitTime=0))
+            if method == "Expand":
+                state = pattern.ExpandCollapseState
+                if state not in (0, 1):
+                    continue
+                method = "Collapse" if state == 1 else "Expand"
+            action = getattr(pattern, method)
+        except Exception:
+            continue  # capability discovery only
+        dispatch(owner, hwnd, x, y, hit, lambda: action(waitTime=0), parent=ctrl if parent else None)
         return method
-    if getattr(ctrl, "ControlType", None) == uia.ControlType.EditControl:
-        dispatch(owner, hwnd, x, y, ctrl, ctrl.SetFocus)
+    if not parent and getattr(ctrl, "ControlType", None) == uia.ControlType.EditControl:
+        dispatch(owner, hwnd, x, y, hit, ctrl.SetFocus)
         return "SetFocus"
-    unsupported()
+    try:
+        legacy = ctrl.GetLegacyIAccessiblePattern()
+        # Only actionable MSAA roles: menu item, link, list item, tab, button,
+        # check box, radio button. Avoid document, window and edit defaults.
+        if (not legacy or legacy.Role not in {12, 30, 34, 37, 43, 44, 45}
+                or not (legacy.DefaultAction or "").strip()):
+            return None
+    except Exception:
+        return None
+    dispatch(owner, hwnd, x, y, hit, lambda: legacy.DoDefaultAction(waitTime=0),
+             parent=ctrl if parent else None)
+    return "LegacyDefault"
+
+
+def _button_at(hwnd, x, y):
+    try:
+        child = win32gui.WindowFromPoint((x, y))
+        if (child and win32gui.IsChild(hwnd, child)
+                and win32gui.GetClassName(child).lower() == "button"
+                and win32gui.GetWindowLong(child, win32con.GWL_STYLE) & 15 in (0, 1)
+                and win32gui.IsWindowEnabled(child) and win32gui.IsWindowVisible(child)
+                and win32process.GetWindowThreadProcessId(hwnd) == win32process.GetWindowThreadProcessId(child)):
+            return child
+    except Exception:
+        pass
+    return None
+
+
+def _native_button(owner, hwnd, x, y):
+    child = _button_at(hwnd, x, y)
+    if not child:
+        unsupported()
+    guard(owner, hwnd, x, y)
+    if _button_at(hwnd, x, y) != child:
+        raise PointerStop("[RECHECK_TARGET] 原生按钮已变。")
+    activity.update(hit={"x": x, "y": y, "pulse": True})
+    try:
+        # BM_CLICK has no success value. Do not retry a timed out dispatch.
+        result = win32gui.SendMessageTimeout(child, win32con.BM_CLICK, 0, 0, 0x22, 400)
+        if not result or not result[0]:
+            raise RuntimeError("no acknowledgement")
+    except Exception as exc:
+        raise PointerStop("[ACTION_UNCERTAIN] 原生按钮可能已触发，核对结果，禁止重放。") from exc
+    owner.record_step_current()
+    return "BM_CLICK:sent"
+
+
+def click(owner, x, y, hwnd):
+    guard(owner, hwnd, x, y)
+    try:
+        ctrl = uia.ControlFromPoint(x, y)
+    except Exception:
+        ctrl = None
+    if ctrl is None:
+        return _native_button(owner, hwnd, x, y)
+    if not ctrl.IsEnabled or ctrl.IsOffscreen:
+        unsupported()
+    used = _try_node(owner, hwnd, x, y, ctrl, ctrl)
+    if used:
+        return used
+    # A label or icon may cover its button. Never explore arbitrary ancestors.
+    if getattr(ctrl, "ControlTypeName", "") in ("TextControl", "ImageControl"):
+        parent = ctrl.GetParentControl()
+        if (parent and parent.ControlTypeName in {"ButtonControl", "MenuItemControl", "TabItemControl",
+                                                   "CheckBoxControl", "RadioButtonControl", "HyperlinkControl"}
+                and parent.IsEnabled and not parent.IsOffscreen and parent.ProcessId == ctrl.ProcessId
+                and parent.ProcessId == win32process.GetWindowThreadProcessId(hwnd)[1]):
+            rect = parent.BoundingRectangle
+            if rect.left <= x < rect.right and rect.top <= y < rect.bottom:
+                used = _try_node(owner, hwnd, x, y, ctrl, parent, parent=True)
+                if used:
+                    return "Parent." + used
+    return _native_button(owner, hwnd, x, y)
 
 
 def focus_field(desktop, owner, hwnd, x, y):

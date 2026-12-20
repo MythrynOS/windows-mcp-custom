@@ -74,6 +74,17 @@ def address(value):
     return row, col
 
 
+def selection_bounds(cell):
+    parts = cell.split(":") if isinstance(cell, str) else [cell]
+    if len(parts) > 2:
+        raise ValueError("单元格区域应为 A1:D4。")
+    top, left = address(parts[0])
+    bottom, right = address(parts[-1])
+    if bottom < top or right < left or bottom - top + right - left > 32:
+        raise ValueError("单元格区域请从左上到右下，横纵合计最多扩选 32 步。")
+    return bottom - top, right - left
+
+
 def validate_grid_step(step):
     op = step["op"]
     common = {"op", "action", "window", "wait_after", "sheet"}
@@ -87,7 +98,7 @@ def validate_grid_step(step):
             address(cell)
         common.add("cells")
     elif op == "select_cell":
-        address(step.get("cell"))
+        selection_bounds(step.get("cell"))
         common.add("cell")
     else:
         common.update(("rows", "start"))
@@ -177,7 +188,7 @@ def pending_cells(expected, before, after):
     return pending
 
 
-def grid_action(step, hwnd, check, mark, *, probe_rows=None):
+def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
     """Read displayed cell values or select a visible cell, without the system pointer."""
     import win32process
     from windows_mcp import uia
@@ -186,6 +197,12 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None):
     expected = step.get("sheet")
     select = probe_rows is None and step["op"] != "read_cells"
     cell = step.get("cell") or step.get("start")
+    end_cell = None
+    if select and cell and ":" in cell:
+        down, right = selection_bounds(cell)
+        cell, end_cell = cell.upper().split(":")
+        if not extend:
+            raise GridUnavailable("缺少扩选操作。")
     targets = ([cell] if cell else []) if select else step.get("cells", [])
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
     focus = worksheet(hwnd)
@@ -220,10 +237,8 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None):
         if cell and anchor != cell.upper():
             raise GridUnavailable("粘贴前选区已变。")
         targets = paste_targets(anchor, probe_rows, plane.RowCount - dr - 1, plane.ColumnCount - dc - 1)
-    values = {}
-    for name in targets:
+    def visible(name):
         guard()
-        name = name.upper()
         row, col = address(name)
         if not (0 <= row + dr < plane.RowCount and 0 <= col + dc < plane.ColumnCount):
             raise GridUnavailable(f"{name} 不在可见区域，请先定位。")
@@ -231,6 +246,14 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None):
         if (node is None or node.ProcessId != pid or node.ClassName != "XLSpreadsheetCell"
                 or node.Name.upper() != name or node.IsOffscreen or node.IsPassword):
             raise GridUnavailable(f"{name} 的可见地址无法核实。")
+        return node
+
+    if end_cell and not visible(end_cell).GetPattern(P.SelectionItemPattern):
+        raise GridUnavailable("无法确认区域终点。")
+    values = {}
+    for name in targets:
+        name = name.upper()
+        node = visible(name)
         if select:
             action = node.GetPattern(P.SelectionItemPattern)
             if not action:
@@ -247,6 +270,20 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None):
                 if time.monotonic() >= until:
                     raise GridUnavailable("无法确认选择，未继续输入。")
                 time.sleep(0.025)
+            if end_cell:
+                for direction in ["right"] * right + ["down"] * down:
+                    guard()
+                    extend("shift+" + direction)
+                # Re-read the live endpoints, not a cached selection.
+                until = time.monotonic() + 0.35
+                while True:
+                    _locate(current(), sheet, P)
+                    if all(visible(key).GetPattern(P.SelectionItemPattern).IsSelected
+                           for key in (name, end_cell)):
+                        break
+                    if time.monotonic() >= until:
+                        raise GridUnavailable("无法确认区域两端已选中，请先检查选区，勿重复扩选。")
+                    time.sleep(0.025)
         else:
             value = node.GetPattern(P.ValuePattern)
             if not value:

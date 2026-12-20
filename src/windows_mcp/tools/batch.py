@@ -38,14 +38,16 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
+from windows_mcp.desktop.window_scope import menu_of, owned_by, surface_title
 from windows_mcp.desktop import independent_pointer as pointer_ops
 from windows_mcp.desktop.independent_pointer import _check_selection, _cooperating, click as _virtual_click
-from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, pending_cells, validate_grid_step, worksheet
+from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, pending_cells, selection_bounds, validate_grid_step, worksheet
 from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
 from windows_mcp.desktop.text_finder import (
+    ActionUncertain,
     EscapeAbortedError,
     escape_guard,
     find_all_text,
@@ -98,6 +100,56 @@ def _charge_op(ctx_cfg: dict[str, Any], count: int = 1) -> None:
         raise RuntimeError(f"超出单批次总动作预算上限 ({limit} 次)，已自动停止。")
 
 
+def _aliases(item):
+    """Normalise only unambiguous aliases. Never infer missing targets or text."""
+    op = item["op"]
+    names = {
+        "shortcut": ("shortcut", "keys", "sequence", "key"),
+        "ensure_window": ("name", "title", "app"),
+        "switch": ("name", "title"),
+        "select_cell": ("cell", "range", "address"),
+        "paste_grid": ("rows", "data"),
+        "read_cells": ("cells", "addresses"),
+    }.get(op)
+    if names:
+        supplied = [k for k in names if k in item]
+        if supplied:
+            value = item[supplied[0]]
+            if any(item[k] != value for k in supplied[1:]):
+                raise ValueError(f"{op} 参数冲突，请仅传 {names[0]}。")
+            for k in supplied:
+                item.pop(k)
+            item[names[0]] = value
+    if op == "paste_grid" and "pad_rows" in item:
+        pad = _as_bool(item.pop("pad_rows"), "pad_rows")
+        rows = item.get("rows")
+        if pad and isinstance(rows, list) and 0 < len(rows) <= 1000 and all(isinstance(r, list) for r in rows):
+            width = max(map(len, rows))
+            if width <= 256 and width * len(rows) <= 10000:
+                item["rows"] = [r + [None] * (width - len(r)) for r in rows]
+    if op in ("ensure_window", "switch") and "name" not in item and "window" in item:
+        item["name"] = item["window"]
+
+
+def _chords(step):
+    from windows_mcp.desktop.service import _shortcut_to_vks, _MODIFIER_VKS
+
+    value = step.get("shortcut")
+    seq = value if isinstance(value, list) else [value]
+    if not 1 <= len(seq) <= 16 or any(not isinstance(k, str) or not k.strip() for k in seq):
+        raise ValueError("shortcut 需要快捷键字符串或 1–16 个连续组合键，如 [\"alt+f\",\"a\"]。")
+    seq = [k.strip() for k in seq]
+    if len(seq) > 1 and all(k.lower() in _MODIFIER_VKS for k in seq[:-1]) and seq[-1].lower() not in _MODIFIER_VKS:
+        seq = ["+".join(seq)]
+    for k in seq:
+        if len(seq) > 1 and k.lower() in _MODIFIER_VKS:
+            raise ValueError("独立修饰键不能混在连续按键中，请用 ctrl+s 形式。")
+        if len(k) > 96 or k.count("+") > 7:
+            raise ValueError("单个组合键过长，请用 keys 数组。")
+        _shortcut_to_vks(k)
+    return seq
+
+
 def _parse_steps(
     value: list[dict[str, Any]] | str,
     *,
@@ -120,6 +172,7 @@ def _parse_steps(
             raise ValueError(f"第 {idx + 1} 步格式无效：缺少字符串 'op'（或 'action'）。")
         item = dict(step)
         item["op"] = op_raw.strip().lower()
+        _aliases(item)
         normalized.append(item)
     return normalized
 
@@ -135,9 +188,15 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
                 if step.get(key):
                     nested = _parse_steps(step[key], max_steps=_MAX_NESTED_STEPS)
                     _validate_input_steps(nested, depth + 1)
+        if op == "shortcut":
+            _chords(step)
+        if "window" in step and not (isinstance(step["window"], str) and step["window"].strip()):
+            raise ValueError("步骤 window 需要非空标题。")
+        if op in ("ensure_window", "switch") and not str(step.get("name") or step.get("window") or "").strip():
+            raise ValueError(f"第 {i} 步 {op} 需要 name 或 window 指定目标。")
         if op in ("paste_grid", "select_cell", "read_cells"):
             validate_grid_step(step)
-        if op == "point":
+        if op in ("point", "click"):
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
             op not in ("click", "click_idx", "click_text", "drag", "move", "scroll")
@@ -254,6 +313,118 @@ def _check_expect_window(
     )
 
 
+def _step_guard(cfg, step, idx, owner):
+    """Only the implicit window guard follows a verified owned surface."""
+    expected = cfg.get("expect_window")
+    root = cfg.get("default_window")
+    cfg.pop("transition", None)
+    if not root or cfg.get("explicit_expect") or expected != root:
+        return _check_expect_window(expected, idx)
+    child = step.get("window")
+    matches = find_matching_windows(root)
+    if not matches:
+        return f"[FOCUS_CHANGED] 第 {idx} 步原窗口暂不可见，重新读取窗口状态。"
+    if len(matches) != 1:
+        return f"[WINDOW_AMBIGUOUS] 第 {idx} 步前中止，请指定完整窗口标题。"
+    parent = matches[0]["hwnd"]
+    fg = _foreground_root()
+    if not fg:
+        for _ in range(4):
+            owner.checkpoint_current()
+            _sleep_interruptible(0.015)
+            fg = _foreground_root()
+            if fg:
+                break
+    if parent == fg and child and child != root and step["op"] not in ("if_text", "while_not_text"):
+        aliases = find_matching_windows(child)
+        if len(aliases) == 1 and aliases[0]["hwnd"] == parent:
+            return None
+        # Wait only while the original document stays active. No reactivation,
+        # no retry after dispatch, no waiting through an unrelated foreground.
+        deadline = time.monotonic() + 0.45
+        while parent == fg and time.monotonic() < deadline:
+            if _cooperating(owner) and owner.interaction_epoch != owner.checked_epoch:
+                return "[FOCUS_CHANGED] 等待弹窗时有用户输入，重新检查目标。"
+            owner.checkpoint_current()
+            _sleep_interruptible(0.02)
+            fg = _foreground_root()
+        if parent == fg:
+            return "[FOCUS_CHANGED] 尚未进入指定对话框，先读取窗口状态。"
+    if parent == fg:
+        return None
+    allowed = False
+    if child and child != root:
+        # Explicit full dialog title. A similarly named sibling still fails.
+        windows = find_matching_windows(child)
+        allowed = (len(windows) == 1 and windows[0]["hwnd"] == fg
+                   and windows[0]["title"] == child and owned_by(parent, fg))
+    elif step["op"] in ("shortcut", "click", "wait"):
+        allowed = menu_of(parent, fg)
+    if not allowed:
+        if owned_by(parent, fg) and not input_warning(fg):
+            title = surface_title(fg)
+            hint = (f"已确认所属弹窗，核对后将步骤 window 设为 {title!r}。" if title
+                    else "出现无标题附属窗口，先用窗口截图核对或切换到控件操作。")
+            return f"[FOCUS_CHANGED] 第 {idx} 步未执行。{hint}"
+        return input_warning(parent) or f"[FOCUS_CHANGED] 第 {idx} 步未执行，核对弹窗完整标题后用步骤 window 指定。"
+    warning = input_warning(parent) or input_warning(fg)
+    if warning:
+        return warning
+    cfg["transition"] = (parent, fg)
+    return None
+
+
+def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
+    seq = _chords(step)
+    _charge_op(cfg, len(seq) - 1)
+    root = cfg.get("default_window")
+    for pos, chord in enumerate(seq):
+        escape_guard.check()
+        owner.checkpoint_current()
+        _check_selection(owner)
+        current = _foreground_root()
+        if not current and pos:
+            for _ in range(4):
+                owner.checkpoint_current()
+                _sleep_interruptible(0.015)
+                current = _foreground_root()
+                if current:
+                    break
+        if not pos:
+            allowed = current == fg
+        else:
+            allowed = current == dest or (
+                root and not cfg.get("explicit_expect") and step.get("window", root) == root
+                and menu_of(dest, current)
+            )
+        if not allowed:
+            raise _BatchYield(f"[FOCUS_CHANGED] 已派发 {pos}/{len(seq)} 个键，核对前台后只补余下按键。")
+        if pos and (warning := input_warning(current)):
+            raise _BatchYield(warning)
+        escape_guard.check()
+        owner.checkpoint_current()
+        _check_selection(owner)
+        if _foreground_root() != current:
+            raise _BatchYield(f"[FOCUS_CHANGED] 已派发 {pos}/{len(seq)} 个键，前台再次变化。")
+        is_esc = chord.lower().split("+")[-1].strip() in ("esc", "escape")
+        if is_esc:
+            escape_guard.mark_ai_esc(0.35)
+        try:
+            desktop.shortcut(chord)
+        except (ControlBlocked, EscapeAbortedError):
+            raise
+        except Exception as exc:
+            raise _BatchYield(f"[ACTION_UNCERTAIN] 第 {pos+1}/{len(seq)} 个键可能已发出，核对结果，禁止重放。") from exc
+        finally:
+            if is_esc:
+                escape_guard.flush_after_ai_esc()
+        if pos + 1 < len(seq):
+            _sleep_interruptible(0.025)
+    if wait_after:
+        _sleep_interruptible(wait_after)
+    return f"shortcut({', '.join(seq)})"
+
+
 def _recovery_report(owner, target, idx, total, reason, prior, *, dispatched):
     """Give the client a continuation point, without replaying a partial step."""
     escape_guard.check()
@@ -265,6 +436,8 @@ def _recovery_report(owner, target, idx, total, reason, prior, *, dispatched):
         "任务继续，无需询问用户。核对原任务窗口，必要时用 switch 切回并获取新状态。"
         "重新定位目标和选区，只补做未完成动作，不得整批重放。若用户按 Esc 则立即停手。"
     )
+    if "所属弹窗" in reason or "附属窗口" in reason:
+        summary = summary.split("任务继续")[0] + "保留弹窗，按任务核对目标，只补未完成动作，勿重放。"
     if prior:
         summary += "\n先前步骤记录：\n" + "\n".join(prior)
     # Never capture an unrelated foreground window or an occluded screenshot.
@@ -619,12 +792,11 @@ def _run_nested_steps(
 ) -> list[str]:
     """执行 if_text / while_not_text 内部的子步骤，全程受 Esc 急停与 expect_window 约束。"""
     results: list[str] = []
-    expect_window = ctx_cfg.get("expect_window")
     for s_idx, sub in enumerate(steps, start=1):
         escape_guard.check()
         owner.checkpoint_current()
         if sub["op"] != "switch":
-            err = _check_expect_window(expect_window, s_idx)
+            err = _step_guard(ctx_cfg, sub, s_idx, owner)
             if err:
                 if _cooperating(owner) and err.startswith("[FOCUS_CHANGED]"):
                     raise _BatchYield(f"{err} ({label})")
@@ -653,8 +825,14 @@ def _run_step(
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
+        transition = cfg.pop("transition", None)
+        if transition:
+            parent, active = transition
+            if (fg != active or (dest == parent and not menu_of(parent, fg))
+                    or (dest != parent and (dest != fg or not owned_by(parent, fg)))):
+                raise _BatchYield("[FOCUS_CHANGED] 菜单或对话框已变化。")
         warning = input_warning(dest)
-        if warning or not fg or fg != dest:
+        if warning or not fg or (fg != dest and not transition):
             raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
         if op != "point":
             _check_selection(owner)
@@ -1210,7 +1388,11 @@ def _run_step(
             activity.update(hit={"x": (rect.left + rect.right) // 2, "y": (rect.top + rect.bottom) // 2})
 
         try:
-            sheet, values = grid_action(step, fg, check_grid, mark_cell)
+            if op == "select_cell" and ":" in step["cell"]:
+                _charge_op(cfg, sum(selection_bounds(step["cell"])))
+                sheet, values = grid_action(step, fg, check_grid, mark_cell, extend=desktop.shortcut)
+            else:
+                sheet, values = grid_action(step, fg, check_grid, mark_cell)
         except (ControlBlocked, EscapeAbortedError, _BatchYield):
             raise
         except GridUnavailable as exc:
@@ -1297,19 +1479,7 @@ def _run_step(
         return f"type({loc},len={len(text)})"
 
     if op == "shortcut":
-        shortcut = str(step.get("shortcut", "")).strip()
-        if not shortcut:
-            raise ValueError("shortcut 操作缺少 'shortcut' 字段。")
-        # 避免 AI 自己发的 Esc 被急停器误判为用户按下 Esc
-        is_esc = "esc" in [part.strip().lower() for part in shortcut.split("+")]
-        if is_esc:
-            escape_guard.mark_ai_esc(0.35)
-        desktop.shortcut(shortcut)
-        if is_esc:
-            escape_guard.flush_after_ai_esc()
-        if wait_after > 0:
-            _sleep_interruptible(wait_after)
-        return f"shortcut({shortcut})"
+        return _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after)
 
     if op == "scroll":
         loc_raw = step.get("loc")
@@ -1467,7 +1637,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto".',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Never replay ACTION_UNCERTAIN.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -1540,16 +1710,21 @@ def register(mcp, *, get_desktop, get_analytics):
             raw_steps_template = rec["steps"]
             parsed_steps = _parse_steps(recipe_store.apply_recipe_vars(rec["steps"], vars_dict))
         elif steps is not None:
-            raw_parsed = _parse_steps(steps)
+            raw_parsed = json.loads(steps) if isinstance(steps, str) else steps
             raw_steps_template = raw_parsed
             if recipe_vars is not None:
                 vars_dict = json.loads(recipe_vars) if isinstance(recipe_vars, str) else dict(recipe_vars)
                 parsed_steps = _parse_steps(recipe_store.apply_recipe_vars(raw_parsed, vars_dict))
             else:
-                parsed_steps = raw_parsed
+                parsed_steps = _parse_steps(raw_parsed)
         else:
             raise ValueError("请提供 steps 或 recipe（或使用 recipe_action='list'/'get'/'delete'）。")
 
+        if isinstance(window, str) and window.strip():
+            parsed_steps = [
+                dict(s, name=window.strip()) if s["op"] == "ensure_window" and "name" not in s else s
+                for s in parsed_steps
+            ]
         _validate_input_steps(parsed_steps)
         stop_flag = _as_bool(stop_on_error, "stop_on_error")
         want_state = _as_bool(return_state, "return_state")
@@ -1562,6 +1737,7 @@ def register(mcp, *, get_desktop, get_analytics):
         eff_expect_window = expect_window if expect_window is not None else win_bind
         ctx_cfg: dict[str, Any] = {
             "expect_window": eff_expect_window,
+            "explicit_expect": expect_window is not None,
             "default_window": win_bind,
             "default_region": parsed_region,
             "ops_used": 0,
@@ -1617,14 +1793,19 @@ def register(mcp, *, get_desktop, get_analytics):
                 esc_aborted = True
                 break
             owner.checkpoint_current()
-            if step["op"] not in ("switch", "ensure_window"):
-                err = _check_expect_window(ctx_cfg.get("expect_window"), idx)
-                if err:
-                    if _cooperating(owner) and err.startswith("[FOCUS_CHANGED]"):
-                        recover = (idx, err, False)
-                    aborted_reason = err
-                    break
             try:
+                if step["op"] not in ("switch", "ensure_window"):
+                    try:
+                        err = _step_guard(ctx_cfg, step, idx, owner)
+                    except (EscapeAbortedError, ControlBlocked):
+                        raise
+                    except Exception as exc:
+                        raise _BatchYield("[FOCUS_CHANGED] 无法核实前台归属，未派发。") from exc
+                    if err:
+                        if _cooperating(owner) and err.startswith("[FOCUS_CHANGED]"):
+                            recover = (idx, err, False)
+                        aborted_reason = err
+                        break
                 activity.update(step["op"], idx, len(parsed_steps))
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 done_summaries.append(f"{idx}. {summary}")
@@ -1633,8 +1814,15 @@ def register(mcp, *, get_desktop, get_analytics):
                 aborted_reason = str(exc)
                 esc_aborted = True
                 break
+            except ActionUncertain as exc:
+                yielded_reason = f"[ACTION_UNCERTAIN] {exc}"
+                done_summaries.append(f"{idx}. YIELD: {yielded_reason}")
+                break
             except _BatchYield as exc:
                 yielded_reason = str(exc)
+                if yielded_reason.startswith("[VIRTUAL_UNSUPPORTED]"):
+                    yielded_reason += (f" step={idx}/{len(parsed_steps)}。核对最新控件名后用 invoke_text，"
+                                       "或检查焦点后用 shortcut 的 keys 序列。无需重放已完成步骤。")
                 if _cooperating(owner) and yielded_reason.startswith(
                     ("[FOCUS_CHANGED]", "[RECHECK_TARGET]", "[GRID_FOCUS]")
                 ):

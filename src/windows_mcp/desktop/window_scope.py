@@ -1,0 +1,56 @@
+"""Recognise transient windows by ownership, never by process name alone."""
+import win32con
+import win32gui
+import win32process
+
+from windows_mcp import uia
+
+
+def owned_by(root, child):
+    if not root or not child or root == child:
+        return False
+    try:
+        pid = win32process.GetWindowThreadProcessId(root)[1]
+        if (not pid or not win32gui.IsWindowVisible(root)
+                or not win32gui.IsWindowVisible(child) or not win32gui.IsWindowEnabled(child)):
+            return False
+        for _ in range(8):
+            if win32process.GetWindowThreadProcessId(child)[1] != pid:
+                return False
+            child = win32gui.GetWindow(child, win32con.GW_OWNER)
+            if not child:
+                return False
+            if child == root:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def menu_of(root, child):
+    """No implicit transition into a dialog, a sibling document or a tool window."""
+    if not owned_by(root, child):
+        return False
+    try:
+        if not win32gui.IsWindowEnabled(root):
+            return False
+        if win32process.GetWindowThreadProcessId(root) != win32process.GetWindowThreadProcessId(child):
+            return False
+        cls = win32gui.GetClassName(child)
+        if cls == "#32768":
+            return True
+        style = win32gui.GetWindowLong(child, win32con.GWL_STYLE)
+        if cls == "#32770" or not style & win32con.WS_POPUP or style & win32con.WS_CAPTION:
+            return False
+        node = uia.ControlFromHandle(child)
+        return bool(node and node.ControlType in (uia.ControlType.MenuControl,
+                                                   uia.ControlType.ToolBarControl))
+    except Exception:
+        return False
+
+
+def surface_title(hwnd):
+    try:
+        return win32gui.GetWindowText(hwnd)[:100]
+    except Exception:
+        return ""
