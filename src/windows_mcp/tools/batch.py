@@ -38,7 +38,8 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
-from windows_mcp.desktop import control_overlay, recipes as recipe_store
+from windows_mcp.tools.grid import grid_text, worksheet
+from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
@@ -133,6 +134,17 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
                 if step.get(key):
                     nested = _parse_steps(step[key], max_steps=_MAX_NESTED_STEPS)
                     _validate_input_steps(nested, depth + 1)
+        if op == "paste_grid":
+            if set(step) - {"op", "action", "window", "rows", "wait_after"}:
+                raise ValueError("paste_grid 仅在当前选中单元格粘贴，不支持 loc、clear 或其他输入参数。")
+            grid_text(step.get("rows"))
+        if op == "point":
+            _parse_point(step.get("loc"), "loc")
+        if "pointer" in step and (
+            op not in ("click", "click_idx", "click_text")
+            or step["pointer"] not in ("auto", "virtual", "system")
+        ):
+            raise ValueError("点击可选 pointer=auto/virtual/system。")
         if op == "click_idx" and step.get("index") is None:
             raise ValueError(f"第 {i} 步 click_idx 需要当前 WindowState 的 index 和对应的 rev。")
         if op in ("click_idx", "set_value") and step.get("index") is not None:
@@ -198,9 +210,20 @@ def _parse_expect_windows(expect_window: str | list[str] | None) -> list[str]:
     return [str(expect_window).strip()]
 
 
+def _foreground_root() -> int:
+    """UIA can activate a child HWND. GA_ROOT never follows a modal owner."""
+    api = ctypes.windll.user32
+    hwnd = int(api.GetForegroundWindow() or 0)
+    if hwnd and hasattr(api, "GetAncestor"):
+        root = api.GetAncestor(hwnd, 2)
+        if type(root) is int and root:
+            return root
+    return hwnd
+
+
 def _foreground_title() -> str:
     """读取当前前台窗口标题，用于 expect_window 安全校验。"""
-    hwnd = ctypes.windll.user32.GetForegroundWindow()
+    hwnd = _foreground_root()
     if not hwnd:
         return ""
     length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
@@ -219,7 +242,7 @@ def _check_expect_window(
     if not patterns:
         return None
     actual = _foreground_title()
-    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    fg = _foreground_root()
     candidates = find_matching_windows("|".join(patterns))
     if len(candidates) > 1:
         return f"[WINDOW_AMBIGUOUS] 第 {step_index} 步前中止，请指定完整窗口标题。"
@@ -234,6 +257,47 @@ def _check_expect_window(
     )
 
 
+def _shared(owner):
+    if activity.ENABLED and activity.system_pointer():
+        owner.checkpoint_current()
+
+
+def _virtual_click(owner, x, y, hwnd):
+    """Dispatch once to the exact visible element. Never walk up or retry a sent action."""
+    import win32gui
+
+    def guard():
+        escape_guard.check()
+        owner.checkpoint_current()
+        target = win32gui.WindowFromPoint((x, y))
+        if (not hwnd or hwnd != _foreground_root() or not target
+                or win32gui.GetAncestor(target, 2) != hwnd or not win32gui.IsWindowEnabled(target)):
+            raise _BatchYield("[FOCUS_CHANGED] 指针目标被遮挡、禁用或已失焦。")
+
+    guard()
+    ctrl = uia.ControlFromPoint(x, y)
+    if ctrl is None:
+        return None
+    if not ctrl.IsEnabled or ctrl.IsOffscreen:
+        raise _BatchYield("[VIRTUAL_UNSUPPORTED] 控件不可用，未派发输入。")
+    for getter, method in (("GetInvokePattern", "Invoke"), ("GetSelectionItemPattern", "Select")):
+        pattern = getattr(ctrl, getter, lambda: None)()
+        if pattern is None:
+            continue
+        action = getattr(pattern, method)
+        guard()
+        activity.update(hit={"x": x, "y": y})
+        try:
+            success = action(waitTime=0)
+        except Exception as exc:
+            raise _BatchYield("[ACTION_UNCERTAIN] 已尝试调用控件，请先核对界面，禁止重放。") from exc
+        if not success:
+            raise _BatchYield("[ACTION_UNCERTAIN] 控件未确认，请先检查结果，禁止重放。")
+        owner.record_step_current()
+        return method
+    return None
+
+
 def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
     """低延迟点击实现：保留边界校验、移动对齐与控制权检查，支持自定义 wait_after。"""
     x, y = _parse_point(step.get("loc"), "loc")
@@ -244,7 +308,22 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     if clicks < 0 or clicks > 3:
         raise ValueError(f"clicks 必须在 0~3 之间: {clicks}")
     desktop._validate_screen_point(x, y)
+    pointer = step.get("pointer", "auto")
+    native = pointer == "virtual" or (pointer == "auto" and getattr(owner, "cooperative", False)
+                                      and getattr(owner, "enabled", False) and step.get("_bound_hwnd"))
+    if native and button == "left" and clicks == 1:
+        used = _virtual_click(owner, x, y, step.get("_bound_hwnd"))
+        if used:
+            if wait_after > 0:
+                _sleep_interruptible(wait_after)
+            return f"virtual({x},{y},{used})"
+    if pointer == "virtual":
+        raise _BatchYield("[VIRTUAL_UNSUPPORTED] 无可用的单击控件，未移动系统鼠标。")
+    _shared(owner)
+    if native and step.get("_bound_hwnd") != _foreground_root():
+        raise _BatchYield("[FOCUS_CHANGED] 原生定位后窗口已切换，未移动系统鼠标。")
     if clicks == 0:
+        activity.update(hit={"x": x, "y": y, "pulse": False})
         owner.checkpoint_current()
         uia.SetCursorPos(x, y)
         uia.AbsoluteMouseEvent(0, x, y)
@@ -285,6 +364,7 @@ def _fast_scroll(
     interval: float = 0.04,
 ) -> str:
     """低延迟滚动封装：显式传 waitTime=0 避开上游 uia.WheelDown 每格 500ms 隐藏睡眠，保留逐格急停检查。"""
+    _shared(owner)
     st = (scroll_type or "vertical").strip().lower()
     dr = (direction or "down").strip().lower()
     n = max(1, min(30, int(wheel_times)))
@@ -318,15 +398,21 @@ def _paste_text(
     clear_all = _as_bool(step.get("clear", step.get("clear_all", False)), "clear")
     press_enter = _as_bool(step.get("press_enter", False), "press_enter")
 
+    grid_focus = step.get("_grid_focus") if step.get("op") == "paste_grid" else None
+
     def check_target() -> None:
         escape_guard.check()
         owner.checkpoint_current()
-        if not hwnd or hwnd != ctypes.windll.user32.GetForegroundWindow():
+        if grid_focus and worksheet(hwnd) != grid_focus:
+            raise _BatchYield("[FOCUS_CHANGED] 工作表焦点已变化，停止输入。")
+        if not hwnd or hwnd != _foreground_root():
             raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台窗口变化，已停止后续输入。")
 
     check_target()
     if loc_raw is not None:
+        _shared(owner)
         x, y = _parse_point(loc_raw, "loc")
+        activity.update(hit={"x": x, "y": y})
         desktop._validate_screen_point(x, y)
         uia.AbsoluteMouseEvent(0, x, y)
         uia.Click(x, y, waitTime=0.04)
@@ -368,7 +454,7 @@ def _paste_text(
         if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
             raise _BatchYield("[CLIPBOARD_CHANGED] 剪贴板已变化，未粘贴。")
         desktop.shortcut("ctrl+v")
-        _sleep_interruptible(0.05)
+        _sleep_interruptible(0.15 if grid_focus else 0.05)
         if verify:
             # Compare in memory only. Never include field contents in batch diagnostics.
             expected = text.replace("\r\n", "\n")
@@ -421,6 +507,7 @@ def _sleep_interruptible(seconds: float) -> None:
 
 def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
     """支持物理 Esc 急停的拖拽实现（补发真实 MOUSEEVENTF_MOVE，兼容 Win11 画图/WinUI）。"""
+    _shared(owner)
     end_loc = _parse_point(step.get("loc"), "loc")
     from_raw = step.get("from_loc")
     from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else uia.GetCursorPos()
@@ -431,6 +518,7 @@ def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float
 
     cx, cy = from_loc
     ex, ey = end_loc
+    activity.update(hit={"x": cx, "y": cy, "pulse": False})
     steps_n = max(2, min(120, max(1, round(duration / 0.01)))) if duration > 0 else max(
         2, min(40, max(abs(ex - cx), abs(ey - cy)) // 25)
     )
@@ -448,6 +536,7 @@ def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float
             tx = cx + round((ex - cx) * i / steps_n)
             ty = cy + round((ey - cy) * i / steps_n)
             uia.SetCursorPos(tx, ty)
+            activity.update(hit={"x": tx, "y": ty, "pulse": False})
             uia.AbsoluteMouseEvent(0, tx, ty)
             owner.record_step_current()
             if interval > 0:
@@ -517,8 +606,8 @@ def _run_step(
     _charge_op(cfg, 1)
 
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
-              "paste", "type", "shortcut", "scroll", "drag", "move"}:
-        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+              "point", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
+        fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
         warning = input_warning(dest)
@@ -548,10 +637,10 @@ def _run_step(
             deadline = time.monotonic() + min(1.0, timeout)
             while time.monotonic() < deadline:
                 escape_guard.check()
-                if int(ctypes.windll.user32.GetForegroundWindow() or 0) == target_hwnd:
+                if _foreground_root() == target_hwnd:
                     break
                 time.sleep(0.025)
-            if int(ctypes.windll.user32.GetForegroundWindow() or 0) != target_hwnd:
+            if _foreground_root() != target_hwnd:
                 raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
             owner.record_step_current()
             cfg["default_window"] = cfg.get("default_window") or name
@@ -572,7 +661,7 @@ def _run_step(
                 warning = input_warning(found[0]["hwnd"])
                 if warning:
                     raise _BatchYield(warning)
-                if int(ctypes.windll.user32.GetForegroundWindow() or 0) != found[0]["hwnd"]:
+                if _foreground_root() != found[0]["hwnd"]:
                     _sleep_interruptible(0.08)
                     continue
                 cfg["default_window"] = cfg.get("default_window") or name
@@ -672,7 +761,7 @@ def _run_step(
         raise _BatchYield(reason)
 
     if op == "click":
-        res = _fast_click(desktop, owner, step, wait_after)
+        res = _fast_click(desktop, owner, dict(step, _bound_hwnd=fg), wait_after)
         return res
 
     if op == "click_idx":
@@ -695,6 +784,7 @@ def _run_step(
             "button": step.get("button", "left"),
             "clicks": step.get("clicks", 1),
         }
+        click_step.update(pointer=step.get("pointer", "auto"), _bound_hwnd=fg)
         _fast_click(desktop, owner, click_step, wait_after)
         return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy})"
 
@@ -728,6 +818,7 @@ def _run_step(
             "button": step.get("button", "left"),
             "clicks": step.get("clicks", 1),
         }
+        click_step.update(pointer=step.get("pointer", "auto"), _bound_hwnd=fg)
         _fast_click(desktop, owner, click_step, wait_after)
         return f"click_text({query!r}@{hit['x']+dx},{hit['y']+dy},{hit['source']})"
 
@@ -746,6 +837,7 @@ def _run_step(
             query, action="invoke", hwnd=eff_hwnd, region=eff_region, exact=exact, index=index
         )
         if hit:
+            activity.update(hit=hit)
             owner.record_step_current()
             if wait_after > 0:
                 _sleep_interruptible(wait_after)
@@ -797,6 +889,7 @@ def _run_step(
             query, action=state, hwnd=eff_hwnd, region=eff_region, exact=exact, index=index
         )
         if hit:
+            activity.update(hit=hit)
             owner.record_step_current()
             if wait_after > 0:
                 _sleep_interruptible(wait_after)
@@ -859,6 +952,7 @@ def _run_step(
             pt_x, pt_y = int(el["x"]), int(el["y"])
             hit = uia_action_by_point(pt_x, pt_y, action="set_value", value=val)
             if hit:
+                activity.update(hit=hit)
                 _safe_press_enter()
                 owner.record_step_current()
                 if wait_after > 0:
@@ -890,6 +984,7 @@ def _run_step(
                 index=text_idx,
             )
             if hit:
+                activity.update(hit=hit)
                 _safe_press_enter()
                 owner.record_step_current()
                 if wait_after > 0:
@@ -928,6 +1023,7 @@ def _run_step(
             px, py = _parse_point(loc_raw, "loc")
             hit = uia_action_by_point(px, py, action="set_value", value=val)
             if hit:
+                activity.update(hit=hit)
                 _safe_press_enter()
                 owner.record_step_current()
                 if wait_after > 0:
@@ -1043,6 +1139,24 @@ def _run_step(
             raise RuntimeError(f"等待文字 {query!r} 超时 ({timeout:.1f}s)")
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
+    if op == "point":
+        x, y = _parse_point(step.get("loc"), "loc")
+        desktop._validate_screen_point(x, y)
+        owner.checkpoint_current()
+        if not (activity.ENABLED and owner.enabled):
+            raise _BatchYield("[NO_INDICATOR] 需要启用协作指针。")
+        activity.update(hit={"x": x, "y": y, "pulse": False})
+        return f"point({x},{y})"
+
+    if op == "paste_grid":
+        rows = step.get("rows")
+        text = grid_text(rows)
+        focus = worksheet(fg) if bound else None
+        if not focus:
+            raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口并选中起始单元格，请退出编辑状态。")
+        _paste_text(desktop, owner, {"op": op, "_grid_focus": focus, "text": text}, wait_after, hwnd=fg)
+        return f"paste_grid({len(rows)}x{len(rows[0])},sent,verify worksheet)"
+
     if op == "paste":
         return _paste_text(desktop, owner, step, wait_after, hwnd=fg)
 
@@ -1050,7 +1164,9 @@ def _run_step(
         return _fast_drag(desktop, owner, step, wait_after)
 
     if op == "move":
+        _shared(owner)
         loc = _parse_point(step.get("loc"), "loc")
+        activity.update(hit={"x": loc[0], "y": loc[1], "pulse": False})
         owner.checkpoint_current()
         desktop._validate_screen_point(*loc)
         uia.SetCursorPos(*loc)
@@ -1061,11 +1177,13 @@ def _run_step(
         return f"move({loc})"
 
     if op == "type":
+        _shared(owner)
         loc = _parse_point(step.get("loc"), "loc")
         text = str(step.get("text", ""))
         clear = _as_bool(step.get("clear", False), "clear")
         press_enter = _as_bool(step.get("press_enter", False), "press_enter")
         caret_position = str(step.get("caret_position", "idle"))
+        activity.update(hit={"x": loc[0], "y": loc[1]})
         desktop.type(
             loc=loc,
             text=text,
@@ -1131,10 +1249,10 @@ def _run_step(
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             escape_guard.check()
-            if int(ctypes.windll.user32.GetForegroundWindow() or 0) == switch_hwnd:
+            if _foreground_root() == switch_hwnd:
                 break
             time.sleep(0.02)
-        if int(ctypes.windll.user32.GetForegroundWindow() or 0) != switch_hwnd:
+        if _foreground_root() != switch_hwnd:
             raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口。")
         owner.record_step_current()
         if wait_after > 0:
@@ -1143,7 +1261,7 @@ def _run_step(
 
     raise ValueError(
         f"不支持的操作类型 op={op!r}，可选: ensure_window/expect/read/yield/click/click_idx/click_text/"
-        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/type/paste/shortcut/scroll/wait/switch。"
+        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/point/type/paste/paste_grid/shortcut/scroll/wait/switch。"
     )
 
 
@@ -1246,7 +1364,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -1277,6 +1395,7 @@ def register(mcp, *, get_desktop, get_analytics):
         save_recipe: str | None = None,
         recipe_description: str | None = None,
         recipe_action: str | None = None,
+        progress: str | None = None,
         ctx: Context = None,
     ):
         # 轻量配方管理模式（list / get / delete）
@@ -1399,6 +1518,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     aborted_reason = err
                     break
             try:
+                activity.update(step["op"], idx, len(parsed_steps))
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 done_summaries.append(f"{idx}. {summary}")
             except EscapeAbortedError as exc:
@@ -1581,7 +1701,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 f"\nOrigin=({origin_x},{origin_y}) "
                 f"Region={orig_w}x{orig_h} "
                 f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded_bytes)}B) "
-                f"Scale={total_factor}"
+                f"Scale={total_factor} Screen=Origin+Pixel*({orig_w/out_size[0]:.6g},{orig_h/out_size[1]:.6g}) [this image only]"
                 + (f" Saved={saved_path}" if saved_path else "")
                 + f"\nFg={_foreground_title()!r}"
             )

@@ -294,8 +294,10 @@ class ControlToolGate(Middleware):
             # A worker may outlive this await. Revoke only this request, not the
             # shared ownership generation used by subsequent calls.
             request_closed = threading.Event()
+            from windows_mcp.desktop import activity
             request_marker = current_request_closed.set(request_closed)
             try:
+                activity.begin(request_closed, name, getattr(context.message, "arguments", None))
                 # A synchronous indicator failure can invalidate the lease
                 # during begin_call's state notification.
                 self.controller.checkpoint(token)
@@ -327,6 +329,7 @@ class ControlToolGate(Middleware):
                 raise
             finally:
                 request_closed.set()
+                activity.finish(request_closed)
                 current_request_closed.reset(request_marker)
                 current_steps.reset(steps_token)
                 current_token.reset(context_token)

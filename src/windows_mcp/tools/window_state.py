@@ -639,6 +639,6 @@ def register(mcp, *, get_desktop, get_analytics):
         meta = (
             f"\nOrigin=({region[0]},{region[1]}) "
             f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
-            f"Scale={scale_factor}"
+            f"Scale={scale_factor} Screen=Origin+Pixel*({img.width/out_size[0]:.6g},{img.height/out_size[1]:.6g}) [this image only]"
         )
         return [text_out + meta, Image(data=encoded, format=out_fmt)]

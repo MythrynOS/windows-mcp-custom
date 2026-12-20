@@ -15,7 +15,7 @@ from windows_mcp.desktop.control_context import (
     get_step_count,
 )
 from windows_mcp.desktop.control_ledger import InputLedger
-from windows_mcp.desktop import control_hooks
+from windows_mcp.desktop import activity, control_hooks
 from windows_mcp.desktop.control_worker import run_control_worker
 from windows_mcp.desktop.control_win32 import (
     _MouseHookData as _MouseHookData,  # Keep hook test helpers on this module.
@@ -59,6 +59,8 @@ class ControlBlocked(RuntimeError):
 
 class ControlCoordinator:
     def __init__(self, mouse_takeover_units: int = 500, mouse_takeover_pixels: int = 500):
+        self.cooperative = activity.ENABLED
+        self._last_end = 0.0
         self.mouse_takeover_units = mouse_takeover_units
         self.mouse_takeover_pixels = mouse_takeover_pixels  # Legacy config; no pixel fallback.
         # Set once by the server lifespan before any tools or hooks start.
@@ -214,6 +216,8 @@ class ControlCoordinator:
             "enabled": self.enabled,
             "policy": self.policy,
             "idle_timeout_seconds": self.idle_timeout_seconds,
+            **({"cooperative": True, "idle_release_seconds": 12}
+               if self.cooperative and self.enabled else {}),
             **(
                 {"reason": self._fail_reason}
                 if state == "unavailable" and self._fail_reason
@@ -310,12 +314,15 @@ class ControlCoordinator:
         ):
             # Time-bound the input suppression lease when an in-flight call stalls.
             return self._set_locked("ready")
+        if (self.cooperative and self._state == "ai" and not self._active_calls
+                and self._last_end and now - self._last_end >= 12):
+            return self._set_locked("ready")
         # Otherwise AI control ends on release(), a user takeover, or shutdown.
         return False
 
     def would_ask(self) -> bool:
         """Whether a call while the person uses the desktop should ask instead of failing."""
-        return self.consent_countdown_seconds > 0 and not self._declined
+        return not self.cooperative and self.consent_countdown_seconds > 0 and not self._declined
 
     def open_consent(self) -> bool:
         """Start a consent prompt if this call would begin a new AI control period."""
@@ -419,6 +426,7 @@ class ControlCoordinator:
                 or self._rotating
                 or self._emergency
                 or not self._suppress
+                or (self.cooperative and activity.moving())
             ):
                 status = self._snapshot_locked(time.monotonic())
                 status["executed_steps"] = get_step_count()
@@ -455,6 +463,7 @@ class ControlCoordinator:
         with self._lock:
             self._active_calls = max(0, self._active_calls - 1)
             if self._active_calls == 0:
+                self._last_end = time.monotonic()
                 self._active_call_since = None
 
     def release(self) -> dict:
