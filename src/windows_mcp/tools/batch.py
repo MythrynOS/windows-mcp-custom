@@ -44,6 +44,8 @@ from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.text_finder import (
     EscapeAbortedError,
     escape_guard,
+    find_all_text,
+    find_ocr_lines,
     find_text,
     uia_action_by_point,
     uia_action_by_text,
@@ -58,6 +60,8 @@ from windows_mcp.tools._snapshot_helpers import (
 )
 from windows_mcp.tools.window_state import (
     capture_window_state_text,
+    extract_window_section_text,
+    find_matching_windows,
     get_cached_element,
     get_window_capture_region,
     resolve_window_hwnd,
@@ -67,12 +71,28 @@ logger = logging.getLogger(__name__)
 
 _MAX_BATCH_STEPS = 100
 _MAX_NESTED_STEPS = 30
+_MAX_TOTAL_OPS = 120
 _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.04
 _MAX_WAIT_SECONDS = 10.0
-# Antigravity 宿主对超过约 10 KB 的 MCP 图片会自动落盘 offload，导致模型必须多跑一轮 read_file
-_DEFAULT_INLINE_MAX_BYTES = 9200
+# 按保守值 8000B 严格卡死硬上限（低于实测可内联样本 8552B），防止超限图被宿主落盘 offload
+_DEFAULT_INLINE_MAX_BYTES = 8000
+
+
+class _BatchYield(RuntimeError):
+    """Encountered an intentional yield or ambiguity pause; preserve collected data."""
+
+
+def _charge_op(ctx_cfg: dict[str, Any], count: int = 1) -> None:
+    """共享总动作预算计数器，防止嵌套循环展开出海量动作。"""
+    if not ctx_cfg:
+        return
+    used = int(ctx_cfg.get("ops_used", 0)) + count
+    limit = int(ctx_cfg.get("ops_limit", _MAX_TOTAL_OPS))
+    ctx_cfg["ops_used"] = used
+    if used > limit:
+        raise RuntimeError(f"超出单批次总动作预算上限 ({limit} 次)，已自动停止。")
 
 
 def _parse_steps(
@@ -206,8 +226,50 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     return f"click({x},{y},{button}x{clicks})"
 
 
+def _clipboard_seq() -> int:
+    try:
+        return int(ctypes.windll.user32.GetClipboardSequenceNumber())
+    except Exception:
+        return -1
+
+
+def _fast_scroll(
+    desktop: Any,
+    owner: Any,
+    *,
+    loc: tuple[int, int] | None = None,
+    scroll_type: str = "vertical",
+    direction: str = "down",
+    wheel_times: int = 3,
+    interval: float = 0.04,
+) -> str:
+    """低延迟滚动封装：显式传 waitTime=0 避开上游 uia.WheelDown 每格 500ms 隐藏睡眠，保留逐格急停检查。"""
+    st = (scroll_type or "vertical").strip().lower()
+    dr = (direction or "down").strip().lower()
+    n = max(1, min(30, int(wheel_times)))
+    if loc is not None:
+        desktop._validate_screen_point(*loc)
+        uia.SetCursorPos(*loc)
+        uia.AbsoluteMouseEvent(0, *loc)
+
+    if st == "vertical":
+        if dr not in ("up", "down"):
+            raise ValueError(f"垂直滚动 direction 仅支持 'up'/'down'，收到 {direction!r}")
+        fn = uia.WheelUp if dr == "up" else uia.WheelDown
+        for _ in range(n):
+            escape_guard.check()
+            owner.checkpoint_current()
+            fn(1, interval=max(0.01, interval), waitTime=0)
+            owner.record_step_current()
+        return f"scroll(vertical,{dr}x{n})"
+
+    # 水平滚动走 Desktop.scroll 复用 Shift 键账本管理
+    desktop.scroll(loc=None, type=st, direction=dr, wheel_times=n)
+    return f"scroll({st},{dr}x{n})"
+
+
 def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
-    """通过剪贴板粘贴文本（自动备份并恢复原剪贴板），适合微信等易吞字的自绘输入控件。"""
+    """通过剪贴板粘贴文本（按序列号谨慎恢复原纯文本剪贴板），适合自绘输入控件。"""
     loc_raw = step.get("loc")
     text = str(step.get("text", ""))
     clear_all = _as_bool(step.get("clear", step.get("clear_all", False)), "clear")
@@ -219,7 +281,6 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         uia.AbsoluteMouseEvent(0, x, y)
         uia.Click(x, y, waitTime=0.04)
 
-    # 保存原剪贴板文本（失败不影响主流程）
     had_prev = False
     prev_text = ""
     try:
@@ -228,26 +289,30 @@ def _paste_text(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     except Exception:
         pass
 
+    seq_after_write = -1
     try:
         uia.SetClipboardText(text)
+        seq_after_write = _clipboard_seq()
         if clear_all:
             desktop.shortcut("ctrl+a")
-            time.sleep(0.02)
+            _sleep_interruptible(0.02)
         desktop.shortcut("ctrl+v")
-        time.sleep(0.05)
+        _sleep_interruptible(0.05)
         if press_enter:
+            escape_guard.check()
             desktop.shortcut("enter")
     finally:
-        if had_prev:
+        # 仅在剪贴板未被用户外部改写时才恢复原纯文本，避免覆盖用户刚复制的新内容
+        if had_prev and (seq_after_write == -1 or _clipboard_seq() == seq_after_write):
             try:
-                time.sleep(0.03)
+                time.sleep(0.02)
                 uia.SetClipboardText(prev_text)
             except Exception:
                 pass
 
     owner.record_step_current()
     if wait_after > 0:
-        time.sleep(wait_after)
+        _sleep_interruptible(wait_after)
     return f"paste(len={len(text)}{',enter' if press_enter else ''})"
 
 
@@ -356,10 +421,141 @@ def _run_step(
     ctx_cfg: dict[str, Any] | None = None,
     depth: int = 0,
 ) -> str:
-    cfg = ctx_cfg or {}
+    cfg = ctx_cfg if ctx_cfg is not None else {}
     op = step["op"]
     wait_after = _parse_wait(step.get("wait_after"), _DEFAULT_WAIT_AFTER)
     escape_guard.check()
+    _charge_op(cfg, 1)
+
+    if op == "ensure_window":
+        name = str(step.get("name") or step.get("window") or "").strip()
+        if not name:
+            raise ValueError("ensure_window 操作缺少 'name' 字段。")
+        allow_launch = _as_bool(step.get("launch", True), "launch")
+        timeout = _parse_wait(step.get("timeout"), 4.0)
+        matches = find_matching_windows(name)
+        if len(matches) > 1:
+            cands = [{"hwnd": m["hwnd"], "title": m["title"]} for m in matches[:6]]
+            raise _BatchYield(f"ensure_window({name!r}) 匹配到 {len(matches)} 个窗口存在歧义: {cands}")
+        if len(matches) == 1:
+            target_title = matches[0]["title"]
+            owner.checkpoint_current()
+            desktop.app(mode="switch", name=target_title)
+            deadline = time.monotonic() + min(1.0, timeout)
+            while time.monotonic() < deadline:
+                escape_guard.check()
+                if name.lower() in _foreground_title().lower():
+                    break
+                time.sleep(0.025)
+            owner.record_step_current()
+            cfg["default_window"] = cfg.get("default_window") or name
+            if cfg.get("expect_window") is None:
+                cfg["expect_window"] = name
+            return f"ensure_window(switch:{target_title!r})"
+        if not allow_launch:
+            raise RuntimeError(f"ensure_window 未找到窗口 {name!r} (launch=False)。")
+        owner.checkpoint_current()
+        desktop.app(mode="launch", name=name)
+        deadline = time.monotonic() + max(0.5, timeout)
+        while time.monotonic() < deadline:
+            escape_guard.check()
+            found = find_matching_windows(name)
+            if found:
+                cfg["default_window"] = cfg.get("default_window") or name
+                if cfg.get("expect_window") is None:
+                    cfg["expect_window"] = name
+                owner.record_step_current()
+                return f"ensure_window(launch:{found[0]['title']!r})"
+            time.sleep(0.08)
+        raise RuntimeError(f"ensure_window 启动 {name!r} 后在 {timeout:.1f}s 内未检测到窗口。")
+
+    if op == "expect":
+        query = str(step.get("text", "")).strip()
+        absent = str(step.get("absent", "")).strip()
+        if not query and not absent:
+            raise ValueError("expect 操作至少需要 'text' 或 'absent' 字段。")
+        mode = str(step.get("mode", "auto"))
+        exact = _as_bool(step.get("exact", False), "exact")
+        timeout = _parse_wait(step.get("timeout"), 3.0)
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        deadline = time.monotonic() + timeout
+        while True:
+            escape_guard.check()
+            ok = True
+            reason = ""
+            if query:
+                hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=0.0)
+                if not hit:
+                    ok = False
+                    reason = f"未出现 {query!r}"
+            if ok and absent:
+                ahit = find_text(absent, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=0.0)
+                if ahit:
+                    ok = False
+                    reason = f"仍存在 {absent!r}"
+            if ok:
+                return f"expect(ok:{query or '!'+absent})"
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"expect 断言超时 ({timeout:.1f}s): {reason}")
+            end_sleep = min(deadline, time.monotonic() + 0.08)
+            while time.monotonic() < end_sleep:
+                escape_guard.check()
+                time.sleep(0.025)
+
+    if op == "read":
+        key = str(step.get("as") or step.get("name") or "data").strip()
+        section = step.get("section")
+        until = step.get("until")
+        scroll_if_missing = _as_bool(step.get("scroll_if_missing", False), "scroll_if_missing")
+        max_scrolls = max(0, min(10, int(step.get("max_scrolls", 4))))
+        max_lines = max(5, min(120, int(step.get("max_lines", 40))))
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        if eff_hwnd is None:
+            eff_hwnd, _, _ = resolve_window_hwnd(None)
+
+        lines: list[str] = []
+        source = "uia"
+        for attempt in range(max_scrolls + 1):
+            escape_guard.check()
+            lines = extract_window_section_text(
+                eff_hwnd,
+                section=str(section) if section else None,
+                until=str(until) if until else None,
+                region=eff_region if step.get("region") is not None else None,
+            )
+            if not lines:
+                # UIA 树为空/无匹配章节时自动退回 OCR 行读取
+                ocr_rows = find_ocr_lines(region=eff_region)
+                sec_low = str(section or "").strip().lower()
+                until_low = str(until or "").strip().lower()
+                collecting = not sec_low
+                tmp_lines: list[str] = []
+                for row in ocr_rows:
+                    txt = row["text"]
+                    low = txt.lower()
+                    if not collecting:
+                        if sec_low in low:
+                            collecting = True
+                        else:
+                            continue
+                    elif until_low and until_low in low and tmp_lines:
+                        break
+                    tmp_lines.append(txt)
+                if tmp_lines:
+                    lines = tmp_lines
+                    source = "ocr"
+            if lines or not scroll_if_missing or attempt >= max_scrolls:
+                break
+            _fast_scroll(desktop, owner, direction="down", wheel_times=4, interval=0.04)
+            _sleep_interruptible(0.06)
+
+        collected = cfg.setdefault("collected", {})
+        collected[key] = {"source": source, "lines": lines[:max_lines], "truncated": len(lines) > max_lines}
+        return f"read({key!r},{source},{len(lines)} lines)"
+
+    if op == "yield":
+        reason = str(step.get("reason") or "主动暂停等待主模型决策").strip()
+        raise _BatchYield(reason)
 
     if op == "click":
         res = _fast_click(desktop, owner, step, wait_after)
@@ -370,13 +566,15 @@ def _run_step(
         if raw_idx is None or isinstance(raw_idx, bool):
             raise ValueError("click_idx 操作缺少整数 'index' 字段。")
         idx = int(raw_idx)
+        rev_raw = step.get("rev")
+        rev_val = int(rev_raw) if rev_raw is not None and not isinstance(rev_raw, bool) else None
         optional = _as_bool(step.get("optional", False), "optional")
         eff_window, _, _ = _resolve_step_scope(step, cfg)
-        el = get_cached_element(idx, window=eff_window)
+        el = get_cached_element(idx, window=eff_window, rev=rev_val)
         if not el:
             if optional:
-                return f"click_idx(#{idx}): skipped(not cached)"
-            raise RuntimeError(f"未找到缓存控件 [#{idx}]，请先调用 WindowState。")
+                return f"click_idx(#{idx}): skipped(not cached/stale)"
+            raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
         dx = int(step.get("dx", 0))
         dy = int(step.get("dy", 0))
         click_step = {
@@ -522,23 +720,33 @@ def _run_step(
         timeout = _parse_wait(step.get("timeout"), 1.5 if fallback_paste else 0.0)
         eff_window, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
 
+        def _safe_press_enter() -> None:
+            if not press_enter:
+                return
+            escape_guard.check()
+            err = _check_expect_window(cfg.get("expect_window"), 0)
+            if err:
+                raise RuntimeError(f"set_value 后拒绝盲发 Enter：{err}")
+            desktop.shortcut("enter")
+
         # 定位方式 1：按 WindowState 缓存的 [#index]
         raw_idx = step.get("index")
+        rev_raw = step.get("rev")
+        rev_val = int(rev_raw) if rev_raw is not None and not isinstance(rev_raw, bool) else None
         target_text = str(step.get("target") or step.get("name") or step.get("text") or "").strip()
         loc_raw = step.get("loc")
 
         if raw_idx is not None and not isinstance(raw_idx, bool) and not target_text:
             idx = int(raw_idx)
-            el = get_cached_element(idx, window=eff_window)
+            el = get_cached_element(idx, window=eff_window, rev=rev_val)
             if not el:
                 if optional:
-                    return f"set_value(#{idx}): skipped(not cached)"
-                raise RuntimeError(f"未找到缓存控件 [#{idx}]，请先调用 WindowState。")
+                    return f"set_value(#{idx}): skipped(not cached/stale)"
+                raise RuntimeError(f"未找到有效缓存控件 [#{idx}]（rev={rev_val} 可能已过期），请先刷新 WindowState。")
             pt_x, pt_y = int(el["x"]), int(el["y"])
             hit = uia_action_by_point(pt_x, pt_y, action="set_value", value=val)
             if hit:
-                if press_enter:
-                    desktop.shortcut("enter")
+                _safe_press_enter()
                 owner.record_step_current()
                 if wait_after > 0:
                     _sleep_interruptible(wait_after)
@@ -568,8 +776,7 @@ def _run_step(
                 index=text_idx,
             )
             if hit:
-                if press_enter:
-                    desktop.shortcut("enter")
+                _safe_press_enter()
                 owner.record_step_current()
                 if wait_after > 0:
                     _sleep_interruptible(wait_after)
@@ -606,8 +813,7 @@ def _run_step(
             px, py = _parse_point(loc_raw, "loc")
             hit = uia_action_by_point(px, py, action="set_value", value=val)
             if hit:
-                if press_enter:
-                    desktop.shortcut("enter")
+                _safe_press_enter()
                 owner.record_step_current()
                 if wait_after > 0:
                     _sleep_interruptible(wait_after)
@@ -673,8 +879,15 @@ def _run_step(
                 return ""
             bottom_edge = eff_region[3] if eff_region else uia.GetVirtualScreenRect()[3]
             if int(hit_item["y"]) > bottom_edge - safe_margin_bottom:
-                desktop.scroll(loc=None, type="vertical", direction="down", wheel_times=margin_scroll_wheels)
-                _sleep_interruptible(0.06)
+                _fast_scroll(
+                    desktop,
+                    owner,
+                    scroll_type="vertical",
+                    direction="down",
+                    wheel_times=margin_scroll_wheels,
+                    interval=0.04,
+                )
+                _sleep_interruptible(0.05)
                 return f",margin_scroll({margin_scroll_wheels})"
             return ""
 
@@ -769,10 +982,17 @@ def _run_step(
         scroll_type = str(step.get("type", "vertical"))
         direction = str(step.get("direction", "down"))
         wheel_times = int(step.get("wheel_times", 3))
-        desktop.scroll(loc=loc, type=scroll_type, direction=direction, wheel_times=wheel_times)
+        res = _fast_scroll(
+            desktop,
+            owner,
+            loc=loc,
+            scroll_type=scroll_type,
+            direction=direction,
+            wheel_times=wheel_times,
+        )
         if wait_after > 0:
             _sleep_interruptible(wait_after)
-        return f"scroll({scroll_type},{direction}x{wheel_times})"
+        return res
 
     if op == "wait":
         duration = _parse_wait(step.get("duration"), 0.2)
@@ -800,8 +1020,8 @@ def _run_step(
         return f"switch({name})"
 
     raise ValueError(
-        f"不支持的操作类型 op={op!r}，可选: click/click_idx/click_text/wait_text/invoke_text/expand_text/"
-        "set_value/if_text/while_not_text/drag/move/type/paste/shortcut/scroll/wait/switch。"
+        f"不支持的操作类型 op={op!r}，可选: ensure_window/expect/read/yield/click/click_idx/click_text/"
+        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/type/paste/shortcut/scroll/wait/switch。"
     )
 
 
@@ -854,34 +1074,41 @@ def _encode_image_bytes(
         q = max(25, min(95, int(jpeg_quality)))
         data = _encode_jpeg_with_target(rgb, q)
 
-        # 自适应压到 inline_max_bytes 以内，尽量保留更大尺寸与可辨文字
+        # 自适应压到 inline_max_bytes 硬上限以内，限制编码尝试次数，绝不静默返回超额大图
         if inline_max_bytes > 0 and len(data) > inline_max_bytes:
-            # 第一阶段：先尝试在不缩放（或当前 max_width）下适度降 quality
-            for try_q in (65, 55, 45, 38, 32):
+            found = False
+            # 第一阶段：先尝试不缩小仅适度降画质
+            for try_q in (60, 46, 34):
                 if try_q >= q:
                     continue
                 cand = _encode_jpeg_with_target(rgb, try_q)
                 if len(cand) <= inline_max_bytes:
                     data = cand
+                    found = True
                     break
-            else:
-                # 第二阶段：逐档缩小宽度并配合中等画质，直至稳稳低于内联阈值
+            if not found:
+                # 第二阶段：逐档缩小并配合中等画质（有限尝试次数控制延迟）
                 cur_w = rgb.size[0]
                 best_rgb = rgb
                 best_data = data
-                found = False
-                for ratio in (0.78, 0.62, 0.50, 0.40, 0.32, 0.25, 0.20, 0.16):
-                    new_w = max(160, round(cur_w * ratio))
+                for ratio, try_q in (
+                    (0.75, 48),
+                    (0.58, 42),
+                    (0.45, 38),
+                    (0.35, 34),
+                    (0.26, 30),
+                    (0.20, 26),
+                    (0.15, 22),
+                    (0.11, 20),
+                ):
+                    new_w = max(120, round(cur_w * ratio))
                     new_h = max(1, round(rgb.size[1] * (new_w / rgb.size[0])))
                     resized = rgb.resize((new_w, new_h), PILImage.Resampling.LANCZOS)
-                    for try_q in (48, 38, 30, 24):
-                        cand = _encode_jpeg_with_target(resized, try_q)
-                        best_rgb = resized
-                        best_data = cand
-                        if len(cand) <= inline_max_bytes:
-                            found = True
-                            break
-                    if found:
+                    cand = _encode_jpeg_with_target(resized, try_q)
+                    best_rgb = resized
+                    best_data = cand
+                    if len(cand) <= inline_max_bytes:
+                        found = True
                         break
                 rgb = best_rgb
                 data = best_data
@@ -996,10 +1223,13 @@ def register(mcp, *, get_desktop, get_analytics):
         parsed_display = _as_int_list(display, "display") if display is not None else None
         win_bind = window.strip() if isinstance(window, str) and window.strip() else None
         eff_expect_window = expect_window if expect_window is not None else win_bind
-        ctx_cfg = {
+        ctx_cfg: dict[str, Any] = {
             "expect_window": eff_expect_window,
             "default_window": win_bind,
             "default_region": parsed_region,
+            "ops_used": 0,
+            "ops_limit": _MAX_TOTAL_OPS,
+            "collected": {},
         }
 
         desktop = get_desktop()
@@ -1008,9 +1238,11 @@ def register(mcp, *, get_desktop, get_analytics):
         started = time.perf_counter()
         done_summaries: list[str] = []
         aborted_reason: str | None = None
+        yielded_reason: str | None = None
+        failed_count = 0
         esc_aborted = False
 
-        # 清理历史 Esc 低位状态；如当前正按住 Esc 则直接退出控制
+        # 清理历史 Esc 低位状态与粘性取消标志；如当前正按住 Esc 则直接退出控制
         if escape_guard.reset():
             return "[ESC_ABORT] 检测到你正按住 Esc，已中止本次屏幕控制 (0/0 步)。"
 
@@ -1022,8 +1254,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 esc_aborted = True
                 break
             owner.checkpoint_current()
-            if step["op"] != "switch":
-                err = _check_expect_window(eff_expect_window, idx)
+            if step["op"] not in ("switch", "ensure_window"):
+                err = _check_expect_window(ctx_cfg.get("expect_window"), idx)
                 if err:
                     aborted_reason = err
                     break
@@ -1035,29 +1267,44 @@ def register(mcp, *, get_desktop, get_analytics):
                 aborted_reason = str(exc)
                 esc_aborted = True
                 break
+            except _BatchYield as exc:
+                yielded_reason = str(exc)
+                done_summaries.append(f"{idx}. YIELD: {yielded_reason}")
+                break
             except ControlBlocked:
                 raise
             except Exception as exc:
+                failed_count += 1
                 msg = f"第 {idx} 步 ({step['op']}) 失败: {exc}"
                 done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
                 if stop_flag:
                     aborted_reason = msg
                     break
 
-        elapsed = time.perf_counter() - started
-        succeeded = aborted_reason is None
-        header = (
-            f"Batch 中止 ({len(done_summaries)}/{len(parsed_steps)} 步, 耗时 {elapsed:.2f}s): {aborted_reason}"
-            if aborted_reason
-            else f"Batch 完成 ({len(done_summaries)}/{len(parsed_steps)} 步, 耗时 {elapsed:.2f}s)"
-        )
-        if loaded_recipe_name:
-            header = f"[Recipe={loaded_recipe_name}] " + header
-            if not esc_aborted:
-                recipe_store.record_recipe_outcome(loaded_recipe_name, succeeded=succeeded)
+        t_act = time.perf_counter() - started
+        if escape_guard.is_aborted():
+            esc_aborted = True
 
-        # 保存/覆盖配方（仅在执行成功且未中止时落盘，避免把半截失败步骤覆盖掉好配方）
+        # 只有零中止、零失败、零暂停且无 Esc 急停才算真正成功（严禁部分失败误覆盖好配方！）
+        succeeded = (aborted_reason is None) and (failed_count == 0) and (yielded_reason is None) and (not esc_aborted)
+
+        # 若触发物理 Esc 急停，跳过一切后续状态抓取、截图和配方写入，立即返回
+        if esc_aborted:
+            t_total = time.perf_counter() - started
+            esc_header = (
+                f"[ESC_ABORT] Batch 急停 ({len(done_summaries)}/{len(parsed_steps)} 步, "
+                f"total={t_total:.2f}s): {aborted_reason or '检测到按下 Esc，已立即停止屏幕控制。'}"
+            )
+            detail = "\n".join(done_summaries)
+            return f"{esc_header}\n{detail}" if detail else esc_header
+
+        win_bind = ctx_cfg.get("default_window") or win_bind
+        eff_expect_window = ctx_cfg.get("expect_window")
+
+        # 配方记账与保存
         recipe_saved_note = ""
+        if loaded_recipe_name and not yielded_reason:
+            recipe_store.record_recipe_outcome(loaded_recipe_name, succeeded=succeeded)
         if save_recipe and succeeded and raw_steps_template is not None:
             saved_rec = recipe_store.save_recipe(
                 save_recipe,
@@ -1071,12 +1318,17 @@ def register(mcp, *, get_desktop, get_analytics):
                 f"({len(saved_rec['steps'])} 步, 可随时覆盖更新)"
             )
 
-        detail = "\n".join(done_summaries)
-        report = (f"{header}\n{detail}" if detail else header) + recipe_saved_note
+        # 收集到的跨页中间读数（read 原语）
+        collected_block = ""
+        collected = ctx_cfg.get("collected") or {}
+        if collected:
+            collected_block = "\n[Collected] " + json.dumps(collected, ensure_ascii=False)
 
-        # 配方失败时自动附带目标窗口最新 Diff，让主模型无缝接管修复并原地覆盖旧配方
-        need_state_text = want_state or (bool(loaded_recipe_name) and not succeeded and not esc_aborted)
+        # 配方失败或 yield 暂停时自动附带目标窗口最新 Diff，便于主模型当场接管
+        need_state_text = want_state or bool(yielded_reason) or (bool(loaded_recipe_name) and not succeeded)
         state_block = ""
+        t_state = 0.0
+        state_t0 = time.perf_counter()
         if need_state_text:
             try:
                 state_window = win_bind
@@ -1086,34 +1338,65 @@ def register(mcp, *, get_desktop, get_analytics):
                 state_txt, _hwnd, _reg = capture_window_state_text(
                     state_window,
                     diff=True,
-                    wait_settled=use_settle and not esc_aborted,
+                    wait_settled=use_settle,
                     settle_timeout=settle_timeout,
+                    update_cache=True,
                 )
                 state_block = f"\n---\n{state_txt}"
             except EscapeAbortedError as exc:
-                state_block = f"\n{exc}"
+                return f"[ESC_ABORT] Batch 急停（状态抓取阶段）: {exc}"
             except Exception as exc:
                 state_block = f"\n[State 抓取失败: {exc}]"
-        elif use_settle and want_shot and not esc_aborted:
+            t_state = time.perf_counter() - state_t0
+        elif use_settle and want_shot:
+            # 仅为截图等待画面稳定时 update_cache=False，绝不污染模型持有的 Diff 基线和 [#idx]！
             try:
-                state_window = win_bind
                 capture_window_state_text(
-                    state_window, diff=True, wait_settled=True, settle_timeout=settle_timeout
+                    win_bind,
+                    diff=True,
+                    wait_settled=True,
+                    settle_timeout=settle_timeout,
+                    update_cache=False,
                 )
+            except EscapeAbortedError as exc:
+                return f"[ESC_ABORT] Batch 急停（稳定等待阶段）: {exc}"
             except Exception:
                 pass
+            t_state = time.perf_counter() - state_t0
 
-        report = report + state_block
+        def _make_header(t_shot: float = 0.0) -> str:
+            t_total = time.perf_counter() - started
+            timing = f"total={t_total:.2f}s (act={t_act:.2f}s"
+            if t_state > 0:
+                timing += f", state={t_state:.2f}s"
+            if t_shot > 0:
+                timing += f", shot={t_shot:.2f}s"
+            timing += f", ops={ctx_cfg.get('ops_used', 0)})"
+            if aborted_reason:
+                base = f"Batch 中止 ({len(done_summaries)}/{len(parsed_steps)} 步, {timing}): {aborted_reason}"
+            elif yielded_reason:
+                base = f"Batch 暂停 ({len(done_summaries)}/{len(parsed_steps)} 步, {timing}): {yielded_reason}"
+            elif failed_count > 0:
+                base = f"Batch 部分失败 ({failed_count} 步失败, {len(done_summaries)}/{len(parsed_steps)} 步, {timing})"
+            else:
+                base = f"Batch 完成 ({len(done_summaries)}/{len(parsed_steps)} 步, {timing})"
+            return (f"[Recipe={loaded_recipe_name}] " + base) if loaded_recipe_name else base
+
+        detail = "\n".join(done_summaries)
+        tail = recipe_saved_note + collected_block + state_block
 
         if not want_shot and not save_path:
-            return report
+            header = _make_header(0.0)
+            return (f"{header}\n{detail}" if detail else header) + tail
 
         # 若未显式传 region 但绑定了 window，自动抓取该窗口及同进程可见弹窗/菜单的合并矩形
         shot_region = parsed_region
         if shot_region is None and win_bind:
             shot_region = get_window_capture_region(win_bind)
 
+        shot_t0 = time.perf_counter()
         try:
+            escape_guard.check()
             capture_result = capture_desktop_state(
                 desktop,
                 use_vision=True,
@@ -1131,19 +1414,27 @@ def register(mcp, *, get_desktop, get_analytics):
             if save_path:
                 saved_path = save_screenshot(raw_png, save_path)
 
+            hard_limit = max(0, int(inline_max_bytes))
             encoded_bytes, out_fmt, coord_factor, out_size = _encode_image_bytes(
                 raw_png,
                 image_format=image_format,
                 jpeg_quality=jpeg_quality,
                 max_width=max_width,
-                inline_max_bytes=max(0, int(inline_max_bytes)),
+                inline_max_bytes=hard_limit,
             )
+            t_shot = time.perf_counter() - shot_t0
+            header = _make_header(t_shot)
+            report = (f"{header}\n{detail}" if detail else header) + tail
+
+            # 硬上限最终校验：超过预算且开启内联限额时，显式返回省略标志而非静默塞回超额图
+            if hard_limit > 0 and len(encoded_bytes) > hard_limit:
+                return f"{report}\nImgOmitted(编码后 {len(encoded_bytes)}B 超过硬上限 {hard_limit}B，请缩小 region 后重试)"
+
             desktop_state = capture_result["desktop_state"]
             origin_x, origin_y = _image_origin(desktop_state)
             orig_size = desktop_state.screenshot_original_size
             orig_w = orig_size.width if orig_size else out_size[0]
             orig_h = orig_size.height if orig_size else out_size[1]
-            # 综合截图自带缩放和 Batch 二次缩放，给出一步到位的换算公式
             base_scale = (desktop_state.screenshot_scale or 1.0)
             total_factor = round((1.0 / base_scale) * coord_factor, 6)
 
@@ -1156,6 +1447,11 @@ def register(mcp, *, get_desktop, get_analytics):
                 + f"\nFg={_foreground_title()!r}"
             )
             return [report + meta, Image(data=encoded_bytes, format=out_fmt)]
+        except EscapeAbortedError as exc:
+            return f"[ESC_ABORT] Batch 急停（截图阶段）: {exc}"
         except Exception as exc:
             logger.warning("Batch 后置截图失败", exc_info=True)
+            t_shot = time.perf_counter() - shot_t0
+            header = _make_header(t_shot)
+            report = (f"{header}\n{detail}" if detail else header) + tail
             return f"{report}\n后置截图失败: {exc}"

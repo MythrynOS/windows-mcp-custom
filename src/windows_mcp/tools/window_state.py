@@ -29,12 +29,14 @@ from windows_mcp.infrastructure import with_analytics
 
 logger = logging.getLogger(__name__)
 
-# 按 HWND 记录上一次窗口树快照与 [#idx] 控件映射
+# 按 HWND 记录上一次交付的窗口树快照、[#idx] 控件映射与版本号（防止内部探测覆盖或索引漂移）
 _LAST_SNAPSHOTS: dict[int, dict[str, str]] = {}
 _LAST_ELEMENTS: dict[int, dict[int, dict[str, Any]]] = {}
+_LAST_REVS: dict[int, int] = {}
 _LAST_HWND: int | None = None
+_REV_SEQ = 0
 
-_DEFAULT_INLINE_MAX_BYTES = 9200
+_DEFAULT_INLINE_MAX_BYTES = 8000
 
 
 class _RECT(ctypes.Structure):
@@ -82,19 +84,14 @@ def _get_window_pid(hwnd: int) -> int:
     return int(pid.value)
 
 
-def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int, int, int, int] | None]:
-    """查找目标窗口句柄、标题与矩形；省略 window 时返回当前前台窗口。"""
+def find_matching_windows(window: str) -> list[dict[str, Any]]:
+    """查找所有标题包含目标子串（支持 'a|b' 多别名）的可见窗口，用于消歧与 ensure_window。"""
     user32 = ctypes.windll.user32
-    if not window or not window.strip():
-        hwnd = int(user32.GetForegroundWindow() or 0)
-        if not hwnd:
-            raise RuntimeError("当前没有检测到前台窗口。")
-        return hwnd, _get_window_title(hwnd), _get_window_rect(hwnd)
-
-    targets = [p.strip().lower() for p in window.split("|") if p.strip()]
-    found: list[tuple[int, str, bool]] = []
+    targets = [p.strip().lower() for p in (window or "").split("|") if p.strip()]
+    if not targets:
+        return []
     fg = int(user32.GetForegroundWindow() or 0)
-
+    found: list[dict[str, Any]] = []
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
     def cb(hwnd, _lp):
@@ -104,16 +101,37 @@ def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int,
             if title:
                 tl = title.lower()
                 if any(t in tl for t in targets):
-                    found.append((h, title, h == fg))
+                    found.append(
+                        {
+                            "hwnd": h,
+                            "title": title,
+                            "rect": _get_window_rect(h),
+                            "pid": _get_window_pid(h),
+                            "is_fg": h == fg,
+                            "iconic": bool(user32.IsIconic(h)),
+                        }
+                    )
         return True
 
     user32.EnumWindows(EnumWindowsProc(cb), 0)
+    found.sort(key=lambda item: (0 if item["is_fg"] else 1, 0 if not item["iconic"] else 1))
+    return found
+
+
+def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int, int, int, int] | None]:
+    """查找目标窗口句柄、标题与矩形；省略 window 时返回当前前台窗口。"""
+    user32 = ctypes.windll.user32
+    if not window or not window.strip():
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            raise RuntimeError("当前没有检测到前台窗口。")
+        return hwnd, _get_window_title(hwnd), _get_window_rect(hwnd)
+
+    found = find_matching_windows(window)
     if not found:
         raise RuntimeError(f"未找到标题包含 {window!r} 的可见窗口。")
-    # 优先选当前前台窗口，其次选非最小化窗口
-    found.sort(key=lambda item: (0 if item[2] else 1, 0 if not user32.IsIconic(item[0]) else 1))
-    hwnd, title, _ = found[0]
-    return hwnd, title, _get_window_rect(hwnd)
+    top = found[0]
+    return top["hwnd"], top["title"], top["rect"]
 
 
 def get_window_capture_region(window: str | None = None) -> list[int] | None:
@@ -156,15 +174,22 @@ def get_window_capture_region(window: str | None = None) -> list[int] | None:
     return [cl, ct, cr, cb_y]
 
 
-def get_cached_element(index: int, window: str | None = None) -> dict[str, Any] | None:
-    """获取最近一次 WindowState 缓存的 [#index] 控件信息（供 Batch click_idx/set_value 使用）。"""
+def get_cached_element(
+    index: int,
+    window: str | None = None,
+    *,
+    rev: int | None = None,
+) -> dict[str, Any] | None:
+    """获取最近一次已交付 WindowState 缓存的 [#index] 控件信息；若传了过期 rev 则拒绝返回。"""
     hwnd = _LAST_HWND
     if window:
         try:
             hwnd, _, _ = resolve_window_hwnd(window)
         except Exception:
-            pass
+            return None
     if hwnd is None:
+        return None
+    if rev is not None and _LAST_REVS.get(hwnd) != int(rev):
         return None
     table = _LAST_ELEMENTS.get(hwnd)
     if not table:
@@ -172,9 +197,13 @@ def get_cached_element(index: int, window: str | None = None) -> dict[str, Any] 
     return table.get(int(index))
 
 
-def _detect_patterns(ctrl: Any) -> tuple[list[str], bool]:
+def get_last_rev(hwnd: int) -> int:
+    return _LAST_REVS.get(hwnd, 0)
+
+
+def _detect_patterns(ctrl: Any) -> tuple[list[str], dict[str, Any]]:
     tags: list[str] = []
-    is_selected = False
+    states: dict[str, Any] = {}
     for attr, label in (
         ("GetInvokePattern", "inv"),
         ("GetSelectionItemPattern", "sel"),
@@ -182,19 +211,47 @@ def _detect_patterns(ctrl: Any) -> tuple[list[str], bool]:
         ("GetExpandCollapsePattern", "exp"),
         ("GetTogglePattern", "tog"),
     ):
+        fn = getattr(ctrl, attr, None)
+        if not callable(fn):
+            continue
         try:
-            fn = getattr(ctrl, attr, None)
-            pat = fn() if fn else None
+            pat = fn()
             if pat is not None:
                 tags.append(label)
                 if label == "sel":
                     try:
-                        is_selected = bool(getattr(pat, "IsSelected", False))
+                        states["selected"] = bool(getattr(pat, "IsSelected", False))
+                    except Exception:
+                        pass
+                elif label == "tog":
+                    try:
+                        states["toggle"] = int(getattr(pat, "ToggleState", 0))
+                    except Exception:
+                        pass
+                elif label == "exp":
+                    try:
+                        states["expand"] = int(getattr(pat, "ExpandCollapseState", 0))
                     except Exception:
                         pass
         except Exception:
             continue
-    return tags, is_selected
+    return tags, states
+
+
+def _stable_element_key(ctrl: Any, short_type: str, name: str, occur_counts: dict[str, int]) -> str:
+    """构造与屏幕坐标解耦的控件身份 key（优先 RuntimeId，否则 类型+名称+同名出现序号）。"""
+    try:
+        get_rid = getattr(ctrl, "GetRuntimeId", None)
+        rid = get_rid() if callable(get_rid) else None
+        if rid:
+            rid_str = ".".join(str(x) for x in rid)
+            return f"rid:{rid_str}"
+    except Exception:
+        pass
+    base = f"{short_type}|{name}"
+    seq = occur_counts.get(base, 0)
+    occur_counts[base] = seq + 1
+    return f"{base}#{seq}"
 
 
 _KEEP_TYPES = {
@@ -215,19 +272,28 @@ _KEEP_TYPES = {
 }
 
 
-def _extract_window_tree(hwnd: int, max_nodes: int = 260, max_depth: int = 9) -> tuple[dict[int, dict[str, Any]], dict[str, str]]:
-    """只遍历目标窗口 UIA 子树，提取精简可交互控件及文本摘要。"""
+def _extract_window_tree(
+    hwnd: int, max_nodes: int = 260, max_depth: int = 9
+) -> tuple[dict[int, dict[str, Any]], dict[str, str], bool]:
+    """只遍历目标窗口 UIA 子树，提取精简可交互控件及文本摘要；返回 (elements, sig_map, partial)。"""
     elements: dict[int, dict[str, Any]] = {}
     sig_map: dict[str, str] = {}
+    occur_counts: dict[str, int] = {}
     try:
         root = uia.ControlFromHandle(hwnd)
     except Exception:
-        return elements, sig_map
+        return elements, sig_map, False
 
     visited = 0
+    truncated = False
     idx = 0
     stack: list[tuple[Any, int]] = [(root, 0)]
-    while stack and visited < max_nodes:
+    while stack:
+        if visited >= max_nodes:
+            truncated = True
+            break
+        if visited % 16 == 0:
+            escape_guard.check()
         ctrl, depth = stack.pop()
         visited += 1
         try:
@@ -249,13 +315,31 @@ def _extract_window_tree(hwnd: int, max_nodes: int = 260, max_depth: int = 9) ->
                             val_str = (vp.Value or "").strip()[:60]
                     except Exception:
                         pass
-                # 签名按 类型+名称+粗略位置，避免微小抖动造成假 diff
-                key = f"{short_type}|{name}|{cx // 16}|{cy // 16}"
-                line_val = f" val={val_str!r}" if val_str else ""
-                patterns, is_selected = _detect_patterns(ctrl)
-                sel_str = " selected" if is_selected else ""
+                is_enabled = True
+                try:
+                    raw_en = getattr(ctrl, "IsEnabled", True)
+                    if raw_en is not None:
+                        is_enabled = bool(raw_en)
+                except Exception:
+                    pass
+                # 身份 key 与屏幕坐标解耦，防止整体滚动/平移产生假 +50/-50 Diff
+                key = _stable_element_key(ctrl, short_type, name, occur_counts)
+                patterns, states = _detect_patterns(ctrl)
+                is_selected = bool(states.get("selected", False))
+                tog_state = states.get("toggle")
+                exp_state = states.get("expand")
+                flags: list[str] = []
+                if val_str:
+                    flags.append(f"val={val_str!r}")
+                if is_selected:
+                    flags.append("selected")
+                if tog_state == 1:
+                    flags.append("checked")
+                if not is_enabled:
+                    flags.append("disabled")
+                flag_str = (" " + " ".join(flags)) if flags else ""
                 pat_str = f" [{','.join(patterns)}]" if patterns else ""
-                desc = f"[#{idx}] {short_type} {name!r} ({cx},{cy}){line_val}{sel_str}{pat_str}"
+                desc = f"[#{idx}] {short_type} {name!r} ({cx},{cy}){flag_str}{pat_str}"
                 elements[idx] = {
                     "index": idx,
                     "type": short_type,
@@ -264,19 +348,64 @@ def _extract_window_tree(hwnd: int, max_nodes: int = 260, max_depth: int = 9) ->
                     "y": cy,
                     "value": val_str,
                     "selected": is_selected,
+                    "enabled": is_enabled,
+                    "toggle": tog_state,
+                    "expand": exp_state,
                     "patterns": patterns,
                     "key": key,
                     "desc": desc,
                 }
-                sig_map[key] = f"{short_type}|{name}|{val_str}|{1 if is_selected else 0}"
+                sig_map[key] = f"{short_type}|{name}|{val_str}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
                 idx += 1
             if depth < max_depth:
                 children = ctrl.GetChildren()
+                if len(children) > 60:
+                    truncated = True
                 for child in reversed(children[:60]):
                     stack.append((child, depth + 1))
         except Exception:
             continue
-    return elements, sig_map
+    return elements, sig_map, truncated
+
+
+def extract_window_section_text(
+    hwnd: int,
+    *,
+    section: str | None = None,
+    until: str | None = None,
+    max_nodes: int = 350,
+    region: list[int] | None = None,
+) -> list[str]:
+    """按 UIA 遍历顺序提取目标窗口（或某个章节标题起）的去重可见文本，供 Batch read 原语使用。"""
+    elements, _sig, _partial = _extract_window_tree(hwnd, max_nodes=max_nodes, max_depth=11)
+    ordered = sorted(elements.values(), key=lambda e: (e["y"] // 8, e["x"]))
+    if region is not None:
+        rl, rt, rr, rb = region
+        ordered = [e for e in ordered if rl <= e["x"] <= rr and rt <= e["y"] <= rb]
+
+    sec_low = (section or "").strip().lower()
+    until_low = (until or "").strip().lower()
+    collecting = not sec_low
+    lines: list[str] = []
+    seen: set[str] = set()
+    for e in ordered:
+        name = (e.get("name") or "").strip()
+        val = (e.get("value") or "").strip()
+        txt = f"{name}: {val}" if (name and val and val != name) else (name or val)
+        if not txt:
+            continue
+        low = txt.lower()
+        if not collecting:
+            if sec_low in low:
+                collecting = True
+            else:
+                continue
+        elif until_low and until_low in low and lines:
+            break
+        if txt not in seen:
+            seen.add(txt)
+            lines.append(txt)
+    return lines
 
 
 def _extract_settled_tree(
@@ -285,27 +414,27 @@ def _extract_settled_tree(
     max_nodes: int = 240,
     wait_settled: bool = False,
     settle_timeout: float = 1.5,
-) -> tuple[dict[int, dict[str, Any]], dict[str, str], bool]:
-    """提取窗口 UIA 树；开启 wait_settled 时按 ~80ms 轮询至连续两次快照一致（防异步加载未完）。"""
-    elements, sig_map = _extract_window_tree(hwnd, max_nodes=max_nodes)
+) -> tuple[dict[int, dict[str, Any]], dict[str, str], str, bool]:
+    """提取窗口 UIA 树；开启 wait_settled 时按 ~80ms 轮询至连续两帧一致（含空树快速判定）。"""
+    elements, sig_map, partial = _extract_window_tree(hwnd, max_nodes=max_nodes)
     if not wait_settled:
-        return elements, sig_map, True
+        return elements, sig_map, "", partial
     timeout = max(0.0, min(5.0, float(settle_timeout)))
     deadline = time.monotonic() + timeout
     prev_sig = sig_map
-    settled = False
+    status = "Timeout"
     while time.monotonic() < deadline:
         escape_guard.check()
         end_sleep = min(deadline, time.monotonic() + 0.08)
         while time.monotonic() < end_sleep:
             escape_guard.check()
             time.sleep(0.025)
-        elements, sig_map = _extract_window_tree(hwnd, max_nodes=max_nodes)
-        if sig_map and sig_map == prev_sig:
-            settled = True
+        elements, sig_map, partial = _extract_window_tree(hwnd, max_nodes=max_nodes)
+        if sig_map == prev_sig:
+            status = "Empty" if not sig_map else "True"
             break
         prev_sig = sig_map
-    return elements, sig_map, settled
+    return elements, sig_map, status, partial
 
 
 def capture_window_state_text(
@@ -315,23 +444,30 @@ def capture_window_state_text(
     max_nodes: int = 240,
     wait_settled: bool = False,
     settle_timeout: float = 1.5,
+    update_cache: bool = True,
 ) -> tuple[str, int, list[int] | None]:
-    """抓取目标窗口精简 UIA 树并更新全局 Diff/[#idx] 缓存，供 WindowState 与 Batch(return_state) 共用。"""
-    global _LAST_HWND
+    """抓取目标窗口精简 UIA 树；update_cache=True 时才更新交付给模型的基线与 rev。"""
+    global _LAST_HWND, _REV_SEQ
     t0 = time.perf_counter()
     hwnd, title, _ = resolve_window_hwnd(window)
-    _LAST_HWND = hwnd
     region = get_window_capture_region(window)
     clamped_max = max(20, min(500, int(max_nodes)))
 
-    elements, sig_map, settled = _extract_settled_tree(
+    elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
     prev = _LAST_SNAPSHOTS.get(hwnd)
-    _LAST_SNAPSHOTS[hwnd] = sig_map
-    _LAST_ELEMENTS[hwnd] = elements
+    rev = _LAST_REVS.get(hwnd, 0)
+    if update_cache:
+        _REV_SEQ += 1
+        rev = _REV_SEQ
+        _LAST_HWND = hwnd
+        _LAST_REVS[hwnd] = rev
+        _LAST_SNAPSHOTS[hwnd] = sig_map
+        _LAST_ELEMENTS[hwnd] = elements
 
     lines: list[str] = []
+    partial_tag = " partial=True" if partial else ""
     if diff and prev is not None:
         added = [e for e in elements.values() if e["key"] not in prev]
         changed = [
@@ -339,25 +475,25 @@ def capture_window_state_text(
         ]
         removed_keys = [k for k in prev if k not in sig_map]
         if not added and not changed and not removed_keys:
-            lines.append(f"Window={title!r} hwnd={hwnd} Diff=无变化 (共 {len(elements)} 项)")
+            lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff=无变化 (共 {len(elements)} 项)")
         else:
             lines.append(
-                f"Window={title!r} hwnd={hwnd} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
+                f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
             )
             for e in added[:80]:
                 lines.append(f"+ {e['desc']}")
             for e in changed[:40]:
                 lines.append(f"~ {e['desc']}")
             for rk in removed_keys[:25]:
-                parts = rk.split("|")
-                lines.append(f"- {parts[0]} {parts[1]!r}")
+                label = rk.split("#")[0].replace("|", " ")
+                lines.append(f"- {label}")
     else:
-        lines.append(f"Window={title!r} hwnd={hwnd} Full ({len(elements)} 项)")
+        lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Full ({len(elements)} 项)")
         for e in list(elements.values())[:120]:
             lines.append(e["desc"])
 
     dt_ms = (time.perf_counter() - t0) * 1000
-    settle_tag = "" if not wait_settled else (" Settled=True" if settled else " Settled=Timeout")
+    settle_tag = f" Settled={settle_status}" if settle_status else ""
     lines.append(f"Elapsed={dt_ms:.0f}ms{settle_tag} Region={region}")
     return "\n".join(lines), hwnd, region
 
@@ -425,6 +561,8 @@ def register(mcp, *, get_desktop, get_analytics):
         encoded, out_fmt, scale_factor, out_size = _encode_image_bytes(
             raw_png, image_format="jpeg", jpeg_quality=75, inline_max_bytes=_DEFAULT_INLINE_MAX_BYTES
         )
+        if len(encoded) > _DEFAULT_INLINE_MAX_BYTES:
+            return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请缩小窗口或用局部 region)"
         meta = (
             f"\nOrigin=({region[0]},{region[1]}) "
             f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "

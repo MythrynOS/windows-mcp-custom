@@ -17,39 +17,45 @@ description: >-
 ## 2. WindowState（多页面 / 复杂窗口状态工具）
 - `WindowState(window="设置", diff=True, include_text=True, include_screenshot=False, wait_settled=False)`：
   - 按窗口标题子串自动锁定目标窗口（支持 `"微信|Weixin"` 多别名），免手算全屏 `region`。
-  - 默认 `diff=True`：首次返回精简 `Full` 控件树，后续只返回 `+新增 / ~变化 / -消失`，并带 `selected` 选中态和 `[inv,sel,val,exp,tog]` Pattern 标记。
-  - 返回的 `[#idx]` 可直接传给 `Batch` 的 `click_idx` / `set_value(index=...)`。
-  - 需要看视觉画面时设 `include_screenshot=True`：自动合并同进程可见弹窗/菜单矩形并压到 `≤9.2KB` 直内联。
-  - 页面刚跳转怕还在加载时设 `wait_settled=True`（本地自动等 UIA 树连续两帧稳定再返回）。
+  - 默认 `diff=True`：返回 `rev=<N>`（快照版本）、`partial=True`（若截断）及与坐标解耦的稳定身份 Diff，带 `selected`/`checked`/`disabled` 状态和 `[inv,sel,val,exp,tog]` 标记。
+  - 返回的 `[#idx]` 可直接传给 `Batch` 的 `click_idx` / `set_value(index=..., rev=<N>)`（传入过期 `rev` 会安全拒绝防误点）。
+  - 需要看视觉画面时设 `include_screenshot=True`：保守硬上限 **`8000B`** 直内联（超限明确返回 `ImgOmitted`）。
+  - 页面刚跳转怕还在加载时设 `wait_settled=True`（空树快速返回 `Settled=Empty`，不再白等超时）。
 
-## 3. Batch 速查（动作 + 状态合一，砍掉空转回合）
+## 3. Batch 速查（动作 + 状态合一 + 跨页读数，压缩到 2~3 轮）
 直接调用 `windows-mcp` 的 `Batch`，把确定连贯的步骤合并进 1 次调用：
 - 顶层常用开关：
   - `window`: 传入窗口名（如 `"设置"` 或 `"微信|Weixin"`）自动绑定窗口及弹窗矩形截图、默认失焦中止并缩小定位范围。
-  - **`return_state: true`**：执行完直接在同一轮返回目标窗口的增量 `Diff` 与最新 `[#idx]`，**省掉紧接着再调一次 `WindowState` 的整整一轮思考！**
-  - **`wait_settled: true`**（可配 `settle_timeout: 1.5`）：切换页面后自动等异步控件加载稳定再抓 `Diff` / 截图。
+  - **`return_state: true`**：执行完直接在同一轮返回目标窗口的增量 `Diff` 与最新 `[#idx]`/`rev`。
+  - **`wait_settled: true`**（可配 `settle_timeout: 1.5`）：切换页面后自动等异步控件加载稳定再抓 `Diff` / 截图（内部等待不污染基线 `rev`）。
+  - 真实分阶段计时：返回头自动拆解 `total=...s (act=..., state=..., shot=..., ops=...)`。
   - **可覆盖本地配方（绝不锁死）**：
-    - `save_recipe: "名称"`（可配 `recipe_description`）：执行成功后保存为通用配方，支持 `{{var}}` 占位符；软件改版后同名保存自动**覆盖更新**（`version+1`）。
-    - `recipe: "名称"` + `recipe_vars: {"query": "蓝牙"}`：1 轮直接跑完已沉淀流程；若因软件更新失败，会自动返回失败步骤 + 最新窗口 `Diff`，接管修复后用同名 `save_recipe` 原地覆盖即可。
+    - `save_recipe: "名称"`（可配 `recipe_description`）：仅在**零失败、零中止、零暂停**时保存为通用配方，支持 `{{var}}` 占位符；软件改版后同名保存自动覆盖（`version+1`）。
+    - `recipe: "名称"` + `recipe_vars: {"query": "蓝牙"}`：1 轮跑完；失败自动记 `fail_count` 并强制附带最新 `Diff` 供接管修复。
     - `recipe_action: "list" | "get" | "delete"`：随时查看、检查或删除旧配方。
 - `steps`: 数组，每项含 `op`（或别名 `action`）：
+  - **跨页高杠杆原语（尽量 3 轮内跑完多页面任务）**：
+    - `{"op": "ensure_window", "name": "设置", "launch": true}`（唯一则切入、多窗口歧义直接暂停报告候选、无匹配才启动）
+    - `{"op": "expect", "text": "Windows 规格", "absent": "加载中", "timeout": 3.0}`（只读断言）
+    - `{"op": "read", "section": "Windows 规格", "until": "相关", "as": "specs", "scroll_if_missing": true}`（**离开页面前采集中间读数**，UIA 空时自动退回 OCR，结束统一在 `[Collected]` 返回）
+    - `{"op": "yield", "reason": "发现多个候选需确认"}`（优雅暂停并附带 `[Collected]` 与最新 `Diff`）
   - **基础定位与输入**：
     - `{"op": "switch", "name": "设置"}`（自动轮询切前台）
-    - `{"op": "click_idx", "index": 12, "button": "left", "clicks": 1}`（直消费 `WindowState` 的 `[#idx]`）
-    - `{"op": "click_text", "text": "发送", "mode": "auto", "button": "left", "region": [l,t,r,b], "timeout": 2.0, "optional": false, "index": 0, "dx": 0, "dy": 0}`（UIA 优先 + Windows 离线中文 OCR 兜底）
+    - `{"op": "click_idx", "index": 12, "rev": 3, "button": "left", "clicks": 1}`（带 `rev` 防索引漂移）
+    - `{"op": "click_text", "text": "发送", "mode": "auto", "button": "left", "region": [l,t,r,b], "timeout": 2.0, "optional": false, "index": 0, "dx": 0, "dy": 0}`
     - `{"op": "wait_text", "text": "确认", "region": [l,t,r,b], "timeout": 3.0, "optional": false}`
     - `{"op": "click", "loc": [x, y], "button": "left", "clicks": 1, "wait_after": 0.04}`
     - `{"op": "drag", "from_loc": [x1, y1], "loc": [x2, y2], "duration": 0.08}`
-    - `{"op": "paste", "loc": [x, y], "text": "中文内容", "clear": false, "press_enter": false}`（自绘输入控件首选，自动恢复原剪贴板）
+    - `{"op": "paste", "loc": [x, y], "text": "中文内容", "clear": false, "press_enter": false}`（按序列号谨慎恢复原剪贴板）
     - `{"op": "type", "loc": [x, y], "text": "...", "clear": false, "press_enter": false}`
     - `{"op": "shortcut", "shortcut": "ctrl+f"}`
-    - `{"op": "scroll", "loc": [x, y], "direction": "down", "wheel_times": 3}`
+    - `{"op": "scroll", "loc": [x, y], "direction": "down", "wheel_times": 3}`（已去除底层每格 500ms 隐藏等待）
     - `{"op": "wait", "duration": 0.2}`
-  - **UIA 原生直调（1ms Pattern 优先，失败自动回落 click_text/paste）**：
-    - `{"op": "invoke_text", "text": "系统", "fallback_click": true}`（支持 `InvokePattern` 与 `SelectionItemPattern` 侧边栏/Tab 原生直切）
-    - `{"op": "expand_text", "text": "更多选项", "state": "expand", "fallback_click": true}`（支持 `"expand"`/`"collapse"`）
-    - `{"op": "set_value", "index": 5, "value": "蓝牙", "press_enter": true}`（也支持 `"target"`/`"name"`/`"text"` 或 `"loc"` 定位）
-  - **有界轻量控制流（最大嵌套深度 2，循环上限 20，全程受 Esc 急停）**：
+  - **UIA 原生直调（`waitTime=0` 零额外睡眠，严格校验成败，不跨同名控件重放）**：
+    - `{"op": "invoke_text", "text": "系统", "fallback_click": true}`（自动探测 `InvokePattern` 与 `SelectionItemPattern`）
+    - `{"op": "expand_text", "text": "更多选项", "state": "expand", "fallback_click": true}`
+    - `{"op": "set_value", "index": 5, "rev": 3, "value": "蓝牙", "press_enter": true}`（发 Enter 前复核窗口焦点）
+  - **有界轻量控制流（嵌套 ≤2，循环 ≤20，共享总动作预算 120，全程 Esc 急停）**：
     - `{"op": "if_text", "text": "允许", "then": [{"op": "click_text", "text": "允许"}], "else": []}`
     - `{"op": "while_not_text", "text": "关于", "steps": [{"op": "scroll", "direction": "down", "wheel_times": 5}], "max_iters": 8, "safe_margin_bottom": 120}`
 - `expect_window`: 允许的标题子串，支持 `"微信|Weixin"` 或 `["微信", "Weixin"]`，失焦立即中止防误点（未传时默认继承 `window`）。

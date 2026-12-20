@@ -16,6 +16,8 @@ import ctypes
 import json
 import logging
 import os
+import queue
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -38,19 +40,30 @@ class EscapeAbortedError(RuntimeError):
 
 
 class EscapeGuard:
-    """零常驻开销的物理 Esc 急停检测器。"""
+    """零常驻开销的物理 Esc 急停检测器（批次内粘性取消，防止中途漏检或后续阶段被吞）。"""
 
     def __init__(self) -> None:
         self._user32 = ctypes.windll.user32
         self._ignore_until = 0.0
+        self._aborted = False
 
     def reset(self) -> bool:
-        """在 Batch 开始时调用：清掉历史按下低位标志；若此刻正按住 Esc 则返回 True。"""
+        """在 Batch 开始时调用：清掉历史状态与粘性取消；若此刻正按住 Esc 则返回 True。"""
         self._ignore_until = 0.0
+        self._aborted = False
         state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        return bool(state & 0x8000)
+        if state & 0x8000:
+            self._aborted = True
+            return True
+        return False
 
-    def mark_ai_esc(self, duration: float = 0.35) -> None:
+    def abort(self) -> None:
+        self._aborted = True
+
+    def is_aborted(self) -> bool:
+        return self._aborted
+
+    def mark_ai_esc(self, duration: float = 0.25) -> None:
         """AI 主动发送 Esc 快捷键时调用，避免把自身合成按键误判为用户急停。"""
         self._ignore_until = time.monotonic() + max(0.05, duration)
 
@@ -59,13 +72,18 @@ class EscapeGuard:
         self._user32.GetAsyncKeyState(_VK_ESCAPE)
 
     def pressed(self) -> bool:
-        """返回自上次检查以来用户是否按下了物理 Esc。"""
+        """返回本批次是否已急停或自上次检查以来检测到按下物理 Esc。"""
+        if self._aborted:
+            return True
         if time.monotonic() < self._ignore_until:
             # 屏蔽窗内仍消耗掉低位标志，防止窗结束后误报
             self._user32.GetAsyncKeyState(_VK_ESCAPE)
             return False
         state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        return bool(state & 0x8001)
+        if state & 0x8001:
+            self._aborted = True
+            return True
+        return False
 
     def check(self) -> None:
         if self.pressed():
@@ -162,15 +180,47 @@ class _WinOcrWorker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_q: queue.Queue[str] = queue.Queue()
+        self._reader_thread: threading.Thread | None = None
         self._seq = 0
-        self._tmp_paths = [
-            os.path.join(tempfile.gettempdir(), f"winmcp_ocr_{i}.bmp") for i in range(2)
-        ]
+        self._tmp_dir: str | None = None
+        self._tmp_paths: list[str] = []
         atexit.register(self.close)
+
+    def _ensure_tmp_dir(self) -> list[str]:
+        if not self._tmp_dir or not os.path.isdir(self._tmp_dir):
+            # 进程独占临时目录，避免多 MCP 进程之间 BMP 互相覆盖冲突
+            self._tmp_dir = tempfile.mkdtemp(prefix=f"winmcp_ocr_{os.getpid()}_")
+            self._tmp_paths = [os.path.join(self._tmp_dir, f"slot_{i}.bmp") for i in range(2)]
+        return self._tmp_paths
+
+    def _pump_stdout(self, proc: subprocess.Popen[str], q: queue.Queue[str]) -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            q.put("")
+
+    def _readline_timeout(self, timeout: float = 5.0) -> str:
+        deadline = time.monotonic() + max(0.1, timeout)
+        while True:
+            escape_guard.check()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.close()
+                raise TimeoutError(f"Windows OCR 响应超时 ({timeout:.1f}s)。")
+            try:
+                return self._stdout_q.get(timeout=min(0.05, rem))
+            except queue.Empty:
+                continue
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        q: queue.Queue[str] = queue.Queue()
         proc = subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-Command", _PS_OCR_WORKER],
             stdin=subprocess.PIPE,
@@ -180,29 +230,45 @@ class _WinOcrWorker:
             encoding="utf-8",
             creationflags=_CREATE_NO_WINDOW,
         )
-        ready = proc.stdout.readline().strip() if proc.stdout else ""
-        if ready != "READY":
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            raise RuntimeError(f"Windows 离线 OCR 启动失败: {ready!r}")
+        t = threading.Thread(target=self._pump_stdout, args=(proc, q), daemon=True)
+        t.start()
         self._proc = proc
+        self._stdout_q = q
+        self._reader_thread = t
+        ready = self._readline_timeout(timeout=8.0).strip()
+        if ready != "READY":
+            self.close()
+            raise RuntimeError(f"Windows 离线 OCR 启动失败: {ready!r}")
         return proc
 
-    def recognize_image(self, image) -> list[dict[str, Any]]:
+    def recognize_image(self, image, *, timeout: float = 5.0) -> list[dict[str, Any]]:
+        escape_guard.check()
         with self._lock:
             proc = self._ensure_started()
-            # 双槽交替 + PowerShell ReadAllBytes 立即关句柄，杜绝文件锁定冲突
+            # 丢弃任何因上次超时遗留的陈旧行
+            while True:
+                try:
+                    self._stdout_q.get_nowait()
+                except queue.Empty:
+                    break
+            paths = self._ensure_tmp_dir()
             self._seq = (self._seq + 1) % 2
-            tmp_path = self._tmp_paths[self._seq]
+            tmp_path = paths[self._seq]
             if image.mode != "RGB":
                 image = image.convert("RGB")
             image.save(tmp_path, format="BMP")
-            assert proc.stdin and proc.stdout
-            proc.stdin.write(tmp_path + "\n")
-            proc.stdin.flush()
-            raw = proc.stdout.readline().strip()
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(tmp_path + "\n")
+                proc.stdin.flush()
+                raw = self._readline_timeout(timeout=timeout).strip()
+            finally:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+            escape_guard.check()
             if not raw:
                 self.close()
                 raise RuntimeError("Windows OCR 进程意外退出。")
@@ -223,12 +289,10 @@ class _WinOcrWorker:
                     proc.kill()
                 except Exception:
                     pass
-        for p in self._tmp_paths:
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError:
-                pass
+        if self._tmp_dir and os.path.isdir(self._tmp_dir):
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        self._tmp_dir = None
+        self._tmp_paths = []
 
 
 _ocr_worker = _WinOcrWorker()
@@ -277,7 +341,7 @@ def _match_ocr_lines(
         if not words:
             continue
         chars: list[str] = []
-        char_word_idx: list[int] = []
+        char_word_sets: list[frozenset[int]] = []
         display_parts: list[str] = []
         prev_txt = ""
         for wi, w in enumerate(words):
@@ -288,18 +352,19 @@ def _match_ocr_lines(
                 display_parts.append(" ")
             display_parts.append(wt)
             prev_txt = wt
+            wset = frozenset((wi,))
             for ch in wt:
                 if not ch.isspace():
                     chars.append(ch.lower())
-                    char_word_idx.append(wi)
+                    char_word_sets.append(wset)
         raw_norm = "".join(chars)
         display_line = "".join(display_parts)
         if not raw_norm:
             continue
 
-        # 对常见偏旁拆字（如 "氵肖" -> "消"）做索引映射替换，保持词盒位置精准
+        # 对常见偏旁拆字（如 "氵肖" -> "消"）做精确词盒集合并集映射，绝不误吞邻近按钮词盒
         norm_chars = list(raw_norm)
-        norm_idx = list(char_word_idx)
+        norm_sets = list(char_word_sets)
         for bad, good in _OCR_SPLIT_FIXES:
             pos = 0
             while True:
@@ -307,12 +372,14 @@ def _match_ocr_lines(
                 found = joined.find(bad, pos)
                 if found == -1:
                     break
-                span_wi = norm_idx[found]
+                merged_set: set[int] = set()
+                for s_item in norm_sets[found : found + len(bad)]:
+                    merged_set.update(s_item)
+                merged_frozen = frozenset(merged_set)
                 norm_chars[found : found + len(bad)] = list(good)
-                norm_idx[found : found + len(bad)] = [span_wi] * len(good)
+                norm_sets[found : found + len(bad)] = [merged_frozen] * len(good)
                 pos = found + len(good)
         norm_line = "".join(norm_chars)
-        char_word_idx = norm_idx
 
         if exact:
             if norm_line != target:
@@ -329,12 +396,11 @@ def _match_ocr_lines(
                 start = pos + 1
 
         for s, e in spans:
-            hit_indices = set(char_word_idx[s:e])
-            # 若命中了被折叠拆字的首字，一并纳入紧邻的同字右半部以对齐包围盒中心
-            if len(hit_indices) < len(target):
-                max_i = max(hit_indices)
-                if max_i + 1 < len(words):
-                    hit_indices.add(max_i + 1)
+            hit_indices: set[int] = set()
+            for s_item in norm_sets[s:e]:
+                hit_indices.update(s_item)
+            if not hit_indices:
+                continue
             hit_words = [words[i] for i in hit_indices]
             x1 = min(int(w["x"]) for w in hit_words)
             y1 = min(int(w["y"]) for w in hit_words)
@@ -439,55 +505,83 @@ def _find_in_uia(
     ]
 
 
+def _call_pattern_no_wait(fn: Any, *args: Any) -> bool:
+    """调用 UIA Pattern 方法并显式传 waitTime=0，严格以返回值判断成败（杜绝 500ms 隐藏睡眠与假成功）。"""
+    ret = fn(*args, waitTime=0)
+    return bool(ret)
+
+
 def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> str | None:
-    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回实际命中的方式名，不支持返回 None。"""
+    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回实际命中的方式名，不支持或失败返回 None。"""
     act = (action or "").strip().lower()
-    try:
-        if act == "invoke":
-            pat = ctrl.GetInvokePattern()
-            if pat is not None:
-                pat.Invoke()
-                return "invoke"
-            # 侧边栏 ListItem / TabItem / TreeItem 常见为 SelectionItemPattern，顺手兜底直切
+    if act == "invoke":
+        get_inv = getattr(ctrl, "GetInvokePattern", None)
+        if callable(get_inv):
             try:
-                sel = ctrl.GetSelectionItemPattern()
-                if sel is not None:
-                    sel.Select()
+                pat = get_inv()
+                if pat is not None and _call_pattern_no_wait(pat.Invoke):
+                    return "invoke"
+            except Exception:
+                pass
+        # 侧边栏 ListItem / TabItem / TreeItem 常见为 SelectionItemPattern（即使控件缺 GetInvokePattern 也会探测）
+        get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
+        if callable(get_sel):
+            try:
+                sel = get_sel()
+                if sel is not None and _call_pattern_no_wait(sel.Select):
                     return "select"
             except Exception:
                 pass
-            return None
-        if act == "select":
-            sel = ctrl.GetSelectionItemPattern()
-            if sel is None:
-                return None
-            sel.Select()
-            return "select"
-        if act == "expand":
-            pat = ctrl.GetExpandCollapsePattern()
-            if pat is None:
-                return None
-            pat.Expand()
-            return "expand"
-        if act == "collapse":
-            pat = ctrl.GetExpandCollapsePattern()
-            if pat is None:
-                return None
-            pat.Collapse()
-            return "collapse"
-        if act == "toggle":
-            pat = ctrl.GetTogglePattern()
-            if pat is None:
-                return None
-            pat.Toggle()
-            return "toggle"
-        if act == "set_value":
-            pat = ctrl.GetValuePattern()
-            if pat is None:
-                return None
-            pat.SetValue("" if value is None else str(value))
-            return "set_value"
-    except Exception:
+        return None
+    if act == "select":
+        get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
+        if callable(get_sel):
+            try:
+                sel = get_sel()
+                if sel is not None and _call_pattern_no_wait(sel.Select):
+                    return "select"
+            except Exception:
+                pass
+        return None
+    if act == "expand":
+        get_exp = getattr(ctrl, "GetExpandCollapsePattern", None)
+        if callable(get_exp):
+            try:
+                pat = get_exp()
+                if pat is not None and _call_pattern_no_wait(pat.Expand):
+                    return "expand"
+            except Exception:
+                pass
+        return None
+    if act == "collapse":
+        get_exp = getattr(ctrl, "GetExpandCollapsePattern", None)
+        if callable(get_exp):
+            try:
+                pat = get_exp()
+                if pat is not None and _call_pattern_no_wait(pat.Collapse):
+                    return "collapse"
+            except Exception:
+                pass
+        return None
+    if act == "toggle":
+        get_tog = getattr(ctrl, "GetTogglePattern", None)
+        if callable(get_tog):
+            try:
+                pat = get_tog()
+                if pat is not None and _call_pattern_no_wait(pat.Toggle):
+                    return "toggle"
+            except Exception:
+                pass
+        return None
+    if act == "set_value":
+        get_val = getattr(ctrl, "GetValuePattern", None)
+        if callable(get_val):
+            try:
+                pat = get_val()
+                if pat is not None and _call_pattern_no_wait(pat.SetValue, "" if value is None else str(value)):
+                    return "set_value"
+            except Exception:
+                pass
         return None
     return None
 
@@ -503,50 +597,43 @@ def uia_action_by_text(
     index: int = 0,
     max_nodes: int = 260,
 ) -> dict[str, Any] | None:
-    """按名称查找控件并优先执行原生 UIA Pattern 动作（invoke/expand/collapse/toggle/set_value）。
+    """按名称查找控件并优先执行原生 UIA Pattern 动作（waitTime=0，严格不跨同名控件重放）。
 
-    返回命中并执行成功的控件摘要字典；找不到或控件不支持对应 Pattern 时返回 None，
-    便于上层无缝回落 click_text / paste。
+    越界 index 返回 None，不静默回退到首项；找不到或执行失败返回 None，便于上层安全决定是否回落。
     """
     escape_guard.check()
     matches = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
-    if not matches:
+    if not matches or not (-len(matches) <= index < len(matches)):
         return None
 
-    # 优先从目标 index 开始尝试，若仅匹配到外层 Text 也可尝试向上 1~2 层父节点
-    ordered: list[dict[str, Any]] = []
-    chosen_i = index if (-len(matches) <= index < len(matches)) else 0
-    if chosen_i < 0:
-        chosen_i += len(matches)
-    ordered.append(matches[chosen_i])
-    for i, item in enumerate(matches):
-        if i != chosen_i:
-            ordered.append(item)
-
-    for item in ordered[:5]:
+    item = matches[index]
+    ctrl = item.get("ctrl")
+    if ctrl is None:
+        return None
+    cur = ctrl
+    for _ in range(3):
         escape_guard.check()
-        ctrl = item.get("ctrl")
-        if ctrl is None:
-            continue
-        cur = ctrl
-        for _ in range(3):
-            used = _invoke_uia_pattern(cur, action, value=value)
-            if used:
-                return {
-                    "ok": True,
-                    "name": item["text"],
-                    "x": item["x"],
-                    "y": item["y"],
-                    "rect": item["rect"],
-                    "source": f"uia_{used}",
-                    "control_type": item.get("control_type", ""),
-                }
-            try:
-                cur = cur.GetParentControl()
-            except Exception:
-                break
-            if cur is None:
-                break
+        used = _invoke_uia_pattern(cur, action, value=value)
+        if used:
+            return {
+                "ok": True,
+                "name": item["text"],
+                "x": item["x"],
+                "y": item["y"],
+                "rect": item["rect"],
+                "source": f"uia_{used}",
+                "control_type": item.get("control_type", ""),
+                "total_hits": len(matches),
+            }
+        get_parent = getattr(cur, "GetParentControl", None)
+        if not callable(get_parent):
+            break
+        try:
+            cur = get_parent()
+        except Exception:
+            break
+        if cur is None:
+            break
     return None
 
 
@@ -607,6 +694,64 @@ def _find_in_ocr(
     return _match_ocr_lines(lines, query, offset_x=ox, offset_y=oy, exact=exact)
 
 
+def find_all_text(
+    query: str,
+    *,
+    hwnd: int | None = None,
+    region: list[int] | None = None,
+    mode: str = "auto",
+    exact: bool = False,
+) -> list[dict[str, Any]]:
+    """返回指定范围匹配的所有候选文字（用于消歧、yield 或断言）。"""
+    m = (mode or "auto").strip().lower()
+    if m not in ("auto", "uia", "ocr"):
+        raise ValueError(f"mode 仅支持 'auto'/'uia'/'ocr'，收到 {mode!r}")
+    escape_guard.check()
+    hits: list[dict[str, Any]] = []
+    if m in ("auto", "uia"):
+        hits = _find_in_uia(query, hwnd=hwnd, region=region, exact=exact)
+    if not hits and m in ("auto", "ocr"):
+        hits = _find_in_ocr(query, region=region, exact=exact)
+    return hits
+
+
+def find_ocr_lines(region: list[int] | None = None) -> list[dict[str, Any]]:
+    """直接获取指定区域（或全屏）的 OCR 行文本与包围盒列表，供 read 原语复用。"""
+    escape_guard.check()
+    if region is not None:
+        bbox = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+        img = ImageGrab.grab(bbox=bbox)
+        ox, oy = bbox[0], bbox[1]
+    else:
+        img = ImageGrab.grab()
+        ox, oy = 0, 0
+    lines = _ocr_worker.recognize_image(img)
+    out: list[dict[str, Any]] = []
+    for ln in lines:
+        words = ln.get("words") or []
+        if not words:
+            continue
+        parts: list[str] = []
+        prev_txt = ""
+        for w in words:
+            wt = str(w.get("t", ""))
+            if not wt:
+                continue
+            if parts and not (_is_cjk(prev_txt[-1]) or _is_cjk(wt[0])):
+                parts.append(" ")
+            parts.append(wt)
+            prev_txt = wt
+        if not parts:
+            continue
+        x1 = min(int(w["x"]) for w in words)
+        y1 = min(int(w["y"]) for w in words)
+        x2 = max(int(w["x"]) + int(w["w"]) for w in words)
+        y2 = max(int(w["y"]) + int(w["h"]) for w in words)
+        out.append({"text": "".join(parts), "rect": [ox + x1, oy + y1, ox + x2, oy + y2], "y": oy + (y1 + y2) // 2})
+    out.sort(key=lambda item: (item["y"], item["rect"][0]))
+    return out
+
+
 def find_text(
     query: str,
     *,
@@ -620,7 +765,7 @@ def find_text(
     """查找屏幕或指定区域内的文字并返回最佳匹配中心点。
 
     mode: "auto"（先 UIA 后 OCR）| "uia" | "ocr"
-    index: 0 表示第一个匹配（优先精确匹配），-1 表示最后一个匹配（如最底部按钮/气泡）。
+    index: 0 表示第一个匹配（优先精确匹配），-1 表示最后一个匹配；越界返回 None，不静默回退首项。
     """
     m = (mode or "auto").strip().lower()
     if m not in ("auto", "uia", "ocr"):
@@ -629,14 +774,11 @@ def find_text(
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         escape_guard.check()
-        hits: list[dict[str, Any]] = []
-        if m in ("auto", "uia"):
-            hits = _find_in_uia(query, hwnd=hwnd, region=region, exact=exact)
-        if not hits and m in ("auto", "ocr"):
-            hits = _find_in_ocr(query, region=region, exact=exact)
+        hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
         if hits:
-            chosen = hits[index] if (-len(hits) <= index < len(hits)) else hits[0]
-            return {**chosen, "total_hits": len(hits)}
+            if not (-len(hits) <= index < len(hits)):
+                return None
+            return {**hits[index], "total_hits": len(hits)}
         if time.monotonic() >= deadline:
             return None
         # 短轮询，且每 25ms 检查一次物理 Esc
