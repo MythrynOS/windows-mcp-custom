@@ -709,6 +709,7 @@ def find_text(
     exact: bool = False,
     index: int = 0,
     timeout: float = 0.0,
+    keep_control: bool = False,
 ) -> dict[str, Any] | None:
     """查找屏幕或指定区域内的文字并返回最佳匹配中心点。
 
@@ -722,7 +723,13 @@ def find_text(
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         escape_guard.check()
-        hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
+        if keep_control and m != "ocr":
+            # Internal click_text only. Never serialize UIA references.
+            hits = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact)
+            if not hits and m == "auto":
+                hits = _find_in_ocr(query, region=region, exact=exact)
+        else:
+            hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
         if hits:
             if not (-len(hits) <= index < len(hits)):
                 return None

@@ -157,6 +157,40 @@ def _native_button(owner, hwnd, x, y):
     return "BM_CLICK:sent"
 
 
+def invoke_named_button(owner, hwnd, hit):
+    """Prefer the actual UIA button over a coordinate that may hit its container."""
+    ctrl = hit.get("ctrl")
+    if (ctrl is None or hit.get("control_type") != "Button" or not hit.get("exact")
+            or hit.get("total_hits") != 1 or hit.get("source") != "uia"):
+        return False
+    x, y = hit["x"], hit["y"]
+    guard(owner, hwnd, x, y)
+    try:
+        pattern = ctrl.GetPattern(PatternId.InvokePattern)
+        if not pattern:
+            return False
+        rect = ctrl.BoundingRectangle
+        if (ctrl.ProcessId != win32process.GetWindowThreadProcessId(hwnd)[1]
+                or not ctrl.IsEnabled or ctrl.IsOffscreen or ctrl.ControlTypeName != "ButtonControl"
+                or ctrl.Name.strip() != hit["text"]
+                or [rect.left, rect.top, rect.right, rect.bottom] != hit["rect"]):
+            raise PointerStop("[RECHECK_TARGET] 按钮状态或位置已变化，未派发。")
+    except PointerStop:
+        raise
+    except Exception as exc:
+        raise PointerStop("[RECHECK_TARGET] 无法核实按钮，未派发。") from exc
+    guard(owner, hwnd, x, y)
+    activity.update(hit={"x": x, "y": y, "pulse": True})
+    try:
+        ok = pattern.Invoke(waitTime=0)
+    except Exception as exc:
+        raise PointerStop("[ACTION_UNCERTAIN] 按钮操作结果未知，禁止重放。") from exc
+    if not ok:
+        raise PointerStop("[ACTION_UNCERTAIN] 按钮未确认，禁止重放。")
+    owner.record_step_current()
+    return True
+
+
 def click(owner, x, y, hwnd):
     guard(owner, hwnd, x, y)
     try:

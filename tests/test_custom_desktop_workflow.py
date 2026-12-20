@@ -43,8 +43,10 @@ def scene(monkeypatch):
     monkeypatch.setattr(batch, "_fast_click", Mock())
     monkeypatch.setattr(batch, "uia_action_by_point", Mock())
     monkeypatch.setattr(batch, "_sleep_interruptible", Mock())
-    monkeypatch.setattr(batch.uia, "GetClipboardText", lambda: "before")
-    monkeypatch.setattr(batch.uia, "SetClipboardText", Mock())
+    clipboard = Mock()
+    monkeypatch.setattr(batch.uia, "GetClipboardText",
+                        lambda: clipboard.call_args.args[0] if clipboard.called else "before")
+    monkeypatch.setattr(batch.uia, "SetClipboardText", clipboard)
     monkeypatch.setattr(batch, "_clipboard_seq", Mock(return_value=10))
     monkeypatch.setattr(batch.uia, "ControlsAreSame", lambda a, b: a is b)
     desktop = Mock()
@@ -219,12 +221,13 @@ def test_sheet_one_clipboard_operation(scene, monkeypatch):
         ("Sheet1", expected, dict.fromkeys(expected, "")),
         ("Sheet1", dict.fromkeys(expected, "")),
         ("Sheet1", {**expected, "B2":"8"}),
+        ("Sheet1", {**expected, "B2":"8"}),
     ])
     monkeypatch.setattr(batch, "grid_action", probe)
     batch._validate_input_steps([arg])
     result = batch._run_step(scene.desktop, Mock(), arg)
     assert "2x2,sent,display=4/4,formula_results_changed=1" in result and sheet.call_count >= 3
-    assert probe.call_count == 3
+    assert probe.call_count == 4
     assert batch.uia.SetClipboardText.call_args_list[0] == call("Item\tQty\r\nP\t=2*4")
     scene.desktop.shortcut.assert_called_once_with("ctrl+v")
     scene.desktop.click.assert_not_called()
@@ -726,16 +729,16 @@ def test_post_paste_waits_only_for_transient_missing_sheet(scene, monkeypatch, n
     monkeypatch.setattr(batch, "worksheet", focus)
     arg = dict(op="paste_grid", window="book", rows=[[1]])
     monkeypatch.setattr(batch, "grid_action", Mock(side_effect=[
-        ("Sheet1", {"A1": 1}, {"A1": ""}), ("Sheet1", {"A1": "1"}),
+        ("Sheet1", {"A1": 1}, {"A1": ""}), ("Sheet1", {"A1": "1"}), ("Sheet1", {"A1": "1"}),
     ]))
-    scene.desktop.shortcut.side_effect = lambda _: setattr(focus, "side_effect", [next_focus, 20, 20])
+    scene.desktop.shortcut.side_effect = lambda _: setattr(focus, "side_effect", [next_focus, 20, 20, 20, 20])
     if next_focus is None:
         assert "display=1/1" in batch._run_step(scene.desktop, Mock(), arg)
         batch._sleep_interruptible.assert_any_call(0.025)
     else:
         with pytest.raises(batch._BatchYield, match="FOCUS_CHANGED"):
             batch._run_step(scene.desktop, Mock(), arg)
-        batch._sleep_interruptible.assert_not_called()
+        batch._sleep_interruptible.assert_called_once_with(0.08)
     scene.desktop.shortcut.assert_called_once_with("ctrl+v")
 
 
@@ -1120,3 +1123,152 @@ def test_activation_target_follows_modal_not_tip(monkeypatch,last,enabled,expect
     monkeypatch.setattr(g,"GetWindow",lambda h,cmd:enabled if cmd==6 else {22:21,21:12,33:12}.get(h,0))
     monkeypatch.setattr(scope,"owned_by",lambda root,h:root==12 and h in (21,22))
     assert scope.activation_target(12)==expected
+
+
+def test_clipboard_content_changed_before_sequence_sample(scene, monkeypatch):
+    monkeypatch.setattr(batch.uia, "GetClipboardText", Mock(side_effect=["before", "foreign-private"]))
+    with pytest.raises(batch._BatchYield, match="CLIPBOARD_CHANGED") as exc:
+        replace(scene)
+    assert "foreign" not in str(exc.value)
+    scene.desktop.shortcut.assert_not_called()
+    batch.uia.SetClipboardText.assert_called_once_with("new")
+
+
+def test_uncertain_paste_blocks_even_permissive_batch(scene, run_batch):
+    scene.desktop.shortcut.side_effect = RuntimeError("late response")
+    result = run_batch(steps=[dict(op="paste", text="a"), dict(op="shortcut", shortcut="enter")],
+                       stop_on_error=False)
+    assert "[ACTION_UNCERTAIN]" in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")
+
+
+def test_grid_confirmation_two_matches_in_a_row(scene, monkeypatch):
+    monkeypatch.setattr(batch, "worksheet", lambda _: 20)
+    good = ("Report", {"A1": "42"})
+    probe = Mock(side_effect=[
+        ("Report", {"A1": 42}, {"A1": ""}), good,
+        batch.GridUnavailable("busy"), good, ("Report", {"A1": ""}), good, good,
+    ])
+    monkeypatch.setattr(batch, "grid_action", probe)
+    step = dict(op="paste_grid", window="doc", rows=[[42]])
+    assert "display=1/1" in batch._run_step(scene.desktop, Mock(), step)
+    assert probe.call_count == 7
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")
+
+
+def test_three_by_eight_grid_checks_middle_cells():
+    from windows_mcp.tools.grid import paste_targets
+    rows = [[i * 10 + j for j in range(8)] for i in range(3)]
+    targets = paste_targets("A4", rows, 50, 50)
+    assert len(targets) == 24 and targets["D5"] == 13
+
+
+@pytest.mark.parametrize("scenario", ["chart", "duplicate", "foreign", "hidden", "wrong_sheet"])
+def test_read_chart_without_selection_or_shortcuts(scene, monkeypatch, scenario):
+    import win32process
+    from windows_mcp.tools import grid
+    from windows_mcp.uia.enums import PatternId as P
+
+    def node(cls, *children):
+        return SimpleNamespace(ClassName=cls, ProcessId=99, IsOffscreen=False,
+                               GetChildren=lambda: list(children))
+
+    cell = node("XLSpreadsheetCell")
+    cell.Name, cell.IsPassword = "B3", False
+    cell.GetPattern = lambda key: {
+        P.GridItemPattern: SimpleNamespace(Row=1, Column=1),
+        P.ValuePattern: SimpleNamespace(Value="22"),
+    }[key]
+    table = node("XLSpreadsheetGrid")
+    plane = SimpleNamespace(RowCount=8, ColumnCount=8, GetItem=lambda r, c: cell)
+    table.GetPattern = lambda _: plane
+    pane = node("", table, table) if scenario == "duplicate" else node("", table)
+    pane.AutomationId = "Other" if scenario == "wrong_sheet" else "Report"
+    table.IsOffscreen = scenario == "hidden"
+    book = node("ExcelGrid", pane)
+    root = node("", book)
+    cell.GetParentControl = lambda: table
+    table.GetParentControl = lambda: pane
+    pane.GetParentControl = lambda: book
+    chart = node("Chart")
+    if scenario == "foreign":
+        chart.ProcessId = 100
+    monkeypatch.setattr(grid, "worksheet", lambda h: 8)
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda h: (1, 99))
+    monkeypatch.setattr(batch.uia, "GetFocusedControl", lambda: chart)
+    monkeypatch.setattr(batch.uia, "ControlFromHandle", lambda h: root)
+    monkeypatch.setattr(grid, "time", SimpleNamespace(monotonic=Mock(side_effect=range(20))))
+    step = dict(op="read_cells", cells=["B3"], sheet="Report")
+    mark = Mock()
+    if scenario == "chart":
+        assert grid.grid_action(step, 12, Mock(), mark) == ("Report", {"B3": "22"})
+    else:
+        with pytest.raises(grid.GridUnavailable):
+            grid.grid_action(step, 12, Mock(), mark)
+    for action in (dict(op="select_cell", sheet="Report", cell="B3"),
+                   dict(op="read_cells", cells=["B3"])):
+        with pytest.raises(grid.GridUnavailable):
+            grid.grid_action(action, 12, Mock(), mark)
+    mark.assert_not_called()
+
+
+@pytest.mark.parametrize("result", ["ok", "timeout", "disabled", "moved", "foreign", "user"])
+def test_named_button_uses_one_verified_invoke(isolated_cursor, monkeypatch, result):
+    from windows_mcp.desktop import text_finder
+    sc = isolated_cursor
+    monkeypatch.setattr(text_finder, "escape_guard", batch.escape_guard)
+    monkeypatch.setattr(batch.pointer_ops.win32process, "GetWindowThreadProcessId", lambda h: (1, 99))
+    button = sc.app
+    button.ProcessId = 99 if result != "foreign" else 123
+    button.IsEnabled = result != "disabled"
+    invoke = Mock(return_value=True)
+    if result == "timeout":
+        invoke.side_effect = TimeoutError()
+
+    def pattern(_):
+        if result == "moved":
+            button.BoundingRectangle.left += 1
+        if result == "user":
+            sc.owner.interaction_epoch += 1
+        return SimpleNamespace(Invoke=invoke)
+
+    button.GetPattern = pattern
+    step = dict(op="click_text", text="Save", window="doc", mode="uia")
+    if result == "ok":
+        assert "uia_invoke" in batch._run_step(sc.desktop, sc.owner, step)
+    else:
+        message = "ACTION_UNCERTAIN" if result == "timeout" else "RECHECK_TARGET"
+        with pytest.raises(batch._BatchYield, match=message):
+            batch._run_step(sc.desktop, sc.owner, step)
+    assert invoke.call_count == int(result in ("timeout", "ok"))
+    sc.point.assert_not_called()
+
+
+@pytest.mark.parametrize("option", [dict(dx=1), dict(clicks=2), dict(button="right"), dict(pointer="system")])
+def test_named_button_respects_explicit_click_type(scene, monkeypatch, option):
+    from windows_mcp.desktop import text_finder
+    monkeypatch.setattr(text_finder, "escape_guard", batch.escape_guard)
+    owner = Mock(cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+                 interaction_epoch=0, checked_epoch=0)
+    scene.app.GetPattern = Mock()
+    step = dict(op="click_text", text="Save", window="doc", mode="uia", **option)
+    batch._run_step(scene.desktop, owner, step)
+    scene.app.GetPattern.assert_not_called()
+    batch._fast_click.assert_called_once()
+
+
+def test_formula_must_stop_changing_before_confirming(scene, monkeypatch):
+    probe = Mock(side_effect=[("Page", {"A1": x}) for x in ("2", "3", "3")])
+    monkeypatch.setattr(batch, "grid_action", probe)
+    batch._grid_confirmation(12, "Page", {"A1": "=1+2"}, {"A1": ""})(Mock())
+    assert probe.call_count == 3
+
+
+def test_esc_during_second_check_does_not_replay_or_continue(scene, monkeypatch):
+    monkeypatch.setattr(batch, "worksheet", lambda _: 20)
+    probe = Mock(side_effect=[("Page", {"A1": 1}, {"A1": ""}),
+                              ("Page", {"A1": "1"}), batch.EscapeAbortedError("stop")])
+    monkeypatch.setattr(batch, "grid_action", probe)
+    with pytest.raises(batch.EscapeAbortedError):
+        batch._run_step(scene.desktop, Mock(), dict(op="paste_grid", window="doc", rows=[[1]]))
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")

@@ -151,7 +151,7 @@ def _cell_name(row, column):
 
 
 def paste_targets(start, rows, last_row, last_col):
-    """Bound UIA cost. Include both ends of the visible rectangle, even across Z."""
+    """Read small blocks fully. For larger ones sample 16 cells including both ends."""
     top, left = address(start)
     if top + len(rows) > 1048577 or left + len(rows[0]) > 16385:
         raise GridUnavailable("粘贴区域超出工作表。")
@@ -160,7 +160,7 @@ def paste_targets(start, rows, last_row, last_col):
     if min(height, width) < 1:
         raise GridUnavailable("起始单元格不可见。")
     size = height * width
-    offsets = range(size) if size <= 16 else (i * (size - 1) // 15 for i in range(16))
+    offsets = range(size) if size <= 32 else (i * (size - 1) // 15 for i in range(16))
     result = {}
     for offset in offsets:
         r, c = divmod(offset, width)
@@ -186,6 +186,39 @@ def pending_cells(expected, before, after):
                 continue
         pending.append(cell)
     return pending
+
+
+def _visible_anchor(focus, pid, sheet, check):
+    """Resolve a visible worksheet independently of chart selection, for reads only."""
+    from windows_mcp import uia
+    from windows_mcp.uia.enums import PatternId as P
+
+    def children(node, cls):
+        check()
+        return [child for child in node.GetChildren()
+                if child.ProcessId == pid and child.ClassName == cls and not child.IsOffscreen]
+
+    root = uia.ControlFromHandle(focus)
+    if root is None or root.ProcessId != pid or root.IsOffscreen:
+        raise GridUnavailable("无法核实工作表窗口。")
+    grids = []
+    for book in children(root, "ExcelGrid"):
+        for pane in children(book, ""):
+            if (pane.AutomationId or "").casefold() == sheet.casefold():
+                grids.extend(children(pane, "XLSpreadsheetGrid"))
+    if len(grids) != 1:
+        raise GridUnavailable("未找到唯一的可见工作表区域。")
+    plane = grids[0].GetPattern(P.GridPattern)
+    if not plane or min(plane.RowCount, plane.ColumnCount) < 2:
+        raise GridUnavailable("工作表可见区域不可用。")
+    check()
+    # Index 0 can be a header. Use the actual item address to resolve scrolling.
+    anchor = plane.GetItem(1, 1)
+    if (anchor is None or anchor.ProcessId != pid or anchor.ClassName != "XLSpreadsheetCell"
+            or anchor.IsOffscreen or anchor.IsPassword
+            or not uia.ControlsAreSame(anchor.GetParentControl(), grids[0])):
+        raise GridUnavailable("无法确认工作表可见单元格。")
+    return anchor
 
 
 def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
@@ -221,11 +254,18 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
             raise GridUnavailable("焦点不属于目标 Excel。")
         return node
 
+    def read_anchor():
+        node = current()
+        if (step["op"] == "read_cells" and expected and probe_rows is None
+                and node.ClassName != "XLSpreadsheetCell"):
+            node = _visible_anchor(focus, pid, expected, guard)
+        return node
+
     # Poll only the read-only precondition during a page change, never a sent action.
     deadline = time.monotonic() + (0.45 if expected else 0.1)
     while True:
         try:
-            active = current()
+            active = read_anchor()
             sheet, plane, dr, dc = _locate(active, expected, P)
             break
         except GridUnavailable:
@@ -236,6 +276,9 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
         anchor = active.Name.upper()
         if cell and anchor != cell.upper():
             raise GridUnavailable("粘贴前选区已变。")
+        selection = active.GetPattern(P.SelectionItemPattern)
+        if not selection or not selection.IsSelected:
+            raise GridUnavailable("无法确认起点处于选中状态。")
         targets = paste_targets(anchor, probe_rows, plane.RowCount - dr - 1, plane.ColumnCount - dc - 1)
     def visible(name):
         guard()
@@ -292,11 +335,13 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None):
             if raw is None or len(raw) > 512:
                 raise GridUnavailable(f"{name} 无值或内容过长，请局部核对。")
             values[name] = raw
-    active = current()
-    _locate(active, sheet, P)
+    active = read_anchor()
+    _, _, end_dr, end_dc = _locate(active, sheet, P)
     guard()
+    if not select and (end_dr, end_dc) != (dr, dc):
+        raise GridUnavailable("读取期间可见区域变化，请重新核对。")
     if probe_rows is not None:
-        if active.Name.upper() != anchor:
+        if active.Name.upper() != anchor or not selection.IsSelected:
             raise GridUnavailable("粘贴前选区已变。")
         return sheet, targets, values
     return sheet, values

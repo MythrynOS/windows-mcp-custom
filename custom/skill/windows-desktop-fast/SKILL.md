@@ -26,6 +26,8 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 
 - 只在目标工作表和可覆盖范围已确认后录入。示例为 {"window":"实际工作簿标题","progress":"录入并核对金额","steps":[{"op":"paste_grid","sheet":"Sheet1","start":"A1","rows":[["单价","数量","金额"],[12,3,"=A2*B2"]]},{"op":"read_cells","sheet":"Sheet1","cells":["C2"]}]}。仅运行用户授权的公式。display 仅核对显示值，sample 仅抽查，公式只检查结果变化。遇 GRID_UNVERIFIED 先读回，只补缺项，勿整块重贴。
 - select_cell(cell,sheet) 可选可见单格或矩形（如 A1:D1），横纵合计最多扩选 32 步，核对后再应用格式。read_cells 每次核对 1–16 格界面值。切表用 shortcut 的 ctrl+pageup 或 ctrl+pagedown，紧接带目标 sheet 的 read_cells 验证，可在同批执行。地址或工作表不符时会停止后续输入。离屏、合并单元格或格式颜色用定位后局部核验。
+- 图表等对象被选中时，先用带 sheet 的 read_cells 读取可见区域，不要直接发按键恢复。读取不会切回单元格。写入前必须确认单元格选区，优先传 sheet 和 start。连续粘贴只有两次显示读回一致才继续。出现 [CLIPBOARD_CHANGED] 先核对焦点与内容。
+- 图表应避开已有数据。要求颜色、小数位、布局时，用清晰局部图逐项核对，不能凭快捷键或缩略图认定成功。未验证项在结果中单列。
 - 完成前根据原始数据复算。用户要求保存时核对完整路径，按要求重开复验。模型推算、读值、公式和样式证据应区分。
 
 ## 接管与权限

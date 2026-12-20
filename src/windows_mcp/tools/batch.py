@@ -645,6 +645,8 @@ def _grid_confirmation(hwnd, sheet, expected, before):
         # Keep clipboard data available until Excel consumes it. Never resend Ctrl+V.
         until = time.monotonic() + 1.2
         request = {"op": "read_cells", "sheet": sheet, "cells": list(expected)}
+        # One short-lived match can precede another clipboard update or recalculation.
+        matched = None
         while True:
             check()
             try:
@@ -652,15 +654,24 @@ def _grid_confirmation(hwnd, sheet, expected, before):
                 pending = pending_cells(expected, before, actual)
             except (EscapeAbortedError, ControlBlocked, _BatchYield):
                 raise
+            except GridUnavailable as exc:
+                matched = None
+                if time.monotonic() < until:
+                    _sleep_interruptible(0.05)
+                    continue
+                raise _BatchYield("[GRID_UNVERIFIED] 已发送，未能读回原表区域，请核对，勿重放。") from exc
             except Exception as exc:
                 raise _BatchYield("[GRID_UNVERIFIED] 已发送，无法核对目标区域，请查看结果，勿重放。") from exc
             check()
-            if not pending:
+            if not pending and actual == matched:
                 return
+            matched = None if pending else dict(actual)
             if time.monotonic() >= until:
+                if matched:
+                    raise _BatchYield("[GRID_UNVERIFIED] 仅成功读回一次，请复核，勿重复粘贴。")
                 raise _BatchYield(f"[GRID_UNVERIFIED] 已发送，未确认 {','.join(pending)}，"
                                   "请读回核对，仅补缺失项，勿整批重放。")
-            _sleep_interruptible(0.035)
+            _sleep_interruptible(0.12 if matched is not None else 0.035)
     return confirm
 
 
@@ -738,6 +749,14 @@ def _paste_text(
         if uia.SetClipboardText(text) is False:
             raise _BatchYield("[CLIPBOARD_WRITE_FAILED] 剪贴板写入失败，未发送粘贴。")
         seq_after_write = _clipboard_seq()
+        # A clipboard manager can replace our text before the first sequence sample.
+        try:
+            same_text = uia.GetClipboardText() == text
+        except Exception:
+            same_text = False
+        if not same_text:
+            seq_after_write = -1  # never restore over someone else's data
+            raise _BatchYield("[CLIPBOARD_CHANGED] 剪贴板内容无法确认，未粘贴。")
         if clear_all:
             check_field()
             desktop.shortcut("ctrl+a")
@@ -745,11 +764,16 @@ def _paste_text(
         check_field()
         if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
             raise _BatchYield("[CLIPBOARD_CHANGED] 剪贴板已变化，未粘贴。")
-        desktop.shortcut("ctrl+v")
+        try:
+            desktop.shortcut("ctrl+v")
+        except (EscapeAbortedError, ControlBlocked, _BatchYield):
+            raise
+        except Exception as exc:
+            raise _BatchYield("[ACTION_UNCERTAIN] 粘贴可能已发送，请核对目标，勿重复粘贴。") from exc
         if confirm_grid is not None:
             confirm_grid(lambda: check_target(settling=True))
         else:
-            _sleep_interruptible(0.05)
+            _sleep_interruptible(0.15)
         if verify:
             # Compare in memory only. Never include field contents in batch diagnostics.
             expected = text.replace("\r\n", "\n")
@@ -1103,6 +1127,11 @@ def _run_step(
         timeout = _parse_wait(step.get("timeout"), 2.0)
         optional = _as_bool(step.get("optional", False), "optional")
         _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        use_native = (eff_hwnd == fg and step.get("button", "left") == "left"
+                      and int(step.get("clicks", 1)) == 1
+                      and not int(step.get("dx", 0)) and not int(step.get("dy", 0))
+                      and (step.get("pointer") == "virtual"
+                           or (step.get("pointer", "auto") == "auto" and _cooperating(owner))))
         hit = find_text(
             query,
             hwnd=eff_hwnd,
@@ -1111,11 +1140,16 @@ def _run_step(
             exact=exact,
             index=index,
             timeout=timeout,
+            keep_control=use_native,
         )
         if not hit:
             if optional:
                 return f"click_text({query!r}): skipped(not found)"
             raise RuntimeError(f"未找到文字 {query!r} (mode={mode}, timeout={timeout:.1f}s)")
+        if use_native and pointer_ops.invoke_named_button(owner, fg, hit):
+            if wait_after > 0:
+                _sleep_interruptible(wait_after)
+            return f"click_text({query!r},uia_invoke)"
         dx = int(step.get("dx", 0))
         dy = int(step.get("dy", 0))
         click_step = {
@@ -1500,6 +1534,9 @@ def _run_step(
                 raise _BatchYield("[FOCUS_CHANGED] 粘贴前目标变化，未发送。")
 
         preflight()
+        # Selection can become visible while the previous command is still settling.
+        _sleep_interruptible(0.08)
+        preflight()
         try:
             sheet, expected, before = grid_action(step, fg, preflight, None, probe_rows=rows)
         except (EscapeAbortedError, ControlBlocked, _BatchYield):
@@ -1705,7 +1742,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Never replay ACTION_UNCERTAIN.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
