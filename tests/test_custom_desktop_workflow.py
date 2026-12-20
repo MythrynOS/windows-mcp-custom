@@ -456,3 +456,116 @@ def test_recheck_between_steps_never_clicks_a_new_target(scene, run_batch):
     assert "[AUTO_RECOVER]" in result and "step=2/2" in result and "1. shortcut" in result
     scene.desktop.shortcut.assert_called_once_with("ctrl+b")
     batch._fast_click.assert_not_called()
+
+def test_app_identity_excludes_chat_and_keeps_multiple_workbooks(monkeypatch):
+    from windows_mcp.desktop import window_identity as ident
+    apps = {1: ("Chrome_WidgetWin_1", "client.exe"), 2: ("XLMAIN", "EXCEL.EXE"),
+            3: ("XLMAIN", "editor.exe"), 4: ("XLMAIN", "excel.exe")}
+    monkeypatch.setattr(ident.win32gui, "GetClassName", lambda h: apps[h][0])
+    monkeypatch.setattr(ident.win32process, "GetWindowThreadProcessId", lambda h: (1, h))
+    monkeypatch.setattr(ident.psutil, "Process", lambda p: SimpleNamespace(name=lambda: apps[p][1]))
+    chat = {"title": "Excel sales — DeepSeek Harness", "hwnd": 1}
+    book = {"title": "Budget - Excel", "hwnd": 2}
+    fake = {"title": "Excel", "hwnd": 3}
+    second = {"title": "Excel", "hwnd": 4}
+    assert state._best_matches([chat, fake], ["excel"]) == []
+    assert state._best_matches([chat, book, fake], ["excel"]) == [book]
+    assert state._best_matches([chat, book, second], ["excel.exe"]) == [book, second]
+    assert state._best_matches([chat], ["deepseek harness"]) == [chat]
+
+
+def test_canonical_app_ignores_wrong_process_in_service(monkeypatch):
+    from windows_mcp.desktop import service, window_identity
+    desktop = service.Desktop.__new__(service.Desktop)
+    desktop.get_windows = lambda: ([SimpleNamespace(name="Excel", handle=81)], set())
+    monkeypatch.setattr(window_identity, "matches_application", lambda *a: False)
+    assert desktop._find_window_by_name("Excel", refresh_state=True)[0] is None
+
+
+def test_ensure_uses_resolved_handle_not_fuzzy_title(scene, monkeypatch):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda _: [{"hwnd": 12, "title": "book"}])
+    scene.fg.side_effect = [15, 12, 12]
+    batch._run_step(scene.desktop, Mock(), {"op": "ensure_window", "name": "Excel"})
+    scene.desktop.bring_window_to_top.assert_called_once_with(12)
+    scene.desktop.app.assert_not_called()
+
+
+@pytest.mark.parametrize("cell", ["A0", " X1", "XFE1", "Z1048577", "C2:D3", "=A2", None, "A2!B3"])
+def test_malformed_cell_rejected_before_input(cell, run_batch):
+    with pytest.raises(ValueError, match="Excel|单元格"):
+        run_batch(steps=[{"op":"click", "loc":[5, 6]}, {"op":"select_cell", "cell":cell}])
+    batch._fast_click.assert_not_called()
+
+
+def test_read_cells_limits_and_bounds():
+    from windows_mcp.tools.grid import address
+    assert address("xfd1048576") == (1048576, 16384)
+    for step in ({"op":"read_cells", "cells":["A1"] * 17},
+                 {"op":"paste_grid", "start":"XFD1", "rows":[[1,2]]},
+                 {"op":"read_cells", "cells":[]}, {"op":"select_cell","cell":"A1","sheet":""}):
+        with pytest.raises(ValueError):
+            batch._validate_input_steps([step])
+
+
+def test_visible_viewport_uses_live_pane_and_verifies_address(monkeypatch):
+    import win32process
+    from windows_mcp.tools import grid
+    from windows_mcp.uia.enums import PatternId as P
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda h: (1, 99))
+    monkeypatch.setattr(grid, "worksheet", lambda h: 8)
+    outer = SimpleNamespace(ClassName="ExcelGrid", Name="Sheet1")
+    pane = SimpleNamespace(ClassName="", AutomationId="Report", GetParentControl=lambda: outer)
+    plane = SimpleNamespace(RowCount=10, ColumnCount=7, GetItem=Mock())
+    parent = SimpleNamespace(ClassName="XLSpreadsheetGrid", GetParentControl=lambda: pane,
+                             GetPattern=lambda _: plane)
+    focus = SimpleNamespace(Name="AA103", ClassName="XLSpreadsheetCell", ProcessId=99,
+                            GetPattern=lambda _: SimpleNamespace(Row=3, Column=2),
+                            GetParentControl=lambda: parent)
+    monkeypatch.setattr(batch.uia, "GetFocusedControl", lambda: focus)
+    value = SimpleNamespace(Value="63")
+    item = SimpleNamespace(Name="AB104", ClassName="XLSpreadsheetCell", IsPassword=False,
+                           IsOffscreen=False, ProcessId=99, GetPattern=lambda key: {P.ValuePattern:value}[key])
+    plane.GetItem.return_value = item
+    step = {"op":"read_cells", "cells":["AB104"], "sheet":"Report"}
+    assert grid.grid_action(step, 12, Mock(), Mock()) == ("Report", {"AB104":"63"})
+    plane.GetItem.assert_called_once_with(4, 3)
+    with pytest.raises(grid.GridUnavailable):
+        grid._locate(focus, "Sheet1", P)
+    item.Name = "AA104"
+    with pytest.raises(grid.GridUnavailable):
+        grid.grid_action(step, 12, Mock(), Mock())
+    item.Name, item.IsPassword = "AB104", True
+    with pytest.raises(grid.GridUnavailable):
+        grid.grid_action(step, 12, Mock(), Mock())
+
+
+def test_auto_success_no_capture_and_exact_readback(scene, run_batch, monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr(batch, "capture_desktop_state", capture)
+    monkeypatch.setattr(batch, "grid_action", lambda *a: ("Report", {"A1":"41"}))
+    monkeypatch.setattr(batch, "find_matching_windows", lambda _: [{"hwnd":12}])
+    result = run_batch(window="book", steps=[{"op":"read_cells","cells":["A1"]}],
+                       screenshot_after="auto")
+    assert '"A1": "41"' in result
+    capture.assert_not_called()
+
+
+@pytest.mark.parametrize("fg,expected", [(12,1), (13,0)])
+def test_auto_error_only_captures_bound_foreground(scene, run_batch, monkeypatch, fg, expected):
+    scene.fg.return_value = fg
+    capture = Mock(side_effect=RuntimeError("fake capture"))
+    monkeypatch.setattr(batch, "capture_desktop_state", capture)
+    monkeypatch.setattr(batch, "get_window_capture_region", lambda _: [5, 5, 15, 15])
+    monkeypatch.setattr(batch, "find_matching_windows", lambda _: [{"hwnd":12}])
+    run_batch(window="book", steps=[{"op":"yield"}], screenshot_after="auto")
+    assert capture.call_count == expected
+
+
+def test_grid_mismatch_stops_remaining_input(scene, run_batch, monkeypatch):
+    monkeypatch.setattr(batch, "grid_action", Mock(side_effect=batch.GridUnavailable("wrong sheet")))
+    monkeypatch.setattr(batch, "find_matching_windows", lambda _: [{"hwnd":12}])
+    result = run_batch(window="book",steps=[{"op":"paste_grid","rows":[[1]],"start":"B1","sheet":"Report"},
+                                           {"op":"shortcut","shortcut":"enter"}],stop_on_error=False)
+    assert "GRID_UNAVAILABLE" in result
+    scene.desktop.shortcut.assert_not_called()
+    batch.uia.SetClipboardText.assert_not_called()

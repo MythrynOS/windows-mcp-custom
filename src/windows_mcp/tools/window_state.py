@@ -25,6 +25,7 @@ from PIL import ImageGrab
 from windows_mcp import uia
 from windows_mcp.desktop.text_finder import escape_guard
 from windows_mcp.desktop.window_access import input_warning
+from windows_mcp.desktop.window_identity import application, matches_application
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
 
@@ -99,15 +100,27 @@ def _is_window_cloaked(hwnd: int) -> bool:
 
 def _best_matches(found, targets):
     """Do not let a chat/document mentioning the app outrank its actual title."""
+    if not found:
+        return []
+    identities = {identity for t in targets if (identity := application(t))}
+    if identities:
+        verified = [m for m in found if any(matches_application(m["hwnd"], app) for app in identities)]
+        if verified:
+            return verified
+        targets = [t for t in targets if not application(t)]
+        found = [m for m in found if any(t in m["title"].lower() for t in targets)]
+
     def rank(item):
         title = item["title"].lower()
         if title in targets:
             return 0
         if any(title.startswith(t + "_") for t in targets):
             return 1
-        if any(title.startswith(t) for t in targets):
+        if any(title.endswith((" - " + t, " — " + t, " – " + t)) for t in targets):
             return 2
-        return 3
+        if any(title.startswith(t) for t in targets):
+            return 3
+        return 4
     if not found:
         return []
     best = min(map(rank, found))
@@ -122,6 +135,7 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
         return []
     fg = int(user32.GetForegroundWindow() or 0)
     found: list[dict[str, Any]] = []
+    apps = {identity for t in targets if (identity := application(t))}
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
     def cb(hwnd, _lp):
@@ -130,7 +144,7 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
             title = _get_window_title(h)
             if title:
                 tl = title.lower()
-                if any(t in tl for t in targets):
+                if any(t in tl for t in targets) or any(matches_application(h, app) for app in apps):
                     found.append(
                         {
                             "hwnd": h,

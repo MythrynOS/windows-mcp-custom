@@ -1,7 +1,9 @@
-"""Excel input via the focused worksheet, without workbook or COM access."""
+"""Excel input via the focused worksheet, using Windows accessibility and clipboard only."""
 
 import ctypes
 import math
+import re
+import time
 from ctypes import wintypes
 
 
@@ -53,3 +55,154 @@ def worksheet(hwnd):
             and win32gui.IsChild(hwnd, info.focus)):
         return info.focus
     return None
+
+
+class GridUnavailable(RuntimeError):
+    """A visible cell or sheet could not be verified. Never guess a coordinate."""
+
+
+def address(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]{1,3}[1-9][0-9]{0,6}", value):
+        raise ValueError("使用单个 A1 格式单元格地址，例如 B3。")
+    letters = value.upper().rstrip("0123456789")
+    col = 0
+    for char in letters:
+        col = col * 26 + ord(char) - 64
+    row = int(value[len(letters):])
+    if row > 1048576 or col > 16384:
+        raise ValueError("Excel 单元格地址超出范围。")
+    return row, col
+
+
+def validate_grid_step(step):
+    op = step["op"]
+    common = {"op", "action", "window", "wait_after", "sheet"}
+    if "sheet" in step and (not isinstance(step["sheet"], str) or not step["sheet"].strip()):
+        raise ValueError("sheet 必须是非空的工作表名。")
+    if op == "read_cells":
+        cells = step.get("cells")
+        if not isinstance(cells, list) or not 1 <= len(cells) <= 16:
+            raise ValueError("read_cells 需要 1–16 个 cells 地址。")
+        for cell in cells:
+            address(cell)
+        common.add("cells")
+    elif op == "select_cell":
+        address(step.get("cell"))
+        common.add("cell")
+    else:
+        common.update(("rows", "start"))
+        rows = step.get("rows")
+        grid_text(rows)
+        if "start" in step:
+            r, c = address(step["start"])
+            if r + len(rows) - 1 > 1048576 or c + len(rows[0]) - 1 > 16384:
+                raise ValueError("粘贴区域超出工作表。")
+    if set(step) - common:
+        raise ValueError(f"{op} 含不支持的参数，请核对工具说明。")
+
+
+def _locate(focused, expected, pattern):
+    if focused is None or focused.ClassName != "XLSpreadsheetCell":
+        raise GridUnavailable("未聚焦 Excel 单元格。")
+    item = focused.GetPattern(pattern.GridItemPattern)
+    grid = focused.GetParentControl()
+    if not item or grid is None or grid.ClassName != "XLSpreadsheetGrid":
+        raise GridUnavailable("无法确认表格。")
+    parent = grid.GetParentControl()
+    # ExcelGrid.Name can stay "Sheet1" after a rename or tab change.
+    # The direct worksheet pane exposes the active tab as AutomationId.
+    sheet = parent.AutomationId if parent is not None and parent.ClassName != "ExcelGrid" else None
+    for _ in range(3):
+        if parent is None or parent.ClassName == "ExcelGrid":
+            break
+        parent = parent.GetParentControl()
+    if parent is None or parent.ClassName != "ExcelGrid":
+        raise GridUnavailable("无法读取工作表名。")
+    if not sheet or (expected and sheet.casefold() != expected.casefold()):
+        raise GridUnavailable("工作表名称与预期不符。")
+    plane = grid.GetPattern(pattern.GridPattern)
+    if not plane:
+        raise GridUnavailable("缺少 GridPattern。")
+    try:
+        row, col = address(focused.Name)
+    except ValueError as exc:
+        raise GridUnavailable("光标地址不可用。") from exc
+    # Excel exposes the visible viewport, often including row and column headers.
+    return sheet, plane, item.Row - row, item.Column - col
+
+
+def grid_action(step, hwnd, check, mark):
+    """Read displayed cell values or select a visible cell, without the system pointer."""
+    import win32process
+    from windows_mcp import uia
+    from windows_mcp.uia.enums import PatternId as P
+
+    expected = step.get("sheet")
+    select = step["op"] != "read_cells"
+    cell = step.get("cell") or step.get("start")
+    targets = ([cell] if cell else []) if select else step["cells"]
+    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    focus = worksheet(hwnd)
+    if not focus:
+        raise GridUnavailable("需要 Excel 工作表焦点。")
+
+    def guard():
+        check()
+        if worksheet(hwnd) != focus:
+            raise GridUnavailable("工作表焦点已变化。")
+
+    def current():
+        guard()
+        node = uia.GetFocusedControl()
+        if node is None or node.ProcessId != pid:
+            raise GridUnavailable("焦点不属于目标 Excel。")
+        return node
+
+    # Poll only the read-only precondition during a page change, never a sent action.
+    deadline = time.monotonic() + (0.45 if expected else 0.1)
+    while True:
+        try:
+            sheet, plane, dr, dc = _locate(current(), expected, P)
+            break
+        except GridUnavailable:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.035)
+    values = {}
+    for name in targets:
+        guard()
+        name = name.upper()
+        row, col = address(name)
+        if not (0 <= row + dr < plane.RowCount and 0 <= col + dc < plane.ColumnCount):
+            raise GridUnavailable(f"{name} 不在可见区域，请先定位。")
+        node = plane.GetItem(row + dr, col + dc)
+        if (node is None or node.ProcessId != pid or node.ClassName != "XLSpreadsheetCell"
+                or node.Name.upper() != name or node.IsOffscreen or node.IsPassword):
+            raise GridUnavailable(f"{name} 的可见地址无法核实。")
+        if select:
+            action = node.GetPattern(P.SelectionItemPattern)
+            if not action:
+                raise GridUnavailable("单元格不支持原生选择。")
+            guard()
+            mark(node)
+            if not action.Select(waitTime=0):
+                raise GridUnavailable("选择结果不确定，请核对。")
+            until = time.monotonic() + 0.35
+            while True:
+                active = current()
+                if active.Name.upper() == name and action.IsSelected:
+                    break
+                if time.monotonic() >= until:
+                    raise GridUnavailable("无法确认选择，未继续输入。")
+                time.sleep(0.025)
+        else:
+            value = node.GetPattern(P.ValuePattern)
+            if not value:
+                raise GridUnavailable(f"无法读取 {name}。")
+            raw = value.Value
+            if raw is None or len(raw) > 512:
+                raise GridUnavailable(f"{name} 无值或内容过长，请局部核对。")
+            values[name] = raw
+    _locate(current(), sheet, P)
+    guard()
+    return sheet, values

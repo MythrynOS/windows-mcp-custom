@@ -606,6 +606,15 @@ class Desktop:
         if not window_list:
             return None, "No windows found on the desktop."
 
+        from windows_mcp.desktop.window_identity import application, matches_application
+        identity = application(name)
+        if identity:
+            verified = [item for item in window_list if matches_application(item.handle, identity)]
+            if len(verified) > 1:
+                return None, "[WINDOW_AMBIGUOUS] Specify a complete window title."
+            if not verified:
+                return None, f"Application {name.title()} not found."
+            return verified[0], ""
         windows = {window.name: window for window in window_list}
         matched_window = process.extractOne(name, list(windows.keys()), score_cutoff=70)
         if matched_window is None:
@@ -662,6 +671,20 @@ class Desktop:
                 if status != 0:
                     return response
 
+                # Office may delegate a launch to an existing process. Never
+                # accept a chat window advertising the requested app name.
+                from windows_mcp.desktop.window_identity import application
+                identity = application(name)
+                if identity and identity[0] in ("excel.exe", "winword.exe", "powerpnt.exe"):
+                    from windows_mcp.tools.window_state import find_matching_windows
+                    deadline = perf_counter() + 5.0
+                    while perf_counter() < deadline:
+                        get_controller().checkpoint_current()
+                        found = find_matching_windows(name)
+                        if any(w["is_fg"] for w in found):
+                            return f"{name.title()} launched."
+                        sleep(0.10)
+                    return f"Launching {name.title()} sent. Verify the window before input."
                 # Smart wait using UIA Exists (avoids manual Python loops)
                 window = None
                 if pid > 0:

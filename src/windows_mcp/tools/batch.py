@@ -38,7 +38,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
-from windows_mcp.tools.grid import grid_text, worksheet
+from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, validate_grid_step, worksheet
 from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
@@ -134,10 +134,8 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
                 if step.get(key):
                     nested = _parse_steps(step[key], max_steps=_MAX_NESTED_STEPS)
                     _validate_input_steps(nested, depth + 1)
-        if op == "paste_grid":
-            if set(step) - {"op", "action", "window", "rows", "wait_after"}:
-                raise ValueError("paste_grid 仅在当前选中单元格粘贴，不支持 loc、clear 或其他输入参数。")
-            grid_text(step.get("rows"))
+        if op in ("paste_grid", "select_cell", "read_cells"):
+            validate_grid_step(step)
         if op == "point":
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
@@ -655,7 +653,7 @@ def _run_step(
     _charge_op(cfg, 1)
 
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
-              "point", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
+              "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
@@ -684,7 +682,8 @@ def _run_step(
             owner.checkpoint_current()
             if matches[0].get("iconic"):
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
-            desktop.app(mode="switch", name=target_title)
+            if _foreground_root() != target_hwnd:
+                desktop.bring_window_to_top(target_hwnd)
             deadline = time.monotonic() + min(1.0, timeout)
             while time.monotonic() < deadline:
                 escape_guard.check()
@@ -1199,6 +1198,36 @@ def _run_step(
         activity.update(hit={"x": x, "y": y, "pulse": False})
         return f"point({x},{y})"
 
+    if op in {"select_cell", "read_cells"} or (op == "paste_grid" and ("start" in step or "sheet" in step)):
+        if not bound:
+            raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口。")
+
+        def check_grid():
+            escape_guard.check()
+            owner.checkpoint_current()
+            _check_selection(owner)
+            if _foreground_root() != fg:
+                raise _BatchYield("[FOCUS_CHANGED] Excel 窗口失焦。")
+
+        def mark_cell(node):
+            rect = node.BoundingRectangle
+            activity.update(hit={"x": (rect.left + rect.right) // 2, "y": (rect.top + rect.bottom) // 2})
+
+        try:
+            sheet, values = grid_action(step, fg, check_grid, mark_cell)
+        except (ControlBlocked, EscapeAbortedError, _BatchYield):
+            raise
+        except GridUnavailable as exc:
+            raise _BatchYield(f"[GRID_UNAVAILABLE] {exc}") from exc
+        except Exception as exc:
+            raise _BatchYield("[GRID_UNAVAILABLE] 单元格状态不确定，请重新核对。") from exc
+        if op == "read_cells":
+            return "read_cells=" + json.dumps({"sheet": sheet, "values": values}, ensure_ascii=False)
+        if op == "select_cell" or "start" in step:
+            owner.record_step_current()
+            if op == "select_cell":
+                return f"select_cell({sheet!r},{step['cell']})"
+
     if op == "paste_grid":
         rows = step.get("rows")
         text = grid_text(rows)
@@ -1295,7 +1324,8 @@ def _run_step(
         warning = input_warning(switch_hwnd)
         if warning:
             raise _BatchYield(warning)
-        desktop.app(mode="switch", name=name)
+        if _foreground_root() != switch_hwnd:
+            desktop.bring_window_to_top(switch_hwnd)
         # 轮询确认目标窗口进入前台（最多 0.5s），切完立刻进入下一步
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
@@ -1312,7 +1342,7 @@ def _run_step(
 
     raise ValueError(
         f"不支持的操作类型 op={op!r}，可选: ensure_window/expect/read/yield/click/click_idx/click_text/"
-        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/point/type/paste/paste_grid/shortcut/scroll/wait/switch。"
+        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/point/type/paste/paste_grid/select_cell/read_cells/shortcut/scroll/wait/switch。"
     )
 
 
@@ -1415,7 +1445,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto".',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -1502,7 +1532,8 @@ def register(mcp, *, get_desktop, get_analytics):
         stop_flag = _as_bool(stop_on_error, "stop_on_error")
         want_state = _as_bool(return_state, "return_state")
         use_settle = _as_bool(wait_settled, "wait_settled")
-        want_shot = _as_bool(screenshot_after, "screenshot_after")
+        auto_shot = isinstance(screenshot_after, str) and screenshot_after.strip().lower() == "auto"
+        want_shot = False if auto_shot else _as_bool(screenshot_after, "screenshot_after")
         parsed_region = _as_region(region) if region is not None else None
         parsed_display = _as_int_list(display, "display") if display is not None else None
         win_bind = window.strip() if isinstance(window, str) and window.strip() else None
@@ -1631,6 +1662,17 @@ def register(mcp, *, get_desktop, get_analytics):
             except EscapeAbortedError as exc:
                 return f"[ESC_ABORT] {exc}"
 
+        # Auto captures only a failed, still-foreground, unambiguous target.
+        # Explicit True and save_path retain their original evidence semantics.
+        handle = None
+        if auto_shot and win_bind and not succeeded and not save_path:
+            try:
+                handle, _, _ = resolve_window_hwnd(win_bind)
+                if handle == _foreground_root() and not input_warning(handle):
+                    want_shot = bool(get_window_capture_region(win_bind))
+            except Exception:
+                want_shot = False
+
         # 配方记账与保存
         recipe_saved_note = ""
         if loaded_recipe_name and not yielded_reason:
@@ -1655,7 +1697,9 @@ def register(mcp, *, get_desktop, get_analytics):
             collected_block = "\n[Collected] " + json.dumps(collected, ensure_ascii=False)
 
         # 配方失败或 yield 暂停时自动附带目标窗口最新 Diff，便于主模型当场接管
-        need_state_text = want_state or bool(yielded_reason) or (bool(loaded_recipe_name) and not succeeded)
+        need_state_text = (want_state or (bool(yielded_reason) and not (auto_shot and want_shot))
+                           or (bool(loaded_recipe_name) and not succeeded)
+                           or (yielded_reason or "").startswith("[STALE_INDEX]"))
         state_block = ""
         t_state = 0.0
         state_t0 = time.perf_counter()
@@ -1723,6 +1767,11 @@ def register(mcp, *, get_desktop, get_analytics):
         shot_region = parsed_region
         if shot_region is None and win_bind:
             shot_region = get_window_capture_region(win_bind)
+
+        if auto_shot and not save_path and (
+            not shot_region or _foreground_root() != handle
+        ):
+            return _make_header(0.0) + "\n" + detail + tail
 
         shot_t0 = time.perf_counter()
         try:

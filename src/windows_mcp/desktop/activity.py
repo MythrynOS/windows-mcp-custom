@@ -20,6 +20,7 @@ _ACTIONS = {
     "Scroll": "滚动", "Shortcut": "快捷键", "App": "切换应用",
     "invoke_text": "控件操作", "expand_text": "展开控件",
     "set_value": "填写控件", "paste": "粘贴", "paste_grid": "整块录入表格",
+    "select_cell": "定位单元格", "read_cells": "核对表格",
     "read": "读取界面", "expect": "核对界面", "wait_text": "等待界面",
     "click_text": "定位并点击", "click_idx": "点击控件", "drag": "拖动",
     "ensure_window": "定位窗口", "switch": "切换窗口", "wait": "等待",
