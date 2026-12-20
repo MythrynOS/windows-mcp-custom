@@ -214,9 +214,17 @@ def test_sheet_one_clipboard_operation(scene, monkeypatch):
     sheet = Mock(return_value=20)
     monkeypatch.setattr(batch, "worksheet", sheet)
     arg = {"op": "paste_grid", "window": "book", "rows": [["Item", "Qty"], ["P", "=2*4"]]}
+    expected = {"A1":"Item", "B1":"Qty", "A2":"P", "B2":"=2*4"}
+    probe = Mock(side_effect=[
+        ("Sheet1", expected, dict.fromkeys(expected, "")),
+        ("Sheet1", dict.fromkeys(expected, "")),
+        ("Sheet1", {**expected, "B2":"8"}),
+    ])
+    monkeypatch.setattr(batch, "grid_action", probe)
     batch._validate_input_steps([arg])
     result = batch._run_step(scene.desktop, Mock(), arg)
-    assert "2x2,sent" in result and sheet.call_count >= 3
+    assert "2x2,sent,display=4/4,formula_results_changed=1" in result and sheet.call_count >= 3
+    assert probe.call_count == 3
     assert batch.uia.SetClipboardText.call_args_list[0] == call("Item\tQty\r\nP\t=2*4")
     scene.desktop.shortcut.assert_called_once_with("ctrl+v")
     scene.desktop.click.assert_not_called()
@@ -231,6 +239,7 @@ def test_invalid_grid_preflight(rows):
 
 def test_changed_sheet_stops_paste(scene, monkeypatch):
     monkeypatch.setattr(batch, "worksheet", Mock(side_effect=[4, 4, 5]))
+    monkeypatch.setattr(batch, "grid_action", Mock(return_value=("Sheet1", {"A1": 1}, {"A1": ""})))
     with pytest.raises(batch._BatchYield, match="FOCUS_CHANGED"):
         batch._run_step(scene.desktop, Mock(), {"op": "paste_grid", "window": "book", "rows": [[1]]})
     scene.desktop.shortcut.assert_not_called()
@@ -656,3 +665,56 @@ def test_independent_point_drag_scroll(isolated_cursor):
     sc.app.GetScrollPattern.return_value = None
     with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
         sc.service.scroll(sc.desktop, loc)
+
+
+def test_readback_samples_span_visible_area():
+    from windows_mcp.tools.grid import paste_targets, GridUnavailable
+    rows = [[i * 10 + j for j in range(10)] for i in range(12)]
+    targets = paste_targets("Z98", rows, 105, 33)
+    assert len(targets) == 16 and targets["Z98"] == 0 and targets["AG105"] == 77
+    with pytest.raises(GridUnavailable):
+        paste_targets("XFD1", rows, 10, 16384)
+
+
+def test_readback_does_not_treat_old_or_blank_formula_as_verified():
+    from windows_mcp.tools.grid import pending_cells
+    expected = {"A1": 4.0, "A2": None, "A3": "=2+2", "A4": "004"}
+    before = dict.fromkeys(expected, "1")
+    for displayed in ("1", "", "#REF!", "=2+2"):
+        actual = {"A1": "4", "A2": "", "A3": displayed, "A4": "4"}
+        assert pending_cells(expected, before, actual) == ["A3", "A4"]
+    assert not pending_cells(expected, before, {**actual, "A3": "4", "A4": "004"})
+
+
+def test_grid_timeout_stops_without_duplicate_or_clipboard_clobber(scene, monkeypatch):
+    monkeypatch.setattr(batch, "worksheet", lambda _: 20)
+    monkeypatch.setattr(batch, "time", SimpleNamespace(monotonic=Mock(side_effect=[10, 12])))
+    monkeypatch.setattr(batch, "_clipboard_seq", Mock(side_effect=[3, 3, 4]))
+    expected = {"A1":"private", "A2":"end"}
+    monkeypatch.setattr(batch, "grid_action", Mock(side_effect=[
+        ("Sheet1", expected, dict.fromkeys(expected, "")),
+        ("Sheet1", {"A1":"private","A2":""}),
+    ]))
+    with pytest.raises(batch._BatchYield, match="GRID_UNVERIFIED.*A2") as exc:
+        batch._run_step(scene.desktop, Mock(), dict(op="paste_grid", window="book", rows=[["private"], ["end"]]))
+    assert "private" not in str(exc.value)
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")
+    batch.uia.SetClipboardText.assert_called_once()
+
+
+def test_grid_clipboard_failure_blocks_send(scene, monkeypatch):
+    monkeypatch.setattr(batch, "worksheet", lambda _: 20)
+    monkeypatch.setattr(batch, "grid_action", Mock(return_value=("Sheet1", {"A1": 1}, {"A1": ""})))
+    batch.uia.SetClipboardText.return_value = False
+    with pytest.raises(batch._BatchYield, match="CLIPBOARD_WRITE_FAILED"):
+        batch._run_step(scene.desktop, Mock(), dict(op="paste_grid", window="book", rows=[[1]]))
+    scene.desktop.shortcut.assert_not_called()
+
+
+def test_grid_guard_remains_active_after_paste(scene, monkeypatch):
+    monkeypatch.setattr(batch, "worksheet", lambda _: 20)
+    monkeypatch.setattr(batch, "grid_action", Mock(return_value=("Sheet1", {"A1": 1}, {"A1": ""})))
+    scene.desktop.shortcut.side_effect = lambda _: setattr(scene.fg, "return_value", 42)
+    with pytest.raises(batch._BatchYield, match="FOCUS_CHANGED"):
+        batch._run_step(scene.desktop, Mock(), dict(op="paste_grid", window="book", rows=[[1]]))
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")

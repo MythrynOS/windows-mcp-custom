@@ -131,16 +131,62 @@ def _locate(focused, expected, pattern):
     return sheet, plane, item.Row - row, item.Column - col
 
 
-def grid_action(step, hwnd, check, mark):
+def _cell_name(row, column):
+    letters = ""
+    while column:
+        column, offset = divmod(column - 1, 26)
+        letters = chr(65 + offset) + letters
+    return f"{letters}{row}"
+
+
+def paste_targets(start, rows, last_row, last_col):
+    """Bound UIA cost. Include both ends of the visible rectangle, even across Z."""
+    top, left = address(start)
+    if top + len(rows) > 1048577 or left + len(rows[0]) > 16385:
+        raise GridUnavailable("粘贴区域超出工作表。")
+    height = min(len(rows), last_row - top + 1)
+    width = min(len(rows[0]), last_col - left + 1)
+    if min(height, width) < 1:
+        raise GridUnavailable("起始单元格不可见。")
+    size = height * width
+    offsets = range(size) if size <= 16 else (i * (size - 1) // 15 for i in range(16))
+    result = {}
+    for offset in offsets:
+        r, c = divmod(offset, width)
+        result[_cell_name(top + r, left + c)] = rows[r][c]
+    return result
+
+
+def pending_cells(expected, before, after):
+    """Only compare visible content. An unchanged formula result cannot prove a new formula."""
+    from decimal import Decimal
+
+    pending = []
+    for cell, value in expected.items():
+        actual = after.get(cell)
+        text = "" if value is None else str(value)
+        if text.startswith("="):
+            if actual and actual != before[cell] and actual != text and not actual.startswith("#"):
+                continue
+        elif actual == text:
+            continue
+        elif type(value) in (float, int) and actual and re.fullmatch(r"[+-]?[0-9]+(?:[.][0-9]+)?", actual):
+            if Decimal(actual) == Decimal(text):
+                continue
+        pending.append(cell)
+    return pending
+
+
+def grid_action(step, hwnd, check, mark, *, probe_rows=None):
     """Read displayed cell values or select a visible cell, without the system pointer."""
     import win32process
     from windows_mcp import uia
     from windows_mcp.uia.enums import PatternId as P
 
     expected = step.get("sheet")
-    select = step["op"] != "read_cells"
+    select = probe_rows is None and step["op"] != "read_cells"
     cell = step.get("cell") or step.get("start")
-    targets = ([cell] if cell else []) if select else step["cells"]
+    targets = ([cell] if cell else []) if select else step.get("cells", [])
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
     focus = worksheet(hwnd)
     if not focus:
@@ -162,12 +208,18 @@ def grid_action(step, hwnd, check, mark):
     deadline = time.monotonic() + (0.45 if expected else 0.1)
     while True:
         try:
-            sheet, plane, dr, dc = _locate(current(), expected, P)
+            active = current()
+            sheet, plane, dr, dc = _locate(active, expected, P)
             break
         except GridUnavailable:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.035)
+    if probe_rows is not None:
+        anchor = active.Name.upper()
+        if cell and anchor != cell.upper():
+            raise GridUnavailable("粘贴前选区已变。")
+        targets = paste_targets(anchor, probe_rows, plane.RowCount - dr - 1, plane.ColumnCount - dc - 1)
     values = {}
     for name in targets:
         guard()
@@ -203,6 +255,11 @@ def grid_action(step, hwnd, check, mark):
             if raw is None or len(raw) > 512:
                 raise GridUnavailable(f"{name} 无值或内容过长，请局部核对。")
             values[name] = raw
-    _locate(current(), sheet, P)
+    active = current()
+    _locate(active, sheet, P)
     guard()
+    if probe_rows is not None:
+        if active.Name.upper() != anchor:
+            raise GridUnavailable("粘贴前选区已变。")
+        return sheet, targets, values
     return sheet, values

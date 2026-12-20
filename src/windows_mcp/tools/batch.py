@@ -40,7 +40,7 @@ from PIL import Image as PILImage
 from windows_mcp import uia
 from windows_mcp.desktop import independent_pointer as pointer_ops
 from windows_mcp.desktop.independent_pointer import _check_selection, _cooperating, click as _virtual_click
-from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, validate_grid_step, worksheet
+from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, pending_cells, validate_grid_step, worksheet
 from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
@@ -384,8 +384,32 @@ def _fast_scroll(
     return f"scroll({st},{dr}x{n})"
 
 
+def _grid_confirmation(hwnd, sheet, expected, before):
+    def confirm(check):
+        # Keep clipboard data available until Excel consumes it. Never resend Ctrl+V.
+        until = time.monotonic() + 1.2
+        request = {"op": "read_cells", "sheet": sheet, "cells": list(expected)}
+        while True:
+            check()
+            try:
+                _, actual = grid_action(request, hwnd, check, None)
+                pending = pending_cells(expected, before, actual)
+            except (EscapeAbortedError, ControlBlocked, _BatchYield):
+                raise
+            except Exception as exc:
+                raise _BatchYield("[GRID_UNVERIFIED] 已发送，无法核对目标区域，请查看结果，勿重放。") from exc
+            check()
+            if not pending:
+                return
+            if time.monotonic() >= until:
+                raise _BatchYield(f"[GRID_UNVERIFIED] 已发送，未确认 {','.join(pending)}，"
+                                  "请读回核对，仅补缺失项，勿整批重放。")
+            _sleep_interruptible(0.035)
+    return confirm
+
+
 def _paste_text(
-    desktop: Any, owner: Any, step: dict[str, Any], wait_after: float, *, hwnd: int
+    desktop: Any, owner: Any, step: dict[str, Any], wait_after: float, *, hwnd: int, confirm_grid=None
 ) -> str:
     """通过剪贴板粘贴文本（按序列号谨慎恢复原纯文本剪贴板），适合自绘输入控件。"""
     loc_raw = step.get("loc")
@@ -443,7 +467,8 @@ def _paste_text(
 
     seq_after_write = -1
     try:
-        uia.SetClipboardText(text)
+        if uia.SetClipboardText(text) is False:
+            raise _BatchYield("[CLIPBOARD_WRITE_FAILED] 剪贴板写入失败，未发送粘贴。")
         seq_after_write = _clipboard_seq()
         if clear_all:
             check_field()
@@ -453,7 +478,10 @@ def _paste_text(
         if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
             raise _BatchYield("[CLIPBOARD_CHANGED] 剪贴板已变化，未粘贴。")
         desktop.shortcut("ctrl+v")
-        _sleep_interruptible(0.15 if grid_focus else 0.05)
+        if confirm_grid is not None:
+            confirm_grid(check_target)
+        else:
+            _sleep_interruptible(0.05)
         if verify:
             # Compare in memory only. Never include field contents in batch diagnostics.
             expected = text.replace("\r\n", "\n")
@@ -1154,7 +1182,7 @@ def _run_step(
         activity.update(hit={"x": x, "y": y, "pulse": False})
         return f"point({x},{y})"
 
-    if op in {"select_cell", "read_cells"} or (op == "paste_grid" and ("start" in step or "sheet" in step)):
+    if op in {"select_cell", "read_cells"} or (op == "paste_grid" and "start" in step):
         if not bound:
             raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口。")
 
@@ -1179,10 +1207,9 @@ def _run_step(
             raise _BatchYield("[GRID_UNAVAILABLE] 单元格状态不确定，请重新核对。") from exc
         if op == "read_cells":
             return "read_cells=" + json.dumps({"sheet": sheet, "values": values}, ensure_ascii=False)
-        if op == "select_cell" or "start" in step:
-            owner.record_step_current()
-            if op == "select_cell":
-                return f"select_cell({sheet!r},{step['cell']})"
+        owner.record_step_current()
+        if op == "select_cell":
+            return f"select_cell({sheet!r},{step['cell']})"
 
     if op == "paste_grid":
         rows = step.get("rows")
@@ -1190,8 +1217,29 @@ def _run_step(
         focus = worksheet(fg) if bound else None
         if not focus:
             raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口并选中起始单元格，请退出编辑状态。")
-        _paste_text(desktop, owner, {"op": op, "_grid_focus": focus, "text": text}, wait_after, hwnd=fg)
-        return f"paste_grid({len(rows)}x{len(rows[0])},sent,verify worksheet)"
+        def preflight():
+            escape_guard.check()
+            owner.checkpoint_current()
+            _check_selection(owner)
+            if _foreground_root() != fg or worksheet(fg) != focus:
+                raise _BatchYield("[FOCUS_CHANGED] 粘贴前目标变化，未发送。")
+
+        preflight()
+        try:
+            sheet, expected, before = grid_action(step, fg, preflight, None, probe_rows=rows)
+        except (EscapeAbortedError, ControlBlocked, _BatchYield):
+            raise
+        except Exception as exc:
+            raise _BatchYield("[GRID_UNAVAILABLE] 粘贴前无法确认目标单元格，未发送。") from exc
+        confirm = _grid_confirmation(fg, sheet, expected, before)
+        _paste_text(desktop, owner, {"op": op, "_grid_focus": focus, "text": text},
+                    wait_after, hwnd=fg, confirm_grid=confirm)
+        size = len(rows) * len(rows[0])
+        checked = len(expected)
+        mode = "display" if checked == size else "sample"
+        formulas = sum(str(v).startswith("=") for v in expected.values())
+        return (f"paste_grid({len(rows)}x{len(rows[0])},sent,{mode}={checked}/{size},"
+                f"formula_results_changed={formulas})")
 
     if op == "paste":
         return _paste_text(desktop, owner, step, wait_after, hwnd=fg)

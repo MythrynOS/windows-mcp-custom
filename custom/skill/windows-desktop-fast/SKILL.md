@@ -15,7 +15,7 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 
 ## Excel
 
-- 只在目标工作表和可覆盖范围已确认后录入。示例为 {"window":"实际工作簿标题","progress":"录入并核对金额","steps":[{"op":"paste_grid","sheet":"Sheet1","start":"A1","rows":[["单价","数量","金额"],[12,3,"=A2*B2"]]},{"op":"read_cells","sheet":"Sheet1","cells":["C2"]}]}。仅运行用户授权的公式。sent 仅表示已发送。
+- 只在目标工作表和可覆盖范围已确认后录入。示例为 {"window":"实际工作簿标题","progress":"录入并核对金额","steps":[{"op":"paste_grid","sheet":"Sheet1","start":"A1","rows":[["单价","数量","金额"],[12,3,"=A2*B2"]]},{"op":"read_cells","sheet":"Sheet1","cells":["C2"]}]}。仅运行用户授权的公式。display 仅核对显示值，sample 仅抽查，公式只检查结果变化。遇 GRID_UNVERIFIED 先读回，只补缺项，勿整块重贴。
 - select_cell(cell,sheet) 精确选中一个可见单元格。read_cells 每次核对 1–16 格界面值。切表用 shortcut 的 ctrl+pageup 或 ctrl+pagedown，紧接带目标 sheet 的 read_cells 验证，可在同批执行。地址或工作表不符时会停止后续输入。离屏、合并单元格或格式颜色用定位后局部核验。
 - 完成前根据原始数据复算。用户要求保存时核对完整路径，按要求重开复验。模型推算、读值、公式和样式证据应区分。
 
