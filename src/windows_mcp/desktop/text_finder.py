@@ -1,7 +1,7 @@
 """本地通用文字定位（UIA 控件名优先 + Windows 自带离线 OCR 兜底）与零开销 Esc 急停器。
 
 设计原则（个人私有增强模块，零新依赖、零改动上游 pyproject.toml / uv.lock）：
-- Esc 急停使用 user32.GetAsyncKeyState(VK_ESCAPE)，耗时 <1μs，无需钩子或悬浮窗口。
+- 协作模式使用实体 Esc 钩子，未协调的调用继续用 user32.GetAsyncKeyState(VK_ESCAPE)。
   Batch 自身发送包含 esc 的快捷键时会自动屏蔽 0.35s，避免自触发误中止。
 - 文字定位优先扫当前前台窗口 UIA 树（~10-50ms），找不到自动退回常驻 PowerShell WinRT
   离线中文 OCR 引擎（Windows.Media.Ocr，按需懒启动，约 50-150ms/次）。
@@ -28,6 +28,7 @@ from typing import Any
 from PIL import ImageGrab
 
 from windows_mcp import uia
+from windows_mcp.desktop import activity
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,10 @@ class EscapeGuard:
         """在 Batch 开始时调用：清掉历史状态与粘性取消；若此刻正按住 Esc 则返回 True。"""
         self._ignore_until = 0.0
         self._aborted = False
+        physical = activity.request_aborted()
+        if physical is not None:
+            self._aborted = physical
+            return physical
         state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
         if state & 0x8000:
             self._aborted = True
@@ -75,6 +80,10 @@ class EscapeGuard:
         """返回本批次是否已急停或自上次检查以来检测到按下物理 Esc。"""
         if self._aborted:
             return True
+        physical = activity.request_aborted()
+        if physical is not None:
+            self._aborted = physical
+            return physical
         if time.monotonic() < self._ignore_until:
             # 屏蔽窗内仍消耗掉低位标志，防止窗结束后误报
             self._user32.GetAsyncKeyState(_VK_ESCAPE)

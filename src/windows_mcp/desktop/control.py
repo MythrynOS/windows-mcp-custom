@@ -60,6 +60,9 @@ class ControlBlocked(RuntimeError):
 class ControlCoordinator:
     def __init__(self, mouse_takeover_units: int = 500, mouse_takeover_pixels: int = 500):
         self.cooperative = activity.ENABLED
+        # Count physical changes only. Never retain a user's targets or typed text.
+        self.interaction_epoch = 0
+        self.checked_epoch = 0
         self._last_end = 0.0
         self.mouse_takeover_units = mouse_takeover_units
         self.mouse_takeover_pixels = mouse_takeover_pixels  # Legacy config; no pixel fallback.
@@ -143,6 +146,13 @@ class ControlCoordinator:
         """Only a new MCP lease must wait for its visual acknowledgement."""
         return bool(getattr(self._begin_notification, "active", False))
 
+    def _blocking_hold(self) -> bool:
+        # Preserve delivered key/button sets for input-ledger cleanup, even
+        # when those physical inputs do not affect cooperative ownership.
+        if self.cooperative:
+            return 0x1B in self._pressed
+        return bool(self._pressed or self._mouse_down)
+
     def arm_visible(self, generation: int) -> None:
         """Suppress physical input only after the AI indicator is visible."""
         with self._lock:
@@ -151,8 +161,7 @@ class ControlCoordinator:
             if (
                 self._stop.is_set()
                 or self._last_physical_event != self._visual_event_stamp
-                or self._pressed
-                or self._mouse_down
+                or self._blocking_hold()
                 or self._fast_takeover
                 or self._fast_pending
                 or self._emergency
@@ -216,7 +225,7 @@ class ControlCoordinator:
             "enabled": self.enabled,
             "policy": self.policy,
             "idle_timeout_seconds": self.idle_timeout_seconds,
-            **({"cooperative": True, "idle_release_seconds": 12}
+            **({"cooperative": True, "interrupt_key": "Esc", "idle_release_seconds": 12}
                if self.cooperative and self.enabled else {}),
             **(
                 {"reason": self._fail_reason}
@@ -300,8 +309,7 @@ class ControlCoordinator:
             return self._set_locked("user")
         if (
             self._state == "user"
-            and not self._pressed
-            and not self._mouse_down
+            and not self._blocking_hold()
             and now - max(self._last_user, self._last_physical_event) >= self.idle_timeout_seconds
         ):
             return self._set_locked("ready")
@@ -373,7 +381,7 @@ class ControlCoordinator:
         now = time.monotonic()
         with self._lock:
             changed = self._set_locked("unavailable") if self._emergency else self._tick_locked(now)
-            if self._pressed or self._mouse_down:
+            if self._blocking_hold():
                 raise ControlBlocked("PHYSICAL_INPUT_HELD", self._snapshot_locked(now))
             if (
                 self._stop.is_set()
@@ -426,7 +434,6 @@ class ControlCoordinator:
                 or self._rotating
                 or self._emergency
                 or not self._suppress
-                or (self.cooperative and activity.moving())
             ):
                 status = self._snapshot_locked(time.monotonic())
                 status["executed_steps"] = get_step_count()

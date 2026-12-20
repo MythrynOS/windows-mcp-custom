@@ -241,7 +241,6 @@ def _check_expect_window(
     patterns = _parse_expect_windows(expect_window)
     if not patterns:
         return None
-    actual = _foreground_title()
     fg = _foreground_root()
     candidates = find_matching_windows("|".join(patterns))
     if len(candidates) > 1:
@@ -250,11 +249,56 @@ def _check_expect_window(
         target = candidates[0]["hwnd"]
         if target == fg:
             return None
-        return input_warning(target) or f"[FOCUS_CHANGED] 第 {step_index} 步前中止，前台 HWND 与目标不符。"
+        return input_warning(target) or f"[FOCUS_CHANGED] 第 {step_index} 步未执行，前台 HWND 与目标不符。"
     return (
-        f"第 {step_index} 步前中止：前台窗口已变为 {actual!r}，"
-        f"不包含预期的 {patterns!r}。"
+        f"[FOCUS_CHANGED] 第 {step_index} 步未执行，未定位到预期窗口 {patterns!r}。"
     )
+
+
+def _cooperating(owner):
+    return getattr(owner, "cooperative", False) is True and owner.enabled
+
+
+def _check_selection(owner):
+    if not _cooperating(owner):
+        return
+    if owner._mouse_down or any(vk in owner._pressed for vk in (
+        0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5
+    )):
+        raise _BatchYield("[RECHECK_TARGET] 用户仍按着鼠标或修饰键，请稍候再定位。")
+    if owner.interaction_epoch != owner.checked_epoch:
+        raise _BatchYield("[RECHECK_TARGET] 界面可能已变化，请重新确认目标控件、选区和插入点。")
+
+
+def _recovery_report(owner, target, idx, total, reason, prior, *, dispatched):
+    """Give the client a continuation point, without replaying a partial step."""
+    escape_guard.check()
+    owner.checkpoint_current()
+    epoch = owner.interaction_epoch
+    stage = "可能部分执行，请先核对结果" if dispatched else "尚未派发"
+    summary = (
+        f"[AUTO_RECOVER] step={idx}/{total} {stage}。{reason}\n"
+        "任务继续，无需询问用户。核对原任务窗口，必要时用 switch 切回并获取新状态。"
+        "重新定位目标和选区，只补做未完成动作，不得整批重放。若用户按 Esc 则立即停手。"
+    )
+    if prior:
+        summary += "\n先前步骤记录：\n" + "\n".join(prior)
+    # Never capture an unrelated foreground window or an occluded screenshot.
+    if target:
+        try:
+            matches = find_matching_windows(target)
+            if len(matches) == 1 and not input_warning(matches[0]["hwnd"]):
+                text, hwnd, _ = capture_window_state_text(target, diff=False, max_nodes=90)
+                if hwnd == matches[0]["hwnd"]:
+                    summary += "\n---\n" + text
+        except (EscapeAbortedError, ControlBlocked):
+            raise
+        except Exception:
+            summary += "\n请用 WindowState 重新定位原窗口。"
+    escape_guard.check()
+    owner.checkpoint_current()
+    owner.checked_epoch = epoch
+    return summary
 
 
 def _shared(owner):
@@ -270,6 +314,7 @@ def _virtual_click(owner, x, y, hwnd):
         escape_guard.check()
         owner.checkpoint_current()
         target = win32gui.WindowFromPoint((x, y))
+        _check_selection(owner)
         if (not hwnd or hwnd != _foreground_root() or not target
                 or win32gui.GetAncestor(target, 2) != hwnd or not win32gui.IsWindowEnabled(target)):
             raise _BatchYield("[FOCUS_CHANGED] 指针目标被遮挡、禁用或已失焦。")
@@ -320,6 +365,7 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
     if pointer == "virtual":
         raise _BatchYield("[VIRTUAL_UNSUPPORTED] 无可用的单击控件，未移动系统鼠标。")
     _shared(owner)
+    _check_selection(owner)
     if native and step.get("_bound_hwnd") != _foreground_root():
         raise _BatchYield("[FOCUS_CHANGED] 原生定位后窗口已切换，未移动系统鼠标。")
     if clicks == 0:
@@ -403,6 +449,7 @@ def _paste_text(
     def check_target() -> None:
         escape_guard.check()
         owner.checkpoint_current()
+        _check_selection(owner)
         if grid_focus and worksheet(hwnd) != grid_focus:
             raise _BatchYield("[FOCUS_CHANGED] 工作表焦点已变化，停止输入。")
         if not hwnd or hwnd != _foreground_root():
@@ -585,6 +632,8 @@ def _run_nested_steps(
         if sub["op"] != "switch":
             err = _check_expect_window(expect_window, s_idx)
             if err:
+                if _cooperating(owner) and err.startswith("[FOCUS_CHANGED]"):
+                    raise _BatchYield(f"{err} ({label})")
                 raise RuntimeError(f"{label}: {err}")
         summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
         results.append(summary)
@@ -613,6 +662,8 @@ def _run_step(
         warning = input_warning(dest)
         if warning or not fg or fg != dest:
             raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
+        if op != "point":
+            _check_selection(owner)
 
     if op == "ensure_window":
         name = str(step.get("name") or step.get("window") or "").strip()
@@ -1504,6 +1555,7 @@ def register(mcp, *, get_desktop, get_analytics):
             except Exception as exc:
                 return f"[REVIEW_FAILED] {exc}。检查现场，禁止自动重试。"
 
+        recover = None
         for idx, step in enumerate(parsed_steps, start=1):
             try:
                 escape_guard.check()
@@ -1515,6 +1567,8 @@ def register(mcp, *, get_desktop, get_analytics):
             if step["op"] not in ("switch", "ensure_window"):
                 err = _check_expect_window(ctx_cfg.get("expect_window"), idx)
                 if err:
+                    if _cooperating(owner) and err.startswith("[FOCUS_CHANGED]"):
+                        recover = (idx, err, False)
                     aborted_reason = err
                     break
             try:
@@ -1528,6 +1582,13 @@ def register(mcp, *, get_desktop, get_analytics):
                 break
             except _BatchYield as exc:
                 yielded_reason = str(exc)
+                if _cooperating(owner) and yielded_reason.startswith(
+                    ("[FOCUS_CHANGED]", "[RECHECK_TARGET]", "[GRID_FOCUS]")
+                ):
+                    # A changed target may be detected mid-action. Do not advise
+                    # replay of this step even if the tool has no result yet.
+                    recover = (idx, yielded_reason, True)
+                    break
                 done_summaries.append(f"{idx}. YIELD: {yielded_reason}")
                 break
             except ControlBlocked:
@@ -1559,6 +1620,16 @@ def register(mcp, *, get_desktop, get_analytics):
 
         win_bind = ctx_cfg.get("default_window") or win_bind
         eff_expect_window = ctx_cfg.get("expect_window")
+        if recover:
+            idx, reason, dispatched = recover
+            target = parsed_steps[idx - 1].get("window") or win_bind
+            if not target and isinstance(eff_expect_window, str):
+                target = eff_expect_window
+            try:
+                return _recovery_report(owner, target, idx, len(parsed_steps), reason,
+                                        done_summaries, dispatched=dispatched)
+            except EscapeAbortedError as exc:
+                return f"[ESC_ABORT] {exc}"
 
         # 配方记账与保存
         recipe_saved_note = ""

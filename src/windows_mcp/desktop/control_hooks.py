@@ -34,7 +34,8 @@ _KOREAN_IME_VKS = frozenset({0x15, 0x19})
 
 def _yield_to_human(owner: Any) -> None:
     # No blocking, dialogs or injected input on the low-level hook thread.
-    if owner._suppress and not owner._fast_takeover:
+    if not owner._fast_takeover and (owner._suppress or owner._state == "ai"):
+        activity.physical_escape()
         owner._fast_takeover = True
         owner._suppress = False
         owner.input_ledger.block_new()
@@ -57,20 +58,13 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
             return _user32.CallNextHookEx(owner._mouse_hook, code, wparam, lparam)
         valid = True
         button = _mouse_button(wparam, data.mouseData)
-        # Some wireless receivers stream WM_MOUSEMOVE at an unchanged position
-        # for as long as they are powered. Counting that as user activity keeps
-        # the coordinator in "user" forever, so only a button or real cursor
-        # displacement counts. Motion is still swallowed, but does not interrupt
-        # AI until the raw accumulator confirms a deliberate takeover.
+        # Cooperative clicks still need delivery tracking for safe AI button-up
+        # cleanup. They never alter the user-idle clock or revoke a control lease.
         cooperative = getattr(owner, "cooperative", False)
-        wheel = wparam in (0x020A, 0x020E)
-        if cooperative and wparam == 0x0200:
-            # Cursor warps can echo WM_MOUSEMOVE. Hardware motion comes via WM_INPUT.
-            owner._last_point = point
-            return _user32.CallNextHookEx(owner._mouse_hook, code, wparam, lparam)
-        if cooperative and (button or wheel):
-            _yield_to_human(owner)
-        active = button is not None or point != owner._last_point or (cooperative and wheel)
+        if cooperative and ((button and button[1]) or wparam in (0x020A, 0x020E)):
+            if owner._state == "ai":
+                owner.interaction_epoch += 1
+        active = not cooperative and (button is not None or point != owner._last_point)
         owner._last_point = point
         if active:
             owner._last_physical_event = time.monotonic()
@@ -108,8 +102,11 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
         data = ctypes.cast(lparam, ctypes.POINTER(_KeyHookData)).contents
         if data.flags & 0x10:  # LLKHF_INJECTED: AI SendInput stays usable.
             return _user32.CallNextHookEx(owner._key_hook, code, wparam, lparam)
-        owner._last_physical_event = time.monotonic()
         vk = int(data.vkCode)
+        cooperative = getattr(owner, "cooperative", False)
+        interrupt = not cooperative or vk == 0x1B
+        if interrupt:
+            owner._last_physical_event = time.monotonic()
         down = wparam in (0x100, 0x104)
         # Japanese NLS mode keys report the active input mode and the Korean Hangul/Hanja
         # keys never send an up: neither is a physical hold. Keep activity and suppression
@@ -123,7 +120,9 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
                 owner._pressed.add(vk)
             else:
                 owner._pressed.discard(vk)
-        if getattr(owner, "cooperative", False):
+        if cooperative and down and not was_down and vk != 0x1B and owner._state == "ai":
+            owner.interaction_epoch += 1
+        if cooperative and vk == 0x1B and down and not was_down:
             _yield_to_human(owner)
         if vk in owner._quarantine:
             if not down:
@@ -131,7 +130,8 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
                 owner._queue(("key",))  # Idle starts after the last chord key is released.
             return 1
         if (
-            down
+            not cooperative
+            and down
             and vk == 0x08
             and not was_down
             and not owner._fast_takeover
@@ -144,8 +144,9 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
             owner.input_ledger.block_new()
             owner._queue(("hotkey",))
             return 1
-        owner._queue(("key",))
-        if not getattr(owner, "cooperative", False) and owner._suppress and not owner._emergency:
+        if interrupt:
+            owner._queue(("key",))
+        if not cooperative and owner._suppress and not owner._emergency:
             if time.monotonic() <= owner._deadline:
                 return 1
             owner._fail_open()
@@ -163,15 +164,13 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
 
 def raw_input(owner: Any, lparam: int) -> None:
     """Queue relative mouse data from a device, independent of injected input."""
+    if getattr(owner, "cooperative", False):
+        return
     raw = _read_raw_mouse(lparam)
     if raw is None:
         return  # Null devices can be touchpads; do not infer source.
     if not raw[1] and not raw[2]:
         return  # A zero-delta report is device chatter, not user activity.
-    if getattr(owner, "cooperative", False):
-        if not activity.motion():
-            return  # The AI pointer does not share the user's position.
-        _yield_to_human(owner)
     owner._last_physical_event = time.monotonic()
     # Preserve arrival time: queue latency must not join separate gestures.
     owner._queue(("raw", *raw, owner._last_physical_event))

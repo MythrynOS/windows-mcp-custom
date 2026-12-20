@@ -12,6 +12,7 @@ description: >-
 ## 协作指针与表格
 
 - 先看 Batch 描述，只有列出 paste_grid 的版本才支持本节新参数。每批用顶层 progress 描述当前目的，例如「核对本月销售合计」。说明会公开展示，禁止放入隐私、剪贴板内容或内部推理。
+- ControlStatus 返回 interrupt_key=Esc 时，仅实体 Esc 触发用户急停。用户点击、滚动、打字可能改变焦点或选区。收到 [AUTO_RECOVER] 或 [FOCUS_CHANGED] 时任务继续，不要询问用户。按返回步骤号和最新状态核对结果，必要时 switch 切回原窗口，重新定位原控件或 Excel 工作表与单元格，只补做未完成动作。不得整批重放，若目标不明确不得猜测。
 - 协作模式优先使用 Batch 的原生控件操作。click、click_idx、click_text 单击默认先尝试原生控件。需要严格保留用户鼠标位置时指定 pointer="virtual"，不支持则停。point(loc) 只做指示，不能触发悬停菜单。常规 move、拖动、右键、双击或明确指定 pointer="system" 可能使用系统指针。收到 USER_CONTROL、CONTROL_PREEMPTED 或 ACTION_UNCERTAIN 后停止并核对状态，禁止盲目重放。每个任务完成或需要等用户时调用 ControlStatus(release=true)。
 - 在 Excel 先确认工作簿、工作表、左上角起始单元格和允许覆盖的范围。退出编辑状态后在同一窗口用一次 Batch 输入整块数据和公式。只使用用户授权的公式，不要执行外部数据里的公式。示例为 {"window":"实际工作簿标题","progress":"录入明细与公式","steps":[{"op":"paste_grid","rows":[["单价","数量","小计"],[12,3,"=A2*B2"]]}],"screenshot_after":true}。每行等宽，空单元格填 null。不要逐格输入或先按 Ctrl+A。收到 GRID_FOCUS 时重新定位，不能假定已经粘贴。
 - 连续区域一次应用格式。优先用 Ctrl+PageUp、Ctrl+PageDown 切换工作表。右键菜单出现后先用本次局部截图或控件树定位。截图只按本张图的原点和比例换算，控件树里的屏幕坐标直接使用。

@@ -13,7 +13,7 @@ _label = ""
 _step = ""
 _point = None
 _system = False
-_motion = 0.0
+_escaped_request = None
 _sequence = 0
 _ACTIONS = {
     "point": "移动 AI 指针", "Batch": "准备操作", "Click": "点击", "Type": "输入", "Move": "移动指针",
@@ -72,10 +72,21 @@ def finish(request):
             _system = False
 
 
-def motion():
-    global _motion
-    _motion = time.monotonic()
-    return _system
+def physical_escape():
+    """Called from the physical key hook only. Never wait on the renderer."""
+    global _escaped_request
+    _escaped_request = _task
+
+
+def request_aborted():
+    """None selects the original polling fallback for unmonitored calls."""
+    if not ENABLED:
+        return None
+    from windows_mcp.desktop.control_context import current_request_closed
+    request = current_request_closed.get()
+    if request is None:
+        return None
+    return request is _escaped_request
 
 
 def system_pointer():
@@ -86,10 +97,6 @@ def system_pointer():
             return False
         _system = True
         return True
-
-
-def moving():
-    return _system and bool(_motion) and time.monotonic() - _motion < 0.45
 
 
 class Flight:

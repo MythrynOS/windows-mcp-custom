@@ -266,20 +266,16 @@ def test_flight_retarget_and_pulse_once():
     assert flight.frame(.4, (0, 0), (400, 200), 2) == ((400, 200), False)
 
 
-def test_cooperative_user_motion_and_takeover(monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+def test_cooperative_motion_never_revokes(monkeypatch, shared):
     from windows_mcp.desktop import control_hooks as hooks
     owner = Mock(cooperative=True, _suppress=True, _fast_takeover=False)
     monkeypatch.setattr(hooks, "_read_raw_mouse", lambda _: (1, 11, 2))
-    monkeypatch.setattr(batch.activity, "_system", False)
-    monkeypatch.setattr(batch.activity, "_motion", 0.0)
+    monkeypatch.setattr(batch.activity, "_system", shared)
     hooks.raw_input(owner, 1)
     assert owner._suppress and not owner._fast_takeover
     owner._queue.assert_not_called()
-    monkeypatch.setattr(batch.activity, "_system", True)
-    hooks.raw_input(owner, 1)
-    assert not owner._suppress and owner._fast_takeover
-    owner.input_ledger.block_new.assert_called_once()
-    owner._queue.assert_any_call(("hotkey",))
+    owner.input_ledger.block_new.assert_not_called()
 
 
 def test_progress_never_echoes_fields_or_closed_worker(monkeypatch):
@@ -320,22 +316,120 @@ def test_compact_cooperative_hud(monkeypatch):
     assert len(art._ripple_frames((40, 115, 230))) == art._RIPPLE_FRAMES
 
 
-def test_cooperative_button_never_swallowed(monkeypatch):
-    import ctypes
+@pytest.fixture
+def cooperative(monkeypatch):
     from windows_mcp.desktop import control_hooks as hooks
-    owner = Mock(cooperative=True, _suppress=True, _fast_takeover=False,
-                 _mouse_down=set(), _delivered_mouse=set())
+    from windows_mcp.desktop.control import ControlCoordinator
     api = Mock()
     api.CallNextHookEx.return_value = 0
     monkeypatch.setattr(hooks, "_user32", api)
+    owner = ControlCoordinator()
+    owner.cooperative = True
+    owner._state = "ai"
+    owner._suppress = owner._visual_armed = True
+    owner._queue = Mock()
+    owner.input_ledger = Mock()
+    owner._fail_open = Mock()
+    yield owner
+    owner._fail_open.assert_not_called()
+
+
+@pytest.mark.parametrize("message", [0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20A, 0x20E])
+def test_cooperative_mouse_passthrough(cooperative, message):
+    import ctypes
+    from windows_mcp.desktop import control_hooks as hooks
+    owner = cooperative
     event = hooks._MouseHookData()
     event.flags = 1
-    assert hooks.physical_mouse(owner, 0, 0x201, ctypes.addressof(event)) == 0
-    assert not owner._fast_takeover
+    assert hooks.physical_mouse(owner, 0, message, ctypes.addressof(event)) == 0
+    assert owner.interaction_epoch == 0
     event.flags = 0
-    assert hooks.physical_mouse(owner, 0, 0x201, ctypes.addressof(event)) == 0
-    assert owner._fast_takeover and not owner._suppress
-    owner.input_ledger.block_new.assert_called_once()
+    assert hooks.physical_mouse(owner, 0, message, ctypes.addressof(event)) == 0
+    assert owner._suppress and not owner._fast_takeover
+    assert owner._last_physical_event == 0 and not owner._blocking_hold()
+    assert owner.interaction_epoch == int(message in (0x201, 0x204, 0x207, 0x20A, 0x20E))
+    owner._queue.assert_not_called()
+    owner.input_ledger.block_new.assert_not_called()
+    assert owner.status()["state"] == "ai"
+    token = owner.begin_call("Batch")
+    owner.checkpoint(token)
+    owner.end_call(token)
+
+
+def test_only_physical_escape_preempts(cooperative, monkeypatch):
+    import ctypes
+    import threading
+    from windows_mcp.desktop import control_hooks as hooks
+    from windows_mcp.desktop.control import ControlBlocked
+    from windows_mcp.desktop.control_context import current_request_closed
+    from windows_mcp.desktop.text_finder import EscapeGuard
+    activity = batch.activity
+    request = threading.Event()
+    monkeypatch.setattr(activity, "ENABLED", True)
+    monkeypatch.setattr(activity, "_task", request)
+    monkeypatch.setattr(activity, "_escaped_request", None)
+    marker = current_request_closed.set(request)
+    owner = cooperative
+    event = hooks._KeyHookData()
+
+    def key(code, flags=0, message=0x100):
+        event.vkCode, event.flags = code, flags
+        assert hooks.physical_key(owner, 0, message, ctypes.addressof(event)) == 0
+
+    try:
+        guard = EscapeGuard()
+        guard._user32 = Mock()
+        guard._user32.GetAsyncKeyState.return_value = 0x8001
+        assert not guard.reset()
+        for vk in (0x41, 0x10, 0x11, 0x12, 0x08):
+            key(vk)
+        key(0x1B, flags=0x10)
+        assert not guard.pressed() and owner._suppress and not owner._blocking_hold()
+        owner._queue.assert_not_called()
+        guard.mark_ai_esc()
+        key(0x1B)
+        assert owner._fast_takeover and owner._blocking_hold() and guard.pressed()
+        owner.input_ledger.block_new.assert_called_once()
+        owner._queue.assert_any_call(("hotkey",))
+        with pytest.raises(ControlBlocked):
+            owner.checkpoint(owner._generation)
+        key(0x1B, message=0x101)
+        assert not owner._blocking_hold()
+        assert guard.pressed()
+    finally:
+        current_request_closed.reset(marker)
+
+
+def test_lost_window_returns_continuation_not_foreground(scene, run_batch, monkeypatch):
+    owner = batch.get_controller()
+    owner.cooperative = owner.enabled = True
+    owner.checked_epoch = owner.interaction_epoch = 0
+    scene.fg.return_value = 99
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [{"hwnd": 12}])
+    capture = Mock(return_value=("fresh target", 12, None))
+    monkeypatch.setattr(batch, "capture_window_state_text", capture)
+    result = run_batch(window="book", steps=[{"op": "shortcut", "shortcut": "ctrl+v"}],
+                       screenshot_after=True, stop_on_error=False)
+    assert "[AUTO_RECOVER]" in result and "step=1/1" in result and "fresh target" in result
+    assert "CONTROL_PREEMPTED" not in result
+    capture.assert_called_once_with("book", diff=False, max_nodes=90)
+    scene.desktop.shortcut.assert_not_called()
+
+
+def test_same_window_selection_recheck_no_replay(scene, run_batch):
+    owner = batch.get_controller()
+    owner.cooperative = owner.enabled = True
+    owner._mouse_down, owner._pressed = set(), set()
+    owner.checked_epoch = 0
+    owner.interaction_epoch = 1
+    result = run_batch(steps=[{"op": "paste", "text": "private"}])
+    assert "[AUTO_RECOVER]" in result and "private" not in result
+    assert owner.checked_epoch == 1
+    scene.desktop.shortcut.assert_not_called()
+    batch.uia.SetClipboardText.assert_not_called()
+    result = run_batch(steps=[{"op": "paste", "text": "new"}])
+    assert "paste(len=3" in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")
 
 
 def test_cooperative_idle_release():
@@ -349,3 +443,16 @@ def test_cooperative_idle_release():
     assert not owner._tick_locked(113)
     owner._active_calls = 0
     assert owner._tick_locked(114) and owner._state == "ready"
+
+
+def test_recheck_between_steps_never_clicks_a_new_target(scene, run_batch):
+    owner = batch.get_controller()
+    owner.cooperative = owner.enabled = True
+    owner._pressed, owner._mouse_down = set(), set()
+    owner.checked_epoch = owner.interaction_epoch = 0
+    scene.desktop.shortcut.side_effect = lambda _: setattr(owner, "interaction_epoch", 1)
+    result = run_batch(steps=[{"op": "shortcut", "shortcut": "ctrl+b"},
+                              {"op": "click", "loc": [80, 60]}])
+    assert "[AUTO_RECOVER]" in result and "step=2/2" in result and "1. shortcut" in result
+    scene.desktop.shortcut.assert_called_once_with("ctrl+b")
+    batch._fast_click.assert_not_called()
