@@ -34,11 +34,12 @@ description: >-
     - `recipe: "名称"` + `recipe_vars: {"query": "蓝牙"}`：1 轮跑完；失败自动记 `fail_count` 并强制附带最新 `Diff` 供接管修复。
     - `recipe_action: "list" | "get" | "delete"`：随时查看、检查或删除旧配方。
 - `steps`: 数组，每项含 `op`（或别名 `action`）：
-  - **跨页高杠杆原语（尽量 3 轮内跑完多页面任务）**：
-    - `{"op": "ensure_window", "name": "设置", "launch": true}`（唯一则切入、多窗口歧义直接暂停报告候选、无匹配才启动）
+  - **跨页高杠杆原语（确定性多步请合并进同 1 次 Batch，目标 2~3 轮完成）**：
+    - `{"op": "ensure_window", "name": "设置", "launch": true}`（自动过滤 UWP 幽灵窗口并恢复最小化；多窗口歧义暂停报候选、无匹配才启动）
     - `{"op": "expect", "text": "Windows 规格", "absent": "加载中", "timeout": 3.0}`（只读断言）
     - `{"op": "read", "section": "Windows 规格", "until": "相关", "as": "specs", "scroll_if_missing": true}`（**离开页面前采集中间读数**，UIA 空时自动退回 OCR，结束统一在 `[Collected]` 返回）
     - `{"op": "yield", "reason": "发现多个候选需确认"}`（优雅暂停并附带 `[Collected]` 与最新 `Diff`）
+    - *合并范例*：把 `invoke_text("系统")` → `while_not_text("关于")` → `invoke_text("关于")` → `expect` → `read(as="specs")` → `set_value` 搜索 全部放进 **1 次 Batch**（带 `return_state: true`），无需每翻一页拆一轮。
   - **基础定位与输入**：
     - `{"op": "switch", "name": "设置"}`（自动轮询切前台）
     - `{"op": "click_idx", "index": 12, "rev": 3, "button": "left", "clicks": 1}`（带 `rev` 防索引漂移）

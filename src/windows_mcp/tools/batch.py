@@ -438,8 +438,11 @@ def _run_step(
             cands = [{"hwnd": m["hwnd"], "title": m["title"]} for m in matches[:6]]
             raise _BatchYield(f"ensure_window({name!r}) 匹配到 {len(matches)} 个窗口存在歧义: {cands}")
         if len(matches) == 1:
+            target_hwnd = matches[0]["hwnd"]
             target_title = matches[0]["title"]
             owner.checkpoint_current()
+            if matches[0].get("iconic"):
+                ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
             desktop.app(mode="switch", name=target_title)
             deadline = time.monotonic() + min(1.0, timeout)
             while time.monotonic() < deadline:

@@ -84,8 +84,20 @@ def _get_window_pid(hwnd: int) -> int:
     return int(pid.value)
 
 
+def _is_window_cloaked(hwnd: int) -> bool:
+    """检查窗口是否被 DWM 隐藏/挂起（过滤 UWP/WinUI 的后台 CoreWindow 幽灵壳与非当前虚拟桌面窗口）。"""
+    try:
+        cloaked = ctypes.c_int(0)
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(int(hwnd)), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+        )
+        return res == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
 def find_matching_windows(window: str) -> list[dict[str, Any]]:
-    """查找所有标题包含目标子串（支持 'a|b' 多别名）的可见窗口，用于消歧与 ensure_window。"""
+    """查找所有标题包含目标子串（支持 'a|b' 多别名）的真实可见顶层窗口（自动过滤 DWM cloaked 幽灵窗口）。"""
     user32 = ctypes.windll.user32
     targets = [p.strip().lower() for p in (window or "").split("|") if p.strip()]
     if not targets:
@@ -96,7 +108,7 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
 
     def cb(hwnd, _lp):
         h = int(hwnd)
-        if user32.IsWindowVisible(h):
+        if user32.IsWindowVisible(h) and not _is_window_cloaked(h):
             title = _get_window_title(h)
             if title:
                 tl = title.lower()
