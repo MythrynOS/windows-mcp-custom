@@ -356,22 +356,24 @@ def _match_ocr_lines(
     return matches
 
 
-def _find_in_uia(
+def _iter_uia_matches(
     query: str,
     *,
+    hwnd: int | None = None,
     region: list[int] | None = None,
     exact: bool = False,
     max_nodes: int = 240,
+    max_depth: int = 8,
 ) -> list[dict[str, Any]]:
-    """在前台窗口 UIA 树中快速搜索匹配名称的控件（有界深度与节点数防卡顿）。"""
+    """在指定或前台窗口 UIA 树中快速搜索匹配名称的控件（内部保留 ctrl 引用供原生 Pattern 直调）。"""
     target = _normalize_text(query)
     if not target:
         return []
-    fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
-    if not fg_hwnd:
+    target_hwnd = int(hwnd) if hwnd else int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    if not target_hwnd:
         return []
     try:
-        root = uia.ControlFromHandle(fg_hwnd)
+        root = uia.ControlFromHandle(target_hwnd)
     except Exception:
         return []
 
@@ -407,9 +409,11 @@ def _find_in_uia(
                                     "rect": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
                                     "source": "uia",
                                     "exact": norm == target,
+                                    "ctrl": ctrl,
+                                    "control_type": (ctrl.ControlTypeName or "").replace("Control", ""),
                                 }
                             )
-            if depth < 8:
+            if depth < max_depth:
                 children = ctrl.GetChildren()
                 for child in reversed(children[:60]):
                     stack.append((child, depth + 1))
@@ -417,6 +421,157 @@ def _find_in_uia(
             continue
     matches.sort(key=lambda m: (0 if m["exact"] else 1, m["y"], m["x"]))
     return matches
+
+
+def _find_in_uia(
+    query: str,
+    *,
+    hwnd: int | None = None,
+    region: list[int] | None = None,
+    exact: bool = False,
+    max_nodes: int = 240,
+) -> list[dict[str, Any]]:
+    """在前台或指定窗口 UIA 树中快速搜索匹配名称的控件（不对外暴露 COM 控件引用）。"""
+    raw = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
+    return [
+        {k: v for k, v in item.items() if k not in ("ctrl", "control_type")}
+        for item in raw
+    ]
+
+
+def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> bool:
+    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回 True，不支持返回 False。"""
+    act = (action or "").strip().lower()
+    try:
+        if act == "invoke":
+            pat = ctrl.GetInvokePattern()
+            if pat is None:
+                return False
+            pat.Invoke()
+            return True
+        if act == "expand":
+            pat = ctrl.GetExpandCollapsePattern()
+            if pat is None:
+                return False
+            pat.Expand()
+            return True
+        if act == "collapse":
+            pat = ctrl.GetExpandCollapsePattern()
+            if pat is None:
+                return False
+            pat.Collapse()
+            return True
+        if act == "toggle":
+            pat = ctrl.GetTogglePattern()
+            if pat is None:
+                return False
+            pat.Toggle()
+            return True
+        if act == "set_value":
+            pat = ctrl.GetValuePattern()
+            if pat is None:
+                return False
+            pat.SetValue("" if value is None else str(value))
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def uia_action_by_text(
+    query: str,
+    *,
+    action: str = "invoke",
+    value: str | None = None,
+    hwnd: int | None = None,
+    region: list[int] | None = None,
+    exact: bool = False,
+    index: int = 0,
+    max_nodes: int = 260,
+) -> dict[str, Any] | None:
+    """按名称查找控件并优先执行原生 UIA Pattern 动作（invoke/expand/collapse/toggle/set_value）。
+
+    返回命中并执行成功的控件摘要字典；找不到或控件不支持对应 Pattern 时返回 None，
+    便于上层无缝回落 click_text / paste。
+    """
+    escape_guard.check()
+    matches = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
+    if not matches:
+        return None
+
+    # 优先从目标 index 开始尝试，若仅匹配到外层 Text 也可尝试向上 1~2 层父节点
+    ordered: list[dict[str, Any]] = []
+    chosen_i = index if (-len(matches) <= index < len(matches)) else 0
+    if chosen_i < 0:
+        chosen_i += len(matches)
+    ordered.append(matches[chosen_i])
+    for i, item in enumerate(matches):
+        if i != chosen_i:
+            ordered.append(item)
+
+    for item in ordered[:5]:
+        escape_guard.check()
+        ctrl = item.get("ctrl")
+        if ctrl is None:
+            continue
+        cur = ctrl
+        for _ in range(3):
+            if _invoke_uia_pattern(cur, action, value=value):
+                return {
+                    "ok": True,
+                    "name": item["text"],
+                    "x": item["x"],
+                    "y": item["y"],
+                    "rect": item["rect"],
+                    "source": f"uia_{action}",
+                    "control_type": item.get("control_type", ""),
+                }
+            try:
+                cur = cur.GetParentControl()
+            except Exception:
+                break
+            if cur is None:
+                break
+    return None
+
+
+def uia_action_by_point(
+    x: int,
+    y: int,
+    *,
+    action: str = "invoke",
+    value: str | None = None,
+) -> dict[str, Any] | None:
+    """从指定屏幕坐标拾取 UIA 控件并尝试执行原生 Pattern 动作（最多向上探 2 层父节点）。"""
+    escape_guard.check()
+    try:
+        ctrl = uia.ControlFromPoint(int(x), int(y))
+    except Exception:
+        return None
+    cur = ctrl
+    for _ in range(3):
+        if cur is None:
+            break
+        if _invoke_uia_pattern(cur, action, value=value):
+            try:
+                name = (cur.Name or "").strip()
+                ctype = (cur.ControlTypeName or "").replace("Control", "")
+            except Exception:
+                name = ""
+                ctype = ""
+            return {
+                "ok": True,
+                "name": name,
+                "x": int(x),
+                "y": int(y),
+                "source": f"uia_{action}",
+                "control_type": ctype,
+            }
+        try:
+            cur = cur.GetParentControl()
+        except Exception:
+            break
+    return None
 
 
 def _find_in_ocr(
@@ -439,6 +594,7 @@ def _find_in_ocr(
 def find_text(
     query: str,
     *,
+    hwnd: int | None = None,
     region: list[int] | None = None,
     mode: str = "auto",
     exact: bool = False,
@@ -459,7 +615,7 @@ def find_text(
         escape_guard.check()
         hits: list[dict[str, Any]] = []
         if m in ("auto", "uia"):
-            hits = _find_in_uia(query, region=region, exact=exact)
+            hits = _find_in_uia(query, hwnd=hwnd, region=region, exact=exact)
         if not hits and m in ("auto", "ocr"):
             hits = _find_in_ocr(query, region=region, exact=exact)
         if hits:

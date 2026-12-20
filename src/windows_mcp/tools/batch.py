@@ -2,7 +2,13 @@
 
 设计原则（个人私有增强模块，尽量零侵入上游代码）：
 - 单次调用可顺序执行最多 100 步：
-  click / click_text / wait_text / drag / move / type / paste / shortcut / scroll / wait / switch。
+  基础动作：click / click_text / wait_text / click_idx / drag / move / type / paste / shortcut / scroll / wait / switch
+  UIA 原生直调：invoke_text / expand_text / set_value（优先 1ms Pattern 直调，失败自动回落 click_text / paste）
+  轻量流程控制：if_text / while_not_text（有界嵌套深度 2，循环上限 20，全程受 Esc 急停保护）
+- 传入 `window`（如 `"设置"` 或 `"微信|Weixin"`）时：
+  若未显式传 `expect_window` 则默认用 `window` 防误点；
+  若 `screenshot_after=True` 且未传 `region`，自动锁定目标窗口及同进程可见弹窗/菜单矩形；
+  单步文字定位也优先在该窗口 UIA 子树和矩形内查找，更快更稳。
 - `click_text` 与 `wait_text` 采用“UIA 控件名优先 + Windows 自带离线中文 OCR 兜底”，
   抗窗口移动/缩放/弹窗改标题，大幅砍掉“截图→肉眼猜坐标→再点”的 LLM 往返。
 - 全流程内置零开销物理 `Esc` 急停（GetAsyncKeyState）：执行途中按下 Esc 立即松开按键并中止，
@@ -35,7 +41,13 @@ from windows_mcp import uia
 from windows_mcp.desktop import control_overlay
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
-from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard, find_text
+from windows_mcp.desktop.text_finder import (
+    EscapeAbortedError,
+    escape_guard,
+    find_text,
+    uia_action_by_point,
+    uia_action_by_text,
+)
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.desktop.utils import as_int_list as _as_int_list
 from windows_mcp.infrastructure import with_analytics
@@ -44,22 +56,35 @@ from windows_mcp.tools._snapshot_helpers import (
     _image_origin,
     capture_desktop_state,
 )
+from windows_mcp.tools.window_state import (
+    get_cached_element,
+    get_window_capture_region,
+    resolve_window_hwnd,
+)
 
 logger = logging.getLogger(__name__)
 
 _MAX_BATCH_STEPS = 100
+_MAX_NESTED_STEPS = 30
+_MAX_CONTROL_DEPTH = 2
+_MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.04
 _MAX_WAIT_SECONDS = 10.0
 # Antigravity 宿主对超过约 10 KB 的 MCP 图片会自动落盘 offload，导致模型必须多跑一轮 read_file
 _DEFAULT_INLINE_MAX_BYTES = 9200
 
 
-def _parse_steps(value: list[dict[str, Any]] | str) -> list[dict[str, Any]]:
+def _parse_steps(
+    value: list[dict[str, Any]] | str,
+    *,
+    allow_empty: bool = False,
+    max_steps: int = _MAX_BATCH_STEPS,
+) -> list[dict[str, Any]]:
     parsed = json.loads(value) if isinstance(value, str) else value
-    if not isinstance(parsed, list) or not parsed:
+    if not isinstance(parsed, list) or (not allow_empty and not parsed):
         raise ValueError("steps 必须是非空数组，每项为包含 'op'（或别名 'action'）的对象。")
-    if len(parsed) > _MAX_BATCH_STEPS:
-        raise ValueError(f"steps 数量不能超过 {_MAX_BATCH_STEPS} 步，当前为 {len(parsed)} 步。")
+    if len(parsed) > max_steps:
+        raise ValueError(f"steps 数量不能超过 {max_steps} 步，当前为 {len(parsed)} 步。")
     normalized: list[dict[str, Any]] = []
     for idx, step in enumerate(parsed):
         if not isinstance(step, dict):
@@ -280,7 +305,57 @@ def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float
     return f"drag({from_loc}->{end_loc})"
 
 
-def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
+def _resolve_step_scope(
+    step: dict[str, Any], ctx_cfg: dict[str, Any]
+) -> tuple[str | None, int | None, list[int] | None]:
+    """解析当前步骤生效的窗口名、HWND 与查找区域（步内字段优先于 Batch 级默认值）。"""
+    step_window_raw = step.get("window")
+    eff_window = str(step_window_raw).strip() if step_window_raw is not None and str(step_window_raw).strip() else ctx_cfg.get("default_window")
+    region_raw = step.get("region")
+    eff_region = _as_region(region_raw) if region_raw is not None else ctx_cfg.get("default_region")
+    eff_hwnd: int | None = None
+    if eff_window:
+        try:
+            eff_hwnd, _, _ = resolve_window_hwnd(eff_window)
+            if region_raw is None and eff_region is None:
+                eff_region = get_window_capture_region(eff_window)
+        except Exception:
+            eff_hwnd = None
+    return eff_window, eff_hwnd, eff_region
+
+
+def _run_nested_steps(
+    desktop: Any,
+    owner: Any,
+    steps: list[dict[str, Any]],
+    ctx_cfg: dict[str, Any],
+    depth: int,
+    label: str,
+) -> list[str]:
+    """执行 if_text / while_not_text 内部的子步骤，全程受 Esc 急停与 expect_window 约束。"""
+    results: list[str] = []
+    expect_window = ctx_cfg.get("expect_window")
+    for s_idx, sub in enumerate(steps, start=1):
+        escape_guard.check()
+        owner.checkpoint_current()
+        if sub["op"] != "switch":
+            err = _check_expect_window(expect_window, s_idx)
+            if err:
+                raise RuntimeError(f"{label}: {err}")
+        summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
+        results.append(summary)
+    return results
+
+
+def _run_step(
+    desktop: Any,
+    owner: Any,
+    step: dict[str, Any],
+    *,
+    ctx_cfg: dict[str, Any] | None = None,
+    depth: int = 0,
+) -> str:
+    cfg = ctx_cfg or {}
     op = step["op"]
     wait_after = _parse_wait(step.get("wait_after"), _DEFAULT_WAIT_AFTER)
     escape_guard.check()
@@ -288,6 +363,28 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
     if op == "click":
         res = _fast_click(desktop, owner, step, wait_after)
         return res
+
+    if op == "click_idx":
+        raw_idx = step.get("index")
+        if raw_idx is None or isinstance(raw_idx, bool):
+            raise ValueError("click_idx 操作缺少整数 'index' 字段。")
+        idx = int(raw_idx)
+        optional = _as_bool(step.get("optional", False), "optional")
+        eff_window, _, _ = _resolve_step_scope(step, cfg)
+        el = get_cached_element(idx, window=eff_window)
+        if not el:
+            if optional:
+                return f"click_idx(#{idx}): skipped(not cached)"
+            raise RuntimeError(f"未找到缓存控件 [#{idx}]，请先调用 WindowState。")
+        dx = int(step.get("dx", 0))
+        dy = int(step.get("dy", 0))
+        click_step = {
+            "loc": [int(el["x"]) + dx, int(el["y"]) + dy],
+            "button": step.get("button", "left"),
+            "clicks": step.get("clicks", 1),
+        }
+        _fast_click(desktop, owner, click_step, wait_after)
+        return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy})"
 
     if op == "click_text":
         query = str(step.get("text", "")).strip()
@@ -298,9 +395,16 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         index = int(step.get("index", 0))
         timeout = _parse_wait(step.get("timeout"), 2.0)
         optional = _as_bool(step.get("optional", False), "optional")
-        region_raw = step.get("region")
-        region = _as_region(region_raw) if region_raw is not None else None
-        hit = find_text(query, region=region, mode=mode, exact=exact, index=index, timeout=timeout)
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        hit = find_text(
+            query,
+            hwnd=eff_hwnd,
+            region=eff_region,
+            mode=mode,
+            exact=exact,
+            index=index,
+            timeout=timeout,
+        )
         if not hit:
             if optional:
                 return f"click_text({query!r}): skipped(not found)"
@@ -315,6 +419,270 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         _fast_click(desktop, owner, click_step, wait_after)
         return f"click_text({query!r}@{hit['x']+dx},{hit['y']+dy},{hit['source']})"
 
+    if op == "invoke_text":
+        query = str(step.get("text", "")).strip()
+        if not query:
+            raise ValueError("invoke_text 操作缺少 'text' 字段。")
+        exact = _as_bool(step.get("exact", False), "exact")
+        index = int(step.get("index", 0))
+        fallback_click = _as_bool(step.get("fallback_click", True), "fallback_click")
+        optional = _as_bool(step.get("optional", False), "optional")
+        mode = str(step.get("mode", "auto"))
+        timeout = _parse_wait(step.get("timeout"), 1.5 if fallback_click else 0.0)
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        hit = uia_action_by_text(
+            query, action="invoke", hwnd=eff_hwnd, region=eff_region, exact=exact, index=index
+        )
+        if hit:
+            owner.record_step_current()
+            if wait_after > 0:
+                _sleep_interruptible(wait_after)
+            return f"invoke_text({query!r},uia_invoke)"
+        if fallback_click:
+            fhit = find_text(
+                query,
+                hwnd=eff_hwnd,
+                region=eff_region,
+                mode=mode,
+                exact=exact,
+                index=index,
+                timeout=timeout,
+            )
+            if fhit:
+                dx = int(step.get("dx", 0))
+                dy = int(step.get("dy", 0))
+                _fast_click(
+                    desktop,
+                    owner,
+                    {
+                        "loc": [fhit["x"] + dx, fhit["y"] + dy],
+                        "button": step.get("button", "left"),
+                        "clicks": step.get("clicks", 1),
+                    },
+                    wait_after,
+                )
+                return f"invoke_text({query!r}->click@{fhit['x']+dx},{fhit['y']+dy},{fhit['source']})"
+        if optional:
+            return f"invoke_text({query!r}): skipped(not found)"
+        raise RuntimeError(f"invoke_text 未命中控件 {query!r}。")
+
+    if op == "expand_text":
+        query = str(step.get("text", "")).strip()
+        if not query:
+            raise ValueError("expand_text 操作缺少 'text' 字段。")
+        collapse_flag = _as_bool(step.get("collapse", False), "collapse")
+        state = str(step.get("state", "collapse" if collapse_flag else "expand")).strip().lower()
+        if state not in ("expand", "collapse"):
+            raise ValueError(f"expand_text 的 state 仅支持 'expand'/'collapse'，收到 {state!r}")
+        exact = _as_bool(step.get("exact", False), "exact")
+        index = int(step.get("index", 0))
+        fallback_click = _as_bool(step.get("fallback_click", True), "fallback_click")
+        optional = _as_bool(step.get("optional", False), "optional")
+        mode = str(step.get("mode", "auto"))
+        timeout = _parse_wait(step.get("timeout"), 1.5 if fallback_click else 0.0)
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        hit = uia_action_by_text(
+            query, action=state, hwnd=eff_hwnd, region=eff_region, exact=exact, index=index
+        )
+        if hit:
+            owner.record_step_current()
+            if wait_after > 0:
+                _sleep_interruptible(wait_after)
+            return f"expand_text({query!r},uia_{state})"
+        if fallback_click:
+            fhit = find_text(
+                query,
+                hwnd=eff_hwnd,
+                region=eff_region,
+                mode=mode,
+                exact=exact,
+                index=index,
+                timeout=timeout,
+            )
+            if fhit:
+                _fast_click(
+                    desktop, owner, {"loc": [fhit["x"], fhit["y"]], "button": "left", "clicks": 1}, wait_after
+                )
+                return f"expand_text({query!r}->click@{fhit['x']},{fhit['y']},{fhit['source']})"
+        if optional:
+            return f"expand_text({query!r}): skipped(not found)"
+        raise RuntimeError(f"expand_text 未命中控件 {query!r}。")
+
+    if op == "set_value":
+        if "value" not in step:
+            raise ValueError("set_value 操作缺少 'value' 字段。")
+        val = "" if step["value"] is None else str(step["value"])
+        fallback_paste = _as_bool(step.get("fallback_paste", True), "fallback_paste")
+        press_enter = _as_bool(step.get("press_enter", False), "press_enter")
+        clear_on_paste = _as_bool(step.get("clear", True), "clear")
+        exact = _as_bool(step.get("exact", False), "exact")
+        optional = _as_bool(step.get("optional", False), "optional")
+        mode = str(step.get("mode", "auto"))
+        timeout = _parse_wait(step.get("timeout"), 1.5 if fallback_paste else 0.0)
+        eff_window, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+
+        # 定位方式 1：按 WindowState 缓存的 [#index]
+        raw_idx = step.get("index")
+        target_text = str(step.get("target") or step.get("name") or step.get("text") or "").strip()
+        loc_raw = step.get("loc")
+
+        if raw_idx is not None and not isinstance(raw_idx, bool) and not target_text:
+            idx = int(raw_idx)
+            el = get_cached_element(idx, window=eff_window)
+            if not el:
+                if optional:
+                    return f"set_value(#{idx}): skipped(not cached)"
+                raise RuntimeError(f"未找到缓存控件 [#{idx}]，请先调用 WindowState。")
+            pt_x, pt_y = int(el["x"]), int(el["y"])
+            hit = uia_action_by_point(pt_x, pt_y, action="set_value", value=val)
+            if hit:
+                if press_enter:
+                    desktop.shortcut("enter")
+                owner.record_step_current()
+                if wait_after > 0:
+                    _sleep_interruptible(wait_after)
+                return f"set_value(#{idx},uia,len={len(val)}{',enter' if press_enter else ''})"
+            if fallback_paste:
+                _paste_text(
+                    desktop,
+                    owner,
+                    {"loc": [pt_x, pt_y], "text": val, "clear": clear_on_paste, "press_enter": press_enter},
+                    wait_after,
+                )
+                return f"set_value(#{idx}->paste,len={len(val)}{',enter' if press_enter else ''})"
+            if optional:
+                return f"set_value(#{idx}): skipped(no ValuePattern)"
+            raise RuntimeError(f"控件 [#{idx}] 不支持 ValuePattern。")
+
+        # 定位方式 2：按文字名称
+        if target_text:
+            text_idx = int(step.get("match_index", step.get("index", 0)))
+            hit = uia_action_by_text(
+                target_text,
+                action="set_value",
+                value=val,
+                hwnd=eff_hwnd,
+                region=eff_region,
+                exact=exact,
+                index=text_idx,
+            )
+            if hit:
+                if press_enter:
+                    desktop.shortcut("enter")
+                owner.record_step_current()
+                if wait_after > 0:
+                    _sleep_interruptible(wait_after)
+                return f"set_value({target_text!r},uia,len={len(val)}{',enter' if press_enter else ''})"
+            if fallback_paste:
+                fhit = find_text(
+                    target_text,
+                    hwnd=eff_hwnd,
+                    region=eff_region,
+                    mode=mode,
+                    exact=exact,
+                    index=text_idx,
+                    timeout=timeout,
+                )
+                if fhit:
+                    _paste_text(
+                        desktop,
+                        owner,
+                        {
+                            "loc": [fhit["x"], fhit["y"]],
+                            "text": val,
+                            "clear": clear_on_paste,
+                            "press_enter": press_enter,
+                        },
+                        wait_after,
+                    )
+                    return f"set_value({target_text!r}->paste@{fhit['x']},{fhit['y']},len={len(val)}{',enter' if press_enter else ''})"
+            if optional:
+                return f"set_value({target_text!r}): skipped(not found)"
+            raise RuntimeError(f"set_value 未找到可写控件 {target_text!r}。")
+
+        # 定位方式 3：按坐标 loc
+        if loc_raw is not None:
+            px, py = _parse_point(loc_raw, "loc")
+            hit = uia_action_by_point(px, py, action="set_value", value=val)
+            if hit:
+                if press_enter:
+                    desktop.shortcut("enter")
+                owner.record_step_current()
+                if wait_after > 0:
+                    _sleep_interruptible(wait_after)
+                return f"set_value(({px},{py}),uia,len={len(val)}{',enter' if press_enter else ''})"
+            if fallback_paste:
+                _paste_text(
+                    desktop,
+                    owner,
+                    {"loc": [px, py], "text": val, "clear": clear_on_paste, "press_enter": press_enter},
+                    wait_after,
+                )
+                return f"set_value(({px},{py})->paste,len={len(val)}{',enter' if press_enter else ''})"
+            if optional:
+                return f"set_value(({px},{py})): skipped(no ValuePattern)"
+            raise RuntimeError(f"坐标 ({px},{py}) 控件不支持 ValuePattern。")
+
+        raise ValueError("set_value 必须提供 'index'、'target'/'name'/'text' 或 'loc' 之一。")
+
+    if op == "if_text":
+        if depth >= _MAX_CONTROL_DEPTH:
+            raise ValueError(f"流程控制嵌套深度超过上限 {_MAX_CONTROL_DEPTH}。")
+        query = str(step.get("text", "")).strip()
+        if not query:
+            raise ValueError("if_text 操作缺少 'text' 字段。")
+        mode = str(step.get("mode", "auto"))
+        exact = _as_bool(step.get("exact", False), "exact")
+        timeout = _parse_wait(step.get("timeout"), 0.0)
+        then_raw = step.get("then", [])
+        else_raw = step.get("else", [])
+        then_steps = _parse_steps(then_raw, allow_empty=True, max_steps=_MAX_NESTED_STEPS) if then_raw else []
+        else_steps = _parse_steps(else_raw, allow_empty=True, max_steps=_MAX_NESTED_STEPS) if else_raw else []
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=timeout)
+        branch_name = "then" if hit else "else"
+        chosen = then_steps if hit else else_steps
+        sub_logs = _run_nested_steps(desktop, owner, chosen, cfg, depth, f"if_text({branch_name})")
+        if not sub_logs:
+            return f"if_text({query!r}->{branch_name}: empty)"
+        return f"if_text({query!r}->{branch_name}[{'; '.join(sub_logs)}])"
+
+    if op == "while_not_text":
+        if depth >= _MAX_CONTROL_DEPTH:
+            raise ValueError(f"流程控制嵌套深度超过上限 {_MAX_CONTROL_DEPTH}。")
+        query = str(step.get("text", "")).strip()
+        if not query:
+            raise ValueError("while_not_text 操作缺少 'text' 字段。")
+        body_raw = step.get("steps")
+        body_steps = _parse_steps(body_raw, allow_empty=False, max_steps=_MAX_NESTED_STEPS)
+        max_iters = int(step.get("max_iters", 8))
+        if max_iters < 1 or max_iters > _MAX_WHILE_ITERS:
+            raise ValueError(f"while_not_text 的 max_iters 必须在 1~{_MAX_WHILE_ITERS} 之间。")
+        mode = str(step.get("mode", "auto"))
+        exact = _as_bool(step.get("exact", False), "exact")
+        check_first = _as_bool(step.get("check_first", True), "check_first")
+        optional = _as_bool(step.get("optional", False), "optional")
+        wait_between = _parse_wait(step.get("wait_between"), 0.08)
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+
+        for i in range(1, max_iters + 1):
+            escape_guard.check()
+            if check_first or i > 1:
+                hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=0.0)
+                if hit:
+                    return f"while_not_text({query!r}: found@{hit['x']},{hit['y']} after {i-1} iters)"
+            _run_nested_steps(desktop, owner, body_steps, cfg, depth, f"while_not_text#{i}")
+            if wait_between > 0:
+                _sleep_interruptible(wait_between)
+
+        # 循环结束后再复检一次，避免最后一步恰好把目标翻出来却误报超时
+        hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=0.0)
+        if hit:
+            return f"while_not_text({query!r}: found@{hit['x']},{hit['y']} after {max_iters} iters)"
+        if optional:
+            return f"while_not_text({query!r}): not found after {max_iters} iters (optional)"
+        raise RuntimeError(f"while_not_text({query!r}) 达最大轮数 {max_iters} 仍未出现。")
+
     if op == "wait_text":
         query = str(step.get("text", "")).strip()
         if not query:
@@ -323,9 +691,8 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         exact = _as_bool(step.get("exact", False), "exact")
         timeout = _parse_wait(step.get("timeout"), 3.0)
         optional = _as_bool(step.get("optional", False), "optional")
-        region_raw = step.get("region")
-        region = _as_region(region_raw) if region_raw is not None else None
-        hit = find_text(query, region=region, mode=mode, exact=exact, timeout=timeout)
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        hit = find_text(query, hwnd=eff_hwnd, region=eff_region, mode=mode, exact=exact, timeout=timeout)
         if not hit:
             if optional:
                 return f"wait_text({query!r}): skipped(timeout)"
@@ -418,7 +785,8 @@ def _run_step(desktop: Any, owner: Any, step: dict[str, Any]) -> str:
         return f"switch({name})"
 
     raise ValueError(
-        f"不支持的操作类型 op={op!r}，可选: click/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch。"
+        f"不支持的操作类型 op={op!r}，可选: click/click_idx/click_text/wait_text/invoke_text/expand_text/"
+        "set_value/if_text/while_not_text/drag/move/type/paste/shortcut/scroll/wait/switch。"
     )
 
 
@@ -487,11 +855,11 @@ def _encode_image_bytes(
                 best_rgb = rgb
                 best_data = data
                 found = False
-                for ratio in (0.78, 0.62, 0.50, 0.40, 0.32, 0.25):
-                    new_w = max(220, round(cur_w * ratio))
+                for ratio in (0.78, 0.62, 0.50, 0.40, 0.32, 0.25, 0.20, 0.16):
+                    new_w = max(160, round(cur_w * ratio))
                     new_h = max(1, round(rgb.size[1] * (new_w / rgb.size[0])))
                     resized = rgb.resize((new_w, new_h), PILImage.Resampling.LANCZOS)
-                    for try_q in (48, 38, 30):
+                    for try_q in (48, 38, 30, 24):
                         cand = _encode_jpeg_with_target(resized, try_q)
                         best_rgb = resized
                         best_data = cand
@@ -515,11 +883,13 @@ def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
-            "单次 MCP 调用按顺序执行多步桌面操作（click/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch；"
-            "`op` 兼容别名 `action`）。"
-            "`click_text` 与 `wait_text` 支持 UIA 优先 + Windows 离线中文 OCR 兜底，可带 `region`/`mode`/`index`/`timeout`/`optional`。"
+            "单次 MCP 调用按顺序执行多步桌面操作（`op` 兼容别名 `action`）："
+            "基础 click/click_idx/click_text/wait_text/drag/move/type/paste/shortcut/scroll/wait/switch；"
+            "UIA 原生直调 invoke_text/expand_text/set_value（优先 1ms Pattern 直调，不支持自动回落 click_text/paste）；"
+            "有界流程控制 if_text/while_not_text（嵌套<=2，循环<=20，全程受物理 Esc 急停）。"
+            "传 `window`（如 `'设置'` 或 `'微信|Weixin'`）可自动绑定窗口及弹窗矩形截图、默认失焦中止并缩小定位范围。"
+            "`click_idx` 与 `set_value(index=...)` 可直接消费 `WindowState` 返回的 `[#idx]`。"
             "执行途中用户按下物理 Esc 会立即急停并返回 `[ESC_ABORT]`，收到后应立刻停止并告知用户，不要自动重试。"
-            "强烈建议传入 `expect_window`（支持字符串、`'微信|Weixin'` 或数组），失焦立即中止防误点。"
             "输入中文到自绘控件优先用 `op:'paste'`（自动恢复原剪贴板）。"
             "设 `screenshot_after=True` 可带回自适应 <=9.2KB 内联图，无需再调 `read_file`。"
         ),
@@ -535,6 +905,7 @@ def register(mcp, *, get_desktop, get_analytics):
     def batch_tool(
         steps: list[dict[str, Any]] | str,
         expect_window: str | list[str] | None = None,
+        window: str | None = None,
         stop_on_error: bool | str = True,
         screenshot_after: bool | str = False,
         region: list[int] | str | None = None,
@@ -551,6 +922,13 @@ def register(mcp, *, get_desktop, get_analytics):
         want_shot = _as_bool(screenshot_after, "screenshot_after")
         parsed_region = _as_region(region) if region is not None else None
         parsed_display = _as_int_list(display, "display") if display is not None else None
+        win_bind = window.strip() if isinstance(window, str) and window.strip() else None
+        eff_expect_window = expect_window if expect_window is not None else win_bind
+        ctx_cfg = {
+            "expect_window": eff_expect_window,
+            "default_window": win_bind,
+            "default_region": parsed_region,
+        }
 
         desktop = get_desktop()
         owner = get_controller()
@@ -571,12 +949,12 @@ def register(mcp, *, get_desktop, get_analytics):
                 break
             owner.checkpoint_current()
             if step["op"] != "switch":
-                err = _check_expect_window(expect_window, idx)
+                err = _check_expect_window(eff_expect_window, idx)
                 if err:
                     aborted_reason = err
                     break
             try:
-                summary = _run_step(desktop, owner, step)
+                summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 done_summaries.append(f"{idx}. {summary}")
             except EscapeAbortedError as exc:
                 done_summaries.append(f"{idx}. ABORTED(esc)")
@@ -603,6 +981,11 @@ def register(mcp, *, get_desktop, get_analytics):
         if not want_shot and not save_path:
             return report
 
+        # 若未显式传 region 但绑定了 window，自动抓取该窗口及同进程可见弹窗/菜单的合并矩形
+        shot_region = parsed_region
+        if shot_region is None and win_bind:
+            shot_region = get_window_capture_region(win_bind)
+
         try:
             capture_result = capture_desktop_state(
                 desktop,
@@ -613,7 +996,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 width_reference_line=None,
                 height_reference_line=None,
                 display=parsed_display,
-                region=parsed_region,
+                region=shot_region,
                 tool_name="Batch tool",
             )
             saved_path = None

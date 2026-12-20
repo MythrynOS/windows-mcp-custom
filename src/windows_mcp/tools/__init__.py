@@ -15,6 +15,7 @@ from windows_mcp.tools import (
     scrape,
     shell,
     snapshot,
+    window_state,
 )
 
 _MODULES = [
@@ -32,6 +33,7 @@ _MODULES = [
     notification,
     registry,
     batch,
+    window_state,
 ]
 
 
