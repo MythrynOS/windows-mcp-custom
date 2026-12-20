@@ -46,6 +46,10 @@ Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](
 
 确认标题和句柄正确后再操作。控件树为空时可以请求截图。坐标按物理屏幕像素计算。示例和参数见[操作参考](custom/skill/windows-desktop-fast/SKILL.md)。
 
+## 拖拽限制
+
+开始菜单磁贴、任务栏固定按钮等 Windows XAML 外壳控件可能忽略模拟拖拽。请先检查结果，避免在未生效时反复尝试。
+
 ## 权限和隐私
 
 - 默认使用当前客户端权限。若普通客户端遇到管理员窗口，可能看到 `[UIPI]`。确有需要时可以[单独生成管理员配置](custom/README.md#管理员模式)。系统授权由本人确认。
@@ -58,3 +62,5 @@ Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](
 [Download the latest Windows-MCP Custom ZIP](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip). This independent edition by **hufeiy** builds on **Jeomon George’s [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)** under the [MIT license](LICENSE.md). It adds window-scoped state, batched desktop actions, local OCR and configuration export.
 
 Extract the archive to a stable path on Windows. Install uv and PowerShell 7, run `Install.cmd`, then merge the matching snippet from the generated folder into your local stdio client. Check that `tools/list` includes `WindowState` and `Batch`. Only connect trusted clients. Desktop input has real effects and screenshots may be sent to your model. Elevation is optional and requires local approval.
+
+Drag is not supported on XAML shell surfaces such as Start menu tiles and pinned taskbar buttons. Check the result before continuing.
