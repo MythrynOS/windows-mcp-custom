@@ -2,7 +2,7 @@
 
 ## 1.0.0 · 首个独立发行版
 
-[首版下载](https://github.com/hufeiy/windows-mcp-custom/releases/download/custom-v1.0.0/Windows-MCP-Custom.zip) · [最新发行版](https://github.com/hufeiy/windows-mcp-custom/releases/latest)
+[首版下载](https://github.com/MythrynOS/windows-mcp-custom/releases/download/custom-v1.0.0/Windows-MCP-Custom.zip) · [最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)
 
 - 基于 CursorTouch/Windows-MCP 的 0.9.1 代码线，保留原作者署名和 MIT 许可。
 - 新增 WindowState 与 Batch。支持增量状态、控件编号、窗口匹配、UIA 和系统 OCR、局部截图、步骤配方、焦点校验及 Esc 急停。

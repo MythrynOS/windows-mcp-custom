@@ -1,8 +1,8 @@
 # Windows-MCP Custom
 
-**[下载最新版 Windows-MCP-Custom.zip](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip)**　·　[校验值](https://github.com/hufeiy/windows-mcp-custom/releases/latest)　·　[版本记录](https://github.com/hufeiy/windows-mcp-custom/releases)　·　[AI 安装说明](AGENTS.md)　·　[English](#english)
+**[下载最新版 Windows-MCP-Custom.zip](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip)**　·　[校验值](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)　·　[版本记录](https://github.com/MythrynOS/windows-mcp-custom/releases)　·　[AI 安装说明](AGENTS.md)　·　[English](#english)
 
-Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@hufeiy](https://github.com/hufeiy) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
+Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
 ### 适合什么任务
 
@@ -59,7 +59,7 @@ Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](
 
 ## English
 
-[Download the latest Windows-MCP Custom ZIP](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip). This independent edition by **hufeiy** builds on **Jeomon George’s [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)** under the [MIT license](LICENSE.md). It adds window-scoped state, batched desktop actions, local OCR and configuration export.
+[Download the latest Windows-MCP Custom ZIP](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip). This independent edition by **MythrynOS** builds on **Jeomon George’s [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)** under the [MIT license](LICENSE.md). It adds window-scoped state, batched desktop actions, local OCR and configuration export.
 
 Extract the archive to a stable path on Windows. Install uv and PowerShell 7, run `Install.cmd`, then merge the matching snippet from the generated folder into your local stdio client. Check that `tools/list` includes `WindowState` and `Batch`. Only connect trusted clients. Desktop input has real effects and screenshots may be sent to your model. Elevation is optional and requires local approval.
 

@@ -3,13 +3,13 @@
   "name": "Windows-MCP Custom",
   "version": "0.9.1",
   "description": "Independent Windows-MCP derivative with Batch and WindowState.",
-  "long_description": "Windows-MCP Custom by hufeiy, based on Windows-MCP by Jeomon George (CursorTouch). See NOTICE.md and LICENSE.md.",
+  "long_description": "Windows-MCP Custom by MythrynOS, based on Windows-MCP by Jeomon George (CursorTouch). See NOTICE.md and LICENSE.md.",
   "author": {
-    "name": "hufeiy (custom edition), Jeomon George (upstream)",
-    "url": "https://github.com/hufeiy/windows-mcp-custom"
+    "name": "MythrynOS (custom edition), Jeomon George (upstream)",
+    "url": "https://github.com/MythrynOS/windows-mcp-custom"
   },
-  "homepage": "https://github.com/hufeiy/windows-mcp-custom",
-  "documentation": "https://github.com/hufeiy/windows-mcp-custom/blob/custom/README.md",
+  "homepage": "https://github.com/MythrynOS/windows-mcp-custom",
+  "documentation": "https://github.com/MythrynOS/windows-mcp-custom/blob/custom/README.md",
   "icon": "assets/logo.png",
   "screenshots": [
     "assets/screenshots/screenshot_1.png",

@@ -1,4 +1,4 @@
-For this independent edition, target the custom branch of hufeiy/windows-mcp-custom. The following upstream guidance is provided for reference.
+For this independent edition, target the custom branch of MythrynOS/windows-mcp-custom. The following upstream guidance is provided for reference.
 
 # Contributing to Windows-MCP
 

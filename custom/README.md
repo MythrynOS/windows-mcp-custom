@@ -1,4 +1,4 @@
-[Windows-MCP Custom · 最新安装包 / Latest ZIP](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip) · [使用说明 / Guide](../README.md) · [Credits](../NOTICE.md)
+[Windows-MCP Custom · 最新安装包 / Latest ZIP](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip) · [使用说明 / Guide](../README.md) · [Credits](../NOTICE.md)
 
 # 多客户端桌面配置
 

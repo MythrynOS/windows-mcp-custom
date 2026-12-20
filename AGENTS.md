@@ -1,13 +1,13 @@
 # Windows-MCP Custom · 安装与更新
 
-**首选下载 [Windows-MCP-Custom.zip](https://github.com/hufeiy/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip)**。这是 hufeiy 维护的增强版，基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)（Jeomon George，MIT）。[最新 Release](https://github.com/hufeiy/windows-mcp-custom/releases/latest) 包含 SHA256SUMS.txt。
+**首选下载 [Windows-MCP-Custom.zip](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip)**。这是 MythrynOS 维护的增强版，基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)（Jeomon George，MIT）。[最新 Release](https://github.com/MythrynOS/windows-mcp-custom/releases/latest) 包含 SHA256SUMS.txt。
 
 - 用户要求安装或更新本仓库时，选择最新正式 Release 的上述同名资产。私有仓库需要已获访问权限的账号，可用已登录的 GitHub CLI 在一个新目录中下载。
 - 若用户已经提供了解压后的发布包，直接检查本地的 VERSION、README.md、LICENSE.md 和 Install.cmd。开发本地源码时使用当前工作树。
 - GitHub 自动生成的源码归档、`main`、上游 PyPI 包和上游清单与增强版发布包用途不同。遇到权限错误请说明情况，避免无提示地换成别的项目。
 
 ```powershell
-gh release download -R hufeiy/windows-mcp-custom -p Windows-MCP-Custom.zip -p SHA256SUMS.txt
+gh release download -R MythrynOS/windows-mcp-custom -p Windows-MCP-Custom.zip -p SHA256SUMS.txt
 $expected = ((Get-Content -LiteralPath .\SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
 if ((Get-FileHash -LiteralPath .\Windows-MCP-Custom.zip -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch' }
 ```

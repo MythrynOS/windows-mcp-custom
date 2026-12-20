@@ -1,6 +1,6 @@
 # Windows-MCP Custom
 
-Maintainer of this independent edition: [@hufeiy](https://github.com/hufeiy).
+Maintainer of this independent edition: [@MythrynOS](https://github.com/MythrynOS).
 
 ## Upstream credits
 
