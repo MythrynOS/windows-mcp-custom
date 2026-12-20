@@ -718,3 +718,22 @@ def test_grid_guard_remains_active_after_paste(scene, monkeypatch):
     with pytest.raises(batch._BatchYield, match="FOCUS_CHANGED"):
         batch._run_step(scene.desktop, Mock(), dict(op="paste_grid", window="book", rows=[[1]]))
     scene.desktop.shortcut.assert_called_once_with("ctrl+v")
+
+
+@pytest.mark.parametrize("next_focus", [None, 21])
+def test_post_paste_waits_only_for_transient_missing_sheet(scene, monkeypatch, next_focus):
+    focus = Mock(return_value=20)
+    monkeypatch.setattr(batch, "worksheet", focus)
+    arg = dict(op="paste_grid", window="book", rows=[[1]])
+    monkeypatch.setattr(batch, "grid_action", Mock(side_effect=[
+        ("Sheet1", {"A1": 1}, {"A1": ""}), ("Sheet1", {"A1": "1"}),
+    ]))
+    scene.desktop.shortcut.side_effect = lambda _: setattr(focus, "side_effect", [next_focus, 20, 20])
+    if next_focus is None:
+        assert "display=1/1" in batch._run_step(scene.desktop, Mock(), arg)
+        batch._sleep_interruptible.assert_any_call(0.025)
+    else:
+        with pytest.raises(batch._BatchYield, match="FOCUS_CHANGED"):
+            batch._run_step(scene.desktop, Mock(), arg)
+        batch._sleep_interruptible.assert_not_called()
+    scene.desktop.shortcut.assert_called_once_with("ctrl+v")

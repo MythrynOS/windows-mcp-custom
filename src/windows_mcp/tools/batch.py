@@ -419,14 +419,26 @@ def _paste_text(
 
     grid_focus = step.get("_grid_focus") if step.get("op") == "paste_grid" else None
 
-    def check_target() -> None:
-        escape_guard.check()
-        owner.checkpoint_current()
-        _check_selection(owner)
-        if grid_focus and worksheet(hwnd) != grid_focus:
+    def check_target(*, settling=False) -> None:
+        # After Ctrl+V Excel may briefly stop exposing EXCEL7. Wait only when the
+        # same top-level window is still active. Never wait through a user action.
+        deadline = None
+        while True:
+            escape_guard.check()
+            owner.checkpoint_current()
+            _check_selection(owner)
+            if not hwnd or hwnd != _foreground_root():
+                raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台窗口变化，已停止后续输入。")
+            current = worksheet(hwnd) if grid_focus else None
+            if not grid_focus or current == grid_focus:
+                return
+            if settling and current is None:
+                if deadline is None:
+                    deadline = time.monotonic() + 0.35
+                if time.monotonic() < deadline:
+                    _sleep_interruptible(0.025)
+                    continue
             raise _BatchYield("[FOCUS_CHANGED] 工作表焦点已变化，停止输入。")
-        if not hwnd or hwnd != _foreground_root():
-            raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台窗口变化，已停止后续输入。")
 
     check_target()
     if loc_raw is not None:
@@ -479,7 +491,7 @@ def _paste_text(
             raise _BatchYield("[CLIPBOARD_CHANGED] 剪贴板已变化，未粘贴。")
         desktop.shortcut("ctrl+v")
         if confirm_grid is not None:
-            confirm_grid(check_target)
+            confirm_grid(lambda: check_target(settling=True))
         else:
             _sleep_interruptible(0.05)
         if verify:
