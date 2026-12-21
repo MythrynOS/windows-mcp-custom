@@ -33,6 +33,10 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 - 图表应避开已有数据（含辅助数据表）。要求颜色、小数位、标题、布局时，必须用局部 1:1 清晰图或原图逐项核对（不能凭快捷键或 `[LOW_RES_PREVIEW]` 缩略图认定成功），发现遮挡、缺色、缺小数或重复对象立即修正。未验证项在结果中单列。
 - 完成前根据原始数据复算。用户要求保存时核对完整路径，并严格按要求的方式（如要求资源管理器双击则走资源管理器，不擅自用最近文件替代）重开复验。模型推算、读值、公式和样式证据应区分。
 
+- 二级菜单先绑定实际对话框完整标题，打开后在同一标题下读取最新 rev。ListItem [inv] 或 [sel] 可用 click_idx(index,rev)。主窗口与对话框的 rev 不通用，遇重绘或换页先刷新。
+- 要求固定小数位时，先选数值或百分比类别。复合 Spinner 需先用可见访问键或 Tab 聚焦，核对数字输入框后用 set_number(index,rev,value=2)。verified 仅表示输入框已回读，确认对话框后再核对实际显示。
+- 图形对象先在绑定窗口用 graphic(mode="inspect",loc=[x,y]) 查询边界，勿用普通 click 点画布。选定唯一目标后同一 loc 和 token 用 mode="move",to=[左,上]，仅限 can_move；否则 can_select 时用 select，再用 nudge(direction="right",count=2) 试移并核对新边界。移动后重新 inspect。目标不明、焦点不符或位置未确认时用选择窗格或属性面板，禁止盲剪切、重插或重复移动。
+
 ## 接管与权限
 
 - [AUTO_RECOVER] 或 [FOCUS_CHANGED] 时自行核对已执行步骤，切回原窗口、重选目标，只补未完成操作。[ACTION_UNCERTAIN] 不得重放。目标不明确时不能猜。

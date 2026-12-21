@@ -70,6 +70,7 @@ from windows_mcp.tools.window_state import (
     find_matching_windows,
     get_cached_element,
     popup_action,
+    numeric_target,
     get_window_capture_region,
     resolve_window_hwnd,
 )
@@ -199,7 +200,23 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
             raise ValueError(f"第 {i} 步 {op} 需要 name 或 window 指定目标。")
         if op in ("paste_grid", "select_cell", "read_cells"):
             validate_grid_step(step)
-        if op in ("point", "click"):
+        if op == "graphic":
+            mode = step.get("mode", "inspect")
+            if mode not in ("inspect", "select", "move", "nudge"):
+                raise ValueError("graphic.mode 仅支持 inspect、select、move、nudge。")
+            if mode == "nudge":
+                if (step.get("direction") not in ("left", "right", "up", "down")
+                        or type(step.get("count", 1)) is not int or not 1 <= step.get("count", 1) <= 16):
+                    raise ValueError("nudge 需要方向和 1–16 次移动。")
+            if mode != "inspect" and not (isinstance(step.get("token"), str) and step["token"]):
+                raise ValueError("先用 graphic inspect 获取对象 token。")
+            if mode == "move":
+                _parse_point(step.get("to"), "to")
+        if op == "set_number":
+            if (type(step.get("value")) is not int or type(step.get("index")) is not int
+                    or type(step.get("rev")) is not int or step["index"] < 0 or step["rev"] < 1):
+                raise ValueError("set_number 需要整数 value 和最新 index、rev。")
+        if op in ("point", "click", "graphic"):
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
             op not in ("click", "click_idx", "click_text", "drag", "move", "scroll")
@@ -321,22 +338,23 @@ def _invoke_popup(owner, step, root, active, wait_after):
     resolved = popup_action(root, active, idx, rev)
     if not resolved:
         raise _BatchYield("[STALE_INDEX] 附属窗口按钮、位置或版本已变，未派发。按最新状态重新定位。")
-    el, pattern = resolved
+    el, action, method = resolved
     escape_guard.check()
     owner.checkpoint_current()
     _check_selection(owner)
-    if _foreground_root() != active or not owned_by(root, active):
+    if (_foreground_root() != active or not owned_by(root, active)
+            or (el["type"] == "ListItem" and not menu_of(root, active))):
         raise _BatchYield("[FOCUS_CHANGED] 附属窗口已变化，未派发。")
     activity.update(hit={"x": el["x"], "y": el["y"], "pulse": True})
     try:
-        confirmed = pattern.Invoke(waitTime=0)
+        confirmed = action(waitTime=0)
     except Exception as exc:
         raise _BatchYield("[ACTION_UNCERTAIN] 附属控件可能已触发，先核对结果，禁止重放。") from exc
     if not confirmed:
         raise _BatchYield("[ACTION_UNCERTAIN] 附属控件未确认，先核对结果，禁止重放。")
     owner.record_step_current()
     _sleep_interruptible(wait_after)
-    return f"click_idx(#{idx} owned Invoke, rev={rev})"
+    return f"click_idx(#{idx} owned {method}, rev={rev})"
 
 
 def _popup_index(step):
@@ -383,6 +401,7 @@ def _step_guard(cfg, step, idx, owner):
     expected = cfg.get("expect_window")
     root = cfg.get("default_window")
     cfg.pop("transition", None)
+    cfg.pop("dialog_scope", None)
     if not root or cfg.get("explicit_expect") or expected != root:
         return _check_expect_window(expected, idx)
     child = step.get("window")
@@ -439,8 +458,15 @@ def _step_guard(cfg, step, idx, owner):
     if child and child != root:
         # Explicit full dialog title. A similarly named sibling still fails.
         windows = find_matching_windows(child)
-        allowed = (len(windows) == 1 and windows[0]["hwnd"] == fg
-                   and windows[0]["title"] == child and owned_by(parent, fg))
+        if len(windows) == 1 and windows[0]["title"] == child:
+            dialog = windows[0]["hwnd"]
+            if owned_by(parent, dialog):
+                allowed = dialog == fg
+                if step["op"] == "shortcut" or _popup_index(step):
+                    if not allowed and menu_of(dialog, fg):
+                        allowed = True
+                    if allowed:
+                        cfg["dialog_scope"] = (parent, dialog)
     elif _popup_index(step):
         allowed = owned_by(parent, fg)
     elif step["op"] in ("shortcut", "click", "wait"):
@@ -449,13 +475,15 @@ def _step_guard(cfg, step, idx, owner):
         if owned_by(parent, fg) and not input_warning(fg):
             title = surface_title(fg)
             hint = (f"已确认所属弹窗，核对后将步骤 window 设为 {title!r}。" if title
-                    else "无标题附属窗口。先核对当前界面，用原窗口和最新 click_idx(index,rev) 单击已确认的 [inv] 按钮。不要用坐标或向未确认的弹窗粘贴。")
+                    else "无标题附属窗口。先核对当前界面，用原窗口和最新 click_idx(index,rev) 单击已确认的 [inv] 按钮或 [inv]/[sel] 列表项。不要用坐标或向未确认的弹窗粘贴。")
             return f"[FOCUS_CHANGED] 第 {idx} 步未执行。{hint}"
         return input_warning(parent) or (
             f"[FOCUS_CHANGED] 第 {idx} 步未执行。目标不在前台或无法核验归属。"
             "单独用 switch(name=原窗口完整标题) 并读回新状态，勿对未知前台使用裸 Click 或 Shortcut。"
         )
     warning = input_warning(parent) or input_warning(fg)
+    if cfg.get("dialog_scope"):
+        warning = warning or input_warning(cfg["dialog_scope"][1])
     if warning:
         return warning
     cfg["transition"] = (parent, fg)
@@ -465,8 +493,9 @@ def _step_guard(cfg, step, idx, owner):
 def _sequence_target(owner, step, cfg, dest, fg, pos, total, settle):
     """Wait for a stable authorized menu *before* sending the next key."""
     root = cfg.get("default_window")
+    dialog = cfg.get("dialog_scope")
     follow = (pos and root and not cfg.get("explicit_expect")
-              and step.get("window", root) == root)
+              and (step.get("window", root) == root or (dialog and dest == dialog[1])))
     prefix = f"[FOCUS_CHANGED] 已派发 {pos}/{total} 个键，"
     previous = None
     for _ in range(12):
@@ -478,6 +507,9 @@ def _sequence_target(owner, step, cfg, dest, fg, pos, total, settle):
             previous = None
             _sleep_interruptible(0.025)
             continue
+        if dialog and (not owned_by(*dialog) or dest != dialog[1]
+                       or (current != dest and not menu_of(dest, current))):
+            raise _BatchYield(prefix + "对话框或下拉菜单归属已变化。")
         if not current or not (current == (dest if pos else fg)
                                or (follow and menu_of(dest, current))):
             raise _BatchYield(prefix + "核对前台后只补余下按键。")
@@ -967,6 +999,69 @@ def _run_nested_steps(
     return results
 
 
+def _spinner_keys(desktop, owner, hwnd, node, hit, el, value):
+    """Some native spinners expose a separate focused editing pane."""
+    from win32process import GetWindowThreadProcessId
+    pid = GetWindowThreadProcessId(hwnd)[1]
+    x, y = el["x"], el["y"]
+    if not value.isdecimal() or len(value) > 8:
+        raise _BatchYield("[NUMBER_UNAVAILABLE] 复合数字框仅支持 1–8 位非负整数。")
+    for key in ["ctrl+a", *value]:
+        focus = uia.GetFocusedControl()
+        left, top, right, bottom = el["bounds"]
+        if (not focus or not node.HasKeyboardFocus or focus.ProcessId != pid
+                or not uia.ControlsAreSame(focus, hit) or not focus.IsEnabled
+                or focus.IsPassword or focus.IsOffscreen):
+            raise _BatchYield("[NUMBER_FOCUS] 先用该控件的访问键或 Tab 聚焦数字框，核对当前值后再设置。")
+        r = focus.BoundingRectangle
+        if not (left <= r.left < r.right <= right and top <= r.top < r.bottom <= bottom):
+            raise _BatchYield("[RECHECK_TARGET] 数字框位置已变化。")
+        pointer_ops.guard(owner, hwnd, x, y)
+        desktop.shortcut(key)
+        _sleep_interruptible(0.06)
+
+
+def _set_number(desktop, owner, hwnd, step):
+    """Set a visible integer field by live identity; never type into a guessed focus."""
+    index, rev, value = step["index"], step["rev"], str(step["value"])
+    target = numeric_target(hwnd, index, rev)
+    if not target:
+        raise _BatchYield("[STALE_INDEX] 需最新可见数字输入框。")
+    el, node = target
+    x, y = el["x"], el["y"]
+    pointer_ops.guard(owner, hwnd, x, y)
+    vp = node.GetPattern(pointer_ops.PatternId.ValuePattern)
+    if not vp or vp.IsReadOnly or not str(vp.Value).strip().lstrip("+-").isdecimal():
+        raise _BatchYield("[NUMBER_UNAVAILABLE] 需要可写且显示整数的输入框。")
+    live = numeric_target(hwnd, index, rev)
+    if not live or live[0] is not el or not uia.ControlsAreSame(node, live[1]):
+        raise _BatchYield("[STALE_INDEX] 数字输入框已更新。")
+    pointer_ops.guard(owner, hwnd, x, y)
+    activity.update(hit={"x": x, "y": y, "pulse": True})
+    try:
+        hit = uia.ControlFromPoint(x, y)
+        if el["type"] == "Spinner" and hit and hit.ControlTypeName == "PaneControl":
+            _spinner_keys(desktop, owner, hwnd, node, hit, el, value)
+        else:
+            vp.SetValue(value, waitTime=0)
+    except (EscapeAbortedError, ControlBlocked, _BatchYield):
+        raise
+    except Exception as exc:
+        raise _BatchYield("[ACTION_UNCERTAIN] 数字设置结果未知，勿重放。") from exc
+    owner.record_step_current()
+    for _ in range(8):
+        _sleep_interruptible(0.05)
+        pointer_ops.guard(owner, hwnd, x, y)
+        try:
+            if str(vp.Value).strip() == value:
+                live = numeric_target(hwnd, index, rev)
+                if live and uia.ControlsAreSame(node, live[1]):
+                    return f"set_number(#{index},verified={value})"
+        except Exception:
+            break
+    raise _BatchYield("[ACTION_UNCERTAIN] 数字未确认，未提交对话框。")
+
+
 def _run_step(
     desktop: Any,
     owner: Any,
@@ -983,13 +1078,20 @@ def _run_step(
     _charge_op(cfg, 1)
 
     if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
-              "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
+              "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
         transition = cfg.pop("transition", None)
         if transition:
             parent, active = transition
+            dialog = cfg.get("dialog_scope")
+            if dialog:
+                if (dialog != (parent, dest) or not owned_by(parent, dest) or fg != active
+                        or (fg != dest and not menu_of(dest, fg))):
+                    raise _BatchYield("[FOCUS_CHANGED] 二级菜单归属变化，未派发。")
+                if fg != dest:
+                    parent = dest
             if dest == parent and _popup_index(step):
                 if fg != active or not owned_by(parent, fg):
                     raise _BatchYield("[FOCUS_CHANGED] 附属窗口已变化，未派发。")
@@ -1533,6 +1635,29 @@ def _run_step(
             raise RuntimeError(f"等待文字 {query!r} 超时 ({timeout:.1f}s)")
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
+    if op in ("graphic", "set_number") and (not bound or dest != fg):
+        raise _BatchYield("[FOCUS_CHANGED] 需绑定当前前台窗口。")
+    if op == "graphic":
+        point = _parse_point(step["loc"], "loc")
+        desktop._validate_screen_point(*point)
+        mode = step.get("mode", "inspect")
+        target = _parse_point(step["to"], "to") if mode == "move" else None
+        if target:
+            desktop._validate_screen_point(*target)
+        if mode == "nudge":
+            _charge_op(cfg, step.get("count", 1) - 1)
+        outcome = pointer_ops.graphic(owner, fg, point, mode, step.get("token"), target,
+                                      _sleep_interruptible, shortcut=desktop.shortcut,
+                                      direction=step.get("direction"), count=step.get("count", 1))
+        return "graphic=" + json.dumps(outcome, ensure_ascii=False)
+    if op == "set_number":
+        try:
+            _charge_op(cfg, len(str(step["value"])))
+            return _set_number(desktop, owner, fg, step)
+        except (EscapeAbortedError, ControlBlocked, _BatchYield):
+            raise
+        except Exception as exc:
+            raise _BatchYield("[NUMBER_UNAVAILABLE] 无法核对数值，请检查输入框。") from exc
     if op == "point":
         x, y = _parse_point(step.get("loc"), "loc")
         desktop._validate_screen_point(x, y)
@@ -1814,7 +1939,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. graphic(loc,mode=inspect|select|move|nudge,token,to,direction,count), set_number(index,rev,value).',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,

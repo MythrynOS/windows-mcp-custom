@@ -281,14 +281,60 @@ def get_cached_element(
     return element
 
 
+def numeric_target(hwnd, index, rev):
+    """Find an exact live editor even when hit-testing returns the host pane."""
+    if (_LAST_REVS.get(hwnd) != rev or _LAST_SURFACE.get(hwnd) != hwnd
+            or ctypes.windll.user32.GetForegroundWindow() != hwnd):
+        return None
+    el = _LAST_ELEMENTS.get(hwnd, {}).get(index)
+    if (not el or not el["enabled"] or el["type"] not in ("Spinner", "Edit")
+            or not el["key"].startswith("rid:")):
+        return None
+    def matches(n):
+        if not n or n.ControlTypeName != el["type"] + "Control":
+            return False
+        rect = n.BoundingRectangle
+        return (n.IsEnabled and not n.IsOffscreen and not n.IsPassword
+                and (n.Name or "").strip() == el["name"]
+                and el["bounds"] == (rect.left, rect.top, rect.right, rect.bottom)
+                and _stable_element_key(n, el["type"], el["name"], {}) == el["key"])
+
+    hit = uia.ControlFromPoint(el["x"], el["y"])
+    if matches(hit):
+        return el, hit
+    if hit is None or hit.ControlTypeName not in ("PaneControl", "GroupControl", "CustomControl"):
+        return None
+    import win32process
+    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    if hit.ProcessId != pid:
+        return None
+    stack = [(uia.ControlFromHandle(hwnd), 0)]
+    found = []
+    for i in range(240):
+        if not stack:
+            break
+        if not i % 12:
+            escape_guard.check()
+        node, depth = stack.pop()
+        if node.ProcessId != pid:
+            continue
+        if matches(node):
+            found.append(node)
+        elif depth < 9 and node.ControlTypeName not in ("ListControl", "DataGridControl", "TableControl"):
+            stack.extend((child, depth+1) for child in node.GetChildren()[:60])
+    if len(found) == 1 and not stack and _LAST_REVS.get(hwnd) == rev:
+        return el, found[0]
+    return None
+
+
 def popup_action(root, active, index, rev):
-    """Resolve a snapshot button to a single Invoke, without sending any input."""
+    """Resolve an owned button or list item without dispatching or changing focus."""
     if (not rev or _LAST_REVS.get(root) != rev or _LAST_SURFACE.get(root) != active
             or root == active):
         return None
     element = _LAST_ELEMENTS.get(root, {}).get(index)
-    if (not element or not element["enabled"] or "inv" not in element["patterns"]
-            or element["type"] not in ("Button", "MenuItem") or not element["name"]
+    if (not element or not element["enabled"]
+            or element["type"] not in ("Button", "MenuItem", "ListItem") or not element["name"]
             or not element["key"].startswith("rid:")):
         return None
     x, y = element["x"], element["y"]
@@ -300,15 +346,37 @@ def popup_action(root, active, index, rev):
         for _ in range(3):
             if not node or node.ProcessId != hit[1] or not node.IsEnabled or node.IsOffscreen:
                 return None
+            if (element["type"] == "ListItem"
+                    and node.ControlTypeName in ("GroupControl", "ListControl", "MenuControl")):
+                # Some pickers hit-test the whole group rather than an individual swatch.
+                # Descend one level only. Reject overlapping or replaced children.
+                matches = []
+                for child in node.GetChildren():
+                    rect = child.BoundingRectangle
+                    if (not child.IsOffscreen and rect.left <= x < rect.right
+                            and rect.top <= y < rect.bottom):
+                        matches.append(child)
+                if len(matches) != 1 or matches[0].ControlTypeName != "ListItemControl":
+                    return None
+                node = matches[0]
+                continue
             if (node.ControlTypeName == element["type"] + "Control"
                     and (node.Name or "").strip() == element["name"]
                     and _stable_element_key(node, element["type"], element["name"], {}) == element["key"]):
                 rect = node.BoundingRectangle
                 if element["bounds"] != (rect.left, rect.top, rect.right, rect.bottom):
                     return None
-                pattern = node.GetInvokePattern()
-                if pattern and popup_hit(root, active, x, y) == hit and _LAST_REVS.get(root) == rev:
-                    return element, pattern
+                if "inv" in element["patterns"]:
+                    pattern = node.GetInvokePattern()
+                    method = "Invoke"
+                elif element["type"] == "ListItem" and "sel" in element["patterns"]:
+                    pattern = node.GetSelectionItemPattern()
+                    method = "Select"
+                else:
+                    return None
+                if (pattern and popup_hit(root, active, x, y) == hit and _LAST_REVS.get(root) == rev
+                        and _LAST_SURFACE.get(root) == active):
+                    return element, getattr(pattern, method), method
                 return None
             if node.ControlTypeName not in ("ImageControl", "TextControl"):
                 return None
@@ -389,6 +457,7 @@ _KEEP_TYPES = {
     "HyperlinkControl",
     "SplitButtonControl",
     "SliderControl",
+    "SpinnerControl",
     "TextControl",
 }
 
@@ -424,12 +493,12 @@ def _extract_window_tree(
             w = int(rect.right - rect.left)
             h = int(rect.bottom - rect.top)
             visible = w > 0 and h > 0
-            if visible and (ctype in _KEEP_TYPES) and (name or ctype in ("EditControl", "ComboBoxControl")):
+            if visible and (ctype in _KEEP_TYPES) and (name or ctype in ("EditControl", "ComboBoxControl", "SpinnerControl")):
                 cx = int(rect.left + rect.right) // 2
                 cy = int(rect.top + rect.bottom) // 2
                 short_type = ctype.replace("Control", "")
                 val_str = ""
-                if ctype in ("EditControl", "ComboBoxControl"):
+                if ctype in ("EditControl", "ComboBoxControl", "SpinnerControl"):
                     try:
                         vp = ctrl.GetValuePattern()
                         if vp is not None:

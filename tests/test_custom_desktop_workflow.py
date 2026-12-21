@@ -1472,3 +1472,160 @@ def test_grid_readonly_guard_tolerates_transient_none_redraw(monkeypatch):
     monkeypatch.setattr(uia, "GetFocusedControl", lambda: cell)
     sheet, values = grid.grid_action({"op": "read_cells", "cells": ["A1"]}, 12, lambda: None, None)
     assert sheet == "Sheet1" and values == {"A1": "99"}
+
+
+@pytest.mark.parametrize("bad", ["", "foreign", "sibling", "wrong_title", "strict", "lost_owner"])
+def test_disabled_document_bound_dialog_dropdown(scene, run_batch, monkeypatch, bad):
+    scene.fg.return_value = 23
+    monkeypatch.setattr(batch, "find_matching_windows", lambda title: [
+        {"hwnd": 12, "title": "Doc"} if title == "Doc" else
+        {"hwnd": 21, "title": "Another" if bad == "wrong_title" else "Format"}])
+    monkeypatch.setattr(batch, "resolve_window_hwnd", lambda title: (21 if title == "Format" else 12, title, None))
+    monkeypatch.setattr(batch, "owned_by", lambda a,b: bad != "foreign" and (a,b) == (12,21)
+                        and not (bad == "lost_owner" and scene.desktop.shortcut.called))
+    monkeypatch.setattr(batch, "menu_of", lambda a,b: bad != "sibling" and (a,b) == (21,23))
+    result = run_batch(window="Doc", expect_window="Doc" if bad=="strict" else None,
+                       steps=[dict(op="shortcut", window="Format", keys=["down", "enter"])])
+    assert scene.desktop.shortcut.call_count == (1 if bad=="lost_owner" else 0 if bad else 2), result
+
+
+@pytest.mark.parametrize("method", ["Invoke", "Select", "stale", "changed"])
+def test_palette_item_dialog_revision(scene, run_batch, monkeypatch, method):
+    scene.fg.return_value = 23
+    item = scene.app
+    item.ControlTypeName, item.ProcessId = "ListItemControl", 44
+    invoke, select = Mock(return_value=True), Mock(return_value=True)
+    if method != "Select":
+        item.GetInvokePattern = lambda: SimpleNamespace(Invoke=invoke)
+    item.GetSelectionItemPattern = lambda: SimpleNamespace(Select=select, IsSelected=False)
+    monkeypatch.setattr(batch, "find_matching_windows", lambda title: [
+        {"hwnd": 12, "title": "Doc"} if title == "Doc" else {"hwnd":21, "title":"Format"}])
+    for module in (batch,state):
+        monkeypatch.setattr(module, "resolve_window_hwnd", lambda title: (21 if title=="Format" else 12,title,None))
+        monkeypatch.setattr(module, "owned_by", lambda a,b:(a,b) in [(12,21),(21,23)])
+    monkeypatch.setattr(batch, "menu_of", lambda a,b:(a,b)==(21,23))
+    monkeypatch.setattr(state, "popup_hit", lambda *args:(23,44))
+    state.capture_window_state_text("Format")
+    if method=="changed":
+        item.GetRuntimeId=lambda:[999]
+    result=run_batch(window="Doc",steps=[dict(op="click_idx",window="Format",index=0,rev=1 if method=="stale" else 2)])
+    assert invoke.call_count==int(method=="Invoke"), result
+    assert select.call_count==int(method=="Select"), result
+    batch._fast_click.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["", "refused", "stale", "readonly"])
+def test_set_number_requires_visible_readback(isolated_cursor, monkeypatch, failure):
+    sc=isolated_cursor
+    vp=SimpleNamespace(IsReadOnly=failure=="readonly",Value="0")
+    vp.SetValue=Mock(side_effect=lambda value,waitTime:setattr(vp,"Value","0" if failure=="refused" else value))
+    sc.app.ControlTypeName="EditControl"
+    sc.app.IsPassword=False
+    sc.app.GetPattern=lambda _: vp
+    state.capture_window_state_text()
+    step=dict(op="set_number",value=2,index=0,rev=1 if failure=="stale" else 2,window="Doc")
+    if failure:
+        with pytest.raises(batch._BatchYield):
+            batch._run_step(sc.desktop,sc.owner,step)
+    else:
+        assert "verified=2" in batch._run_step(sc.desktop,sc.owner,step)
+    assert vp.SetValue.call_count==int(failure in ("","refused"))
+    sc.desktop.shortcut.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["select", "move", "nudge", "lost", "stale", "immobile", "underlying"])
+def test_graphic_never_clicks_through(isolated_cursor, monkeypatch, mode):
+    sc = isolated_cursor
+    ptr = batch.pointer_ops
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda _: (1, 42))
+    monkeypatch.setattr(ptr.win32gui, "GetWindowRect", lambda _: (0, 0, 500, 500))
+    root, obj = sc.root, sc.app
+    root.ProcessId = obj.ProcessId = 42
+    obj.NativeWindowHandle = 0
+    obj.ControlTypeName = "DataItemControl" if mode == "underlying" else "ImageControl"
+    root.GetFirstChildControl = lambda: obj
+    obj.GetNextSiblingControl = lambda: None
+    sel = SimpleNamespace(IsSelected=True, Select=Mock(return_value=True))
+    rect = obj.BoundingRectangle
+
+    def shift(x, y, waitTime):
+        rect.left, rect.top, rect.right, rect.bottom = x, y, x+20, y+20
+
+    transform = SimpleNamespace(CanMove=True, Move=Mock(side_effect=shift))
+    obj.GetPattern = lambda k: {ptr.PatternId.TransformPattern: transform,
+                                ptr.PatternId.SelectionItemPattern: sel}.get(k)
+    monkeypatch.setattr(ptr.uia, "GetFocusedControl", lambda: root if mode=="lost" else obj)
+    point = (20,30)
+    def act(action, token=None):
+        return ptr.graphic(sc.owner,12,point,action,token,(100,100),batch._sleep_interruptible,
+                           shortcut=sc.desktop.shortcut, direction="right", count=2)
+    out = act("inspect")
+    if mode=="underlying":
+        assert not out
+        with pytest.raises(batch._BatchYield,match="OBJECT_UNAVAILABLE"):
+            act("select","fake")
+        sc.point.assert_not_called()
+        return
+    token=out[0]["token"]
+    if mode == "move":
+        assert act("move",token)["bounds"] == (100,100,120,120)
+    elif mode=="select":
+        assert act(mode,token)["verified"]=="select"
+        sel.Select.assert_called_once()
+    elif mode=="stale":
+        rect.left += 1
+        with pytest.raises(batch._BatchYield, match="OBJECT_UNAVAILABLE"):
+            act("select",token)
+        sel.Select.assert_not_called()
+    elif mode=="nudge":
+        sc.desktop.shortcut.side_effect=lambda k: shift(rect.left+2,rect.top,0)
+        assert act("nudge", token)["bounds"][0]==14
+        assert sc.desktop.shortcut.call_args_list == [call("right"),call("right")]
+    else:
+        with pytest.raises(batch._BatchYield,match="RECHECK_TARGET|ACTION_UNCERTAIN"):
+            act("nudge",token)
+        assert sc.desktop.shortcut.call_count == int(mode=="immobile")
+    sc.point.assert_not_called()
+
+
+@pytest.mark.parametrize("overlap", [False,True])
+def test_picker_hits_group_not_child(scene, monkeypatch, overlap):
+    scene.fg.return_value=21
+    sc=scene.app
+    sc.ControlTypeName="ListItemControl"
+    sc.ProcessId=44
+    sc.GetInvokePattern=lambda:SimpleNamespace(Invoke=Mock(return_value=True))
+    state.capture_window_state_text()
+    group=Element("Colors",[7],kind="Group")
+    group.ProcessId=44
+    group.GetChildren=lambda:[sc,sc] if overlap else [sc]
+    scene.point.return_value=group
+    monkeypatch.setattr(state,"popup_hit",lambda *a:(21,44))
+    assert bool(state.popup_action(12,21,0,2)) == (not overlap)
+
+
+def test_spinner_resolves_through_host_pane(isolated_cursor,monkeypatch):
+    import win32process
+    sc=isolated_cursor
+    sc.root.ProcessId=sc.app.ProcessId=44
+    sc.app.ControlTypeName="SpinnerControl"
+    sc.app.IsPassword=False
+    vp=SimpleNamespace(IsReadOnly=False,Value="0")
+    vp.SetValue=Mock(side_effect=lambda value,waitTime:setattr(vp,"Value",value))
+    sc.app.GetPattern=lambda _:vp
+    pane=Element("host",[19],kind="Pane")
+    pane.ProcessId=44
+    pane.IsPassword=False
+    sc.app.HasKeyboardFocus=True
+    monkeypatch.setattr(batch.uia,"GetFocusedControl",lambda:pane)
+    sc.desktop.shortcut.side_effect=lambda k:setattr(vp,"Value",k) if k!="ctrl+a" else None
+    sc.point.return_value=pane
+    monkeypatch.setattr(win32process,"GetWindowThreadProcessId",lambda _:(1,44))
+    state.capture_window_state_text()
+    step=dict(op="set_number",value=2,index=0,rev=2,window="Doc")
+    assert "verified=2" in batch._run_step(sc.desktop,sc.owner,step)
+    pane.ProcessId=51
+    with pytest.raises(batch._BatchYield):
+        batch._run_step(sc.desktop,sc.owner,step)
+    vp.SetValue.assert_not_called()
+    assert sc.desktop.shortcut.call_args_list==[call("ctrl+a"),call("2")]
