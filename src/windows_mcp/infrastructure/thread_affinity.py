@@ -57,6 +57,13 @@ def uia_thread_id() -> int:
     return _UIA_THREAD_ID
 
 
+def queue_observation(func, *args):
+    """Schedule a read after this call without retaining the MCP request context."""
+    if not is_uia_thread():
+        raise RuntimeError("UIA lane required")
+    return _executor.submit(contextvars.Context().run, func, *args)
+
+
 def is_uia_thread() -> bool:
     """Return whether the caller is already on the dedicated UIA worker."""
     return threading.get_ident() == _UIA_THREAD_ID

@@ -1158,6 +1158,8 @@ def _run_step(
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
+        if "pipeline_hwnd" in cfg and (fg != dest or dest != cfg["pipeline_hwnd"]):
+            raise _BatchYield("[PIPELINE_WINDOW] 前台已变化。")
         transition = cfg.pop("transition", None)
         if transition:
             parent, active = transition
@@ -2031,6 +2033,9 @@ def _encode_image_bytes(
 
 
 def register(mcp, *, get_desktop, get_analytics):
+    from windows_mcp.tools import pipeline
+    lane = pipeline.Pipeline()
+
     @mcp.tool(
         name="Batch",
         description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. Prefer graphic(mode=place,loc=[x,y],to=[left,top]) for an already focused selected graphic, else inspect then place with token. Avoid repeated arrow batches. graphic(loc,mode=inspect|select|place|move|nudge,token,to,direction,count). Group activate(role=TabItem|ListItem|RadioButton|Button,text=exact label) steps in one Batch. Use the full window title, set_number(index,rev,value). Batch known dialog steps together. fill(text=exact Edit name,value=string) verifies twice. verify(role,text[,value or selected=true]) waits for a unique enabled target. Chain these after activate without intermediate snapshots. Never replay uncertain input. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch.',
@@ -2155,6 +2160,21 @@ def register(mcp, *, get_desktop, get_analytics):
         if escape_guard.reset():
             return "[ESC_ABORT] 检测到你正按住 Esc，已中止本次屏幕控制 (0/0 步)。"
 
+        if pipeline.enabled and win_bind and any(
+            s["op"] in ("prefetch", "resume") for s in parsed_steps
+        ):
+            matches = find_matching_windows(win_bind)
+            if (len(matches) != 1 or matches[0]["title"] != win_bind
+                    or matches[0]["hwnd"] != _foreground_root()):
+                return "[PIPELINE_WINDOW] 需要唯一、完整的前台窗口标题，本批未执行。"
+            ctx_cfg["pipeline_hwnd"] = matches[0]["hwnd"]
+        reason = lane.check(owner, win_bind, parsed_steps, bool(
+            recipe or save_recipe or recipe_vars or expect_window is not None
+            or want_state or want_shot or auto_shot or save_path or not stop_flag
+        ), ctx_cfg.get("pipeline_hwnd"))
+        if reason:
+            return reason
+
         privileged_ops = {"reviewed_pointer", "pointer_begin", "pointer_send", "pointer_end"}
         if any(s["op"] in privileged_ops for s in parsed_steps):
             if (len(parsed_steps) != 1 or recipe or save_recipe or recipe_vars
@@ -2203,6 +2223,18 @@ def register(mcp, *, get_desktop, get_analytics):
                         aborted_reason = err
                         break
                 activity.update(step["op"], idx, len(parsed_steps))
+                if step["op"] == "resume":
+                    done_summaries.append(f"{idx}. resume(verified)")
+                    continue
+                if step["op"] == "prefetch":
+                    escape_guard.check()
+                    if _foreground_root() != ctx_cfg["pipeline_hwnd"]:
+                        raise _BatchYield("[PIPELINE_WINDOW] 前台已变化。")
+                    ticket = lane.start(owner, win_bind, step, ctx_cfg["pipeline_hwnd"])
+                    return "\n".join(done_summaries + [
+                        f"[PIPELINE_PENDING] ticket={ticket} 后台只读检查尚未确认。"
+                        "下一批先 resume(ticket)，勿重放已完成步骤。"
+                    ])
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 ctx_cfg["last_shortcut"] = step["op"] == "shortcut"
                 ctx_cfg["last_button"] = step["op"] == "activate" and step.get("role") == "Button"

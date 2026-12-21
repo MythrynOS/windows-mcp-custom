@@ -570,6 +570,8 @@ def _run_server(
     stateless_http: bool = False,
     language: str = text_language.ENGLISH,
 ) -> None:
+    from windows_mcp.tools import pipeline
+    pipeline.enabled = transport == "stdio" and os.getenv("WINDOWS_MCP_PIPELINE") == "1"
     mcp = _build_mcp()
     if _control_notifier is not None:
         # stdio has one session until process exit; stateless HTTP has no
@@ -585,6 +587,8 @@ def _run_server(
     text = text_language.text_for(language)
     if text is not None:
         asyncio.run(text_language.apply(mcp, text))
+    if pipeline.enabled:
+        asyncio.run(pipeline.describe(mcp))
     match transport:
         case Transport.STDIO.value:
             mcp.run(transport=Transport.STDIO.value, show_banner=False)
