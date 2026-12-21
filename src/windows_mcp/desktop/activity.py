@@ -6,6 +6,8 @@ import time
 import unicodedata
 
 ENABLED = os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
+# Bridge ordinary client reasoning gaps without extending any in-flight call.
+IDLE_RELEASE_SECONDS = 30
 _lock = threading.Lock()
 _task = None
 _start = 0.0
@@ -22,7 +24,7 @@ _ACTIONS = {
     "set_value": "填写控件", "paste": "粘贴", "paste_grid": "整块录入表格",
     "select_cell": "定位单元格", "read_cells": "核对表格",
     "read": "读取界面", "expect": "核对界面", "wait_text": "等待界面",
-    "click_text": "定位并点击", "click_idx": "点击控件", "drag": "拖动",
+    "click_text": "定位并点击", "click_idx": "点击控件", "pick_item": "选择列表项", "drag": "拖动",
     "ensure_window": "定位窗口", "switch": "切换窗口", "wait": "等待",
     "yield": "暂停本批操作",
 }
@@ -35,7 +37,7 @@ def begin(request, name, args):
     raw = args.get("progress") if name == "Batch" and isinstance(args, dict) else None
     words = "".join(c for c in raw[:96] if not unicodedata.category(c).startswith("C")) if isinstance(raw, str) else ""
     with _lock:
-        if time.monotonic() - _start >= 12:
+        if time.monotonic() - _start >= IDLE_RELEASE_SECONDS:
             _point, _sequence = None, 0
         _task, _start = request, time.monotonic()
         _label, _step = " ".join(words.split())[:36], _ACTIONS.get(name, "桌面操作")

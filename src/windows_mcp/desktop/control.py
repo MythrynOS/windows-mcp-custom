@@ -225,7 +225,7 @@ class ControlCoordinator:
             "enabled": self.enabled,
             "policy": self.policy,
             "idle_timeout_seconds": self.idle_timeout_seconds,
-            **({"cooperative": True, "interrupt_key": "Esc", "idle_release_seconds": 12}
+            **({"cooperative": True, "interrupt_key": "Esc", "idle_release_seconds": activity.IDLE_RELEASE_SECONDS}
                if self.cooperative and self.enabled else {}),
             **(
                 {"reason": self._fail_reason}
@@ -323,7 +323,7 @@ class ControlCoordinator:
             # Time-bound the input suppression lease when an in-flight call stalls.
             return self._set_locked("ready")
         if (self.cooperative and self._state == "ai" and not self._active_calls
-                and self._last_end and now - self._last_end >= 12):
+                and self._last_end and now - self._last_end >= activity.IDLE_RELEASE_SECONDS):
             return self._set_locked("ready")
         # Otherwise AI control ends on release(), a user takeover, or shutdown.
         return False

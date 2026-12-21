@@ -38,7 +38,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 
 from windows_mcp import uia
-from windows_mcp.desktop.window_scope import activation_target, menu_of, owned_by, surface_title
+from windows_mcp.desktop.window_scope import activation_target, menu_of, owned_by, owned_list_window, surface_title
 from windows_mcp.desktop import independent_pointer as pointer_ops
 from windows_mcp.desktop.independent_pointer import _check_selection, _cooperating, click as _virtual_click
 from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, pending_cells, selection_bounds, validate_grid_step, worksheet
@@ -70,6 +70,7 @@ from windows_mcp.tools.window_state import (
     find_matching_windows,
     get_cached_element,
     popup_action,
+    popup_list_item,
     numeric_target,
     get_window_capture_region,
     resolve_window_hwnd,
@@ -333,9 +334,22 @@ def _check_expect_window(
     )
 
 
+def _step_menu(step, root, active):
+    return menu_of(root, active) or (step["op"] == "pick_item" and owned_list_window(root, active))
+
+
 def _invoke_popup(owner, step, root, active, wait_after):
-    idx, rev = int(step["index"]), int(step["rev"])
-    resolved = popup_action(root, active, idx, rev)
+    named = step["op"] == "pick_item"
+    if named:
+        name = step.get("text")
+        if not isinstance(name, str) or not name.strip() or not _step_menu(step, root, active):
+            raise _BatchYield("[FOCUS_CHANGED] 仅可选择所属菜单内的完整列表项名。")
+        resolved = popup_list_item(root, active, name.strip())
+        if not resolved:
+            raise _BatchYield("[ITEM_UNRESOLVED] 未确认唯一的可见列表项，请核对最新状态。")
+    else:
+        idx, rev = int(step["index"]), int(step["rev"])
+        resolved = popup_action(root, active, idx, rev)
     if not resolved:
         raise _BatchYield("[STALE_INDEX] 附属窗口按钮、位置或版本已变，未派发。按最新状态重新定位。")
     el, action, method = resolved
@@ -343,7 +357,7 @@ def _invoke_popup(owner, step, root, active, wait_after):
     owner.checkpoint_current()
     _check_selection(owner)
     if (_foreground_root() != active or not owned_by(root, active)
-            or (el["type"] == "ListItem" and not menu_of(root, active))):
+            or (el["type"] == "ListItem" and not _step_menu(step, root, active))):
         raise _BatchYield("[FOCUS_CHANGED] 附属窗口已变化，未派发。")
     activity.update(hit={"x": el["x"], "y": el["y"], "pulse": True})
     try:
@@ -354,10 +368,33 @@ def _invoke_popup(owner, step, root, active, wait_after):
         raise _BatchYield("[ACTION_UNCERTAIN] 附属控件未确认，先核对结果，禁止重放。")
     owner.record_step_current()
     _sleep_interruptible(wait_after)
+    if named:
+        return f"pick_item(owned {method})"
     return f"click_idx(#{idx} owned {method}, rev={rev})"
 
 
+def _state_target(window):
+    """Return indices for the actual titled dialog, never authorize input here."""
+    if not window:
+        return window
+    matches = find_matching_windows(window)
+    if len(matches) != 1:
+        return window
+    parent = matches[0]["hwnd"]
+    fg = _foreground_root()
+    if not owned_by(parent, fg) or input_warning(fg) or menu_of(parent, fg):
+        return window
+    title = surface_title(fg)
+    targets = find_matching_windows(title) if title else []
+    if (len(targets) == 1 and targets[0]["hwnd"] == fg and targets[0]["title"] == title
+            and _foreground_root() == fg and owned_by(parent, fg)):
+        return title
+    return window
+
+
 def _popup_index(step):
+    if step["op"] == "pick_item":
+        return True
     return (step["op"] == "click_idx" and step.get("rev") is not None
             and step.get("pointer", "auto") in ("auto", "virtual")
             and step.get("button", "left") == "left" and step.get("clicks", 1) == 1
@@ -419,6 +456,20 @@ def _step_guard(cfg, step, idx, owner):
             fg = _foreground_root()
             if fg:
                 break
+    if step["op"] == "pick_item" and cfg.get("last_shortcut"):
+        source = parent
+        if child and child != root:
+            titles = find_matching_windows(child)
+            if len(titles) == 1 and titles[0]["title"] == child and owned_by(parent, titles[0]["hwnd"]):
+                source = titles[0]["hwnd"]
+        for _ in range(16):
+            if fg != source:
+                break
+            escape_guard.check()
+            owner.checkpoint_current()
+            _check_selection(owner)
+            _sleep_interruptible(0.025)
+            fg = _foreground_root()
     if (fg != parent and not child and not _popup_index(step)
             and cfg.get("last_shortcut") and owned_by(parent, fg)):
         # After a menu shortcut an owned window can survive briefly. Only wait
@@ -463,7 +514,7 @@ def _step_guard(cfg, step, idx, owner):
             if owned_by(parent, dialog):
                 allowed = dialog == fg
                 if step["op"] == "shortcut" or _popup_index(step):
-                    if not allowed and menu_of(dialog, fg):
+                    if not allowed and _step_menu(step, dialog, fg):
                         allowed = True
                     if allowed:
                         cfg["dialog_scope"] = (parent, dialog)
@@ -1077,7 +1128,7 @@ def _run_step(
     escape_guard.check()
     _charge_op(cfg, 1)
 
-    if op in {"click", "click_idx", "click_text", "invoke_text", "expand_text", "set_value",
+    if op in {"click", "click_idx", "pick_item", "click_text", "invoke_text", "expand_text", "set_value",
               "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
@@ -1088,7 +1139,7 @@ def _run_step(
             dialog = cfg.get("dialog_scope")
             if dialog:
                 if (dialog != (parent, dest) or not owned_by(parent, dest) or fg != active
-                        or (fg != dest and not menu_of(dest, fg))):
+                        or (fg != dest and not _step_menu(step, dest, fg))):
                     raise _BatchYield("[FOCUS_CHANGED] 二级菜单归属变化，未派发。")
                 if fg != dest:
                     parent = dest
@@ -1102,6 +1153,8 @@ def _run_step(
             if (fg != active or (dest == parent and not menu_of(parent, fg))
                     or (dest != parent and (dest != fg or not owned_by(parent, fg)))):
                 raise _BatchYield("[FOCUS_CHANGED] 菜单或对话框已变化。")
+        if op == "pick_item":
+            raise _BatchYield("[FOCUS_CHANGED] 未检测到所属列表菜单，未派发。")
         warning = input_warning(dest)
         if warning or not fg or (fg != dest and not transition):
             raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
@@ -1939,7 +1992,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. graphic(loc,mode=inspect|select|move|nudge,token,to,direction,count), set_number(index,rev,value).',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. graphic(loc,mode=inspect|select|move|nudge,token,to,direction,count), set_number(index,rev,value). Batch known dialog steps together. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -2222,6 +2275,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 if state_window is None:
                     ew = _parse_expect_windows(eff_expect_window)
                     state_window = "|".join(ew) if ew else None
+                if want_state and not yielded_reason and not aborted_reason:
+                    state_window = _state_target(state_window)
                 state_txt, _hwnd, _reg = capture_window_state_text(
                     state_window,
                     diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]")),

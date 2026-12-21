@@ -450,11 +450,11 @@ def test_cooperative_idle_release():
     owner.cooperative = True
     owner._state = "ai"
     owner._last_end = 100
-    assert not owner._tick_locked(111)
+    assert not owner._tick_locked(129.99)
     owner._active_calls = 1
-    assert not owner._tick_locked(113)
+    assert not owner._tick_locked(131)
     owner._active_calls = 0
-    assert owner._tick_locked(114) and owner._state == "ready"
+    assert owner._tick_locked(132) and owner._state == "ready"
 
 
 def test_recheck_between_steps_never_clicks_a_new_target(scene, run_batch):
@@ -1354,6 +1354,26 @@ def test_menu_of_accepts_untitled_popup_pane_and_rejects_titled_popup(monkeypatc
     assert not ws.menu_of(12, 14)
 
 
+@pytest.mark.parametrize("case", ["list", "other_thread", "mixed", "modal", "disabled", "caption"])
+def test_borderless_list_never_allows_general_input(monkeypatch, case):
+    from windows_mcp.desktop import window_scope as ws
+    gw = ws.win32gui
+    monkeypatch.setattr(gw, "IsWindowVisible", lambda _: True)
+    monkeypatch.setattr(gw, "IsWindowEnabled", lambda h: h != 12 or case != "disabled")
+    monkeypatch.setattr(gw, "GetWindow", lambda h, flag: 12 if h == 13 else 0)
+    monkeypatch.setattr(gw, "GetClassName", lambda _: "#32770" if case=="modal" else "Host")
+    monkeypatch.setattr(gw, "GetWindowLong", lambda *_: ws.win32con.WS_CAPTION if case=="caption" else 0)
+    monkeypatch.setattr(gw, "GetWindowText", lambda _: "")
+    monkeypatch.setattr(ws.win32process, "GetWindowThreadProcessId",
+                        lambda h: (h if case=="other_thread" else 3, 7))
+    children = [SimpleNamespace(ControlTypeName="ListControl")] * (2 if case=="mixed" else 1)
+    host = SimpleNamespace(ControlTypeName="WindowControl", GetChildren=lambda: children)
+    monkeypatch.setattr(ws.uia, "ControlFromHandle", lambda _: host)
+    assert batch._step_menu(dict(op="pick_item"), 12, 13) == (case=="list")
+    for op in ("click_idx", "shortcut", "paste"):
+        assert not batch._step_menu(dict(op=op), 12, 13)
+
+
 def test_paste_blocked_while_cut_transfer_pending(scene, run_batch):
     batch._clipboard_seq.side_effect = [10, 11, 11, 11]
     result = run_batch(steps=[dict(op="shortcut", keys="ctrl+x"),
@@ -1489,7 +1509,7 @@ def test_disabled_document_bound_dialog_dropdown(scene, run_batch, monkeypatch, 
     assert scene.desktop.shortcut.call_count == (1 if bad=="lost_owner" else 0 if bad else 2), result
 
 
-@pytest.mark.parametrize("method", ["Invoke", "Select", "stale", "changed"])
+@pytest.mark.parametrize("method", ["Invoke", "Select", "stale", "changed", "named", "missing", "duplicate"])
 def test_palette_item_dialog_revision(scene, run_batch, monkeypatch, method):
     scene.fg.return_value = 23
     item = scene.app
@@ -1508,8 +1528,15 @@ def test_palette_item_dialog_revision(scene, run_batch, monkeypatch, method):
     state.capture_window_state_text("Format")
     if method=="changed":
         item.GetRuntimeId=lambda:[999]
-    result=run_batch(window="Doc",steps=[dict(op="click_idx",window="Format",index=0,rev=1 if method=="stale" else 2)])
-    assert invoke.call_count==int(method=="Invoke"), result
+    if method in ("named", "missing", "duplicate"):
+        tree = SimpleNamespace(ControlTypeName="ListControl",
+                               GetChildren=lambda: [item] * (2 if method=="duplicate" else 1))
+        monkeypatch.setattr(state.uia, "ControlFromHandle", lambda hwnd: tree)
+        step = dict(op="pick_item", window="Format", text="absent" if method=="missing" else item.Name)
+    else:
+        step = dict(op="click_idx",window="Format",index=0,rev=1 if method=="stale" else 2)
+    result=run_batch(window="Doc",steps=[step])
+    assert invoke.call_count==int(method in ("Invoke","named")), result
     assert select.call_count==int(method=="Select"), result
     batch._fast_click.assert_not_called()
 
@@ -1629,3 +1656,16 @@ def test_spinner_resolves_through_host_pane(isolated_cursor,monkeypatch):
         batch._run_step(sc.desktop,sc.owner,step)
     vp.SetValue.assert_not_called()
     assert sc.desktop.shortcut.call_args_list==[call("ctrl+a"),call("2")]
+
+
+@pytest.mark.parametrize("case", ["exact", "ambiguous", "unrelated", "changed", "warning"])
+def test_batch_state_follows_only_unique_owned_dialog(monkeypatch, case):
+    monkeypatch.setattr(batch, "find_matching_windows", lambda title: [
+        dict(hwnd=1 if title=="Doc" else 2, title=title)
+    ] * (2 if case=="ambiguous" and title=="Dialog" else 1))
+    monkeypatch.setattr(batch, "_foreground_root", Mock(side_effect=[2, 3 if case=="changed" else 2]))
+    monkeypatch.setattr(batch, "owned_by", lambda a,b: case!="unrelated")
+    monkeypatch.setattr(batch, "input_warning", lambda h: case=="warning")
+    monkeypatch.setattr(batch, "menu_of", lambda a,b: False)
+    monkeypatch.setattr(batch, "surface_title", lambda h: "Dialog")
+    assert batch._state_target("Doc") == ("Dialog" if case=="exact" else "Doc")

@@ -59,6 +59,26 @@ def menu_of(root, child):
         return False
 
 
+def owned_list_window(root, child):
+    """Borderless list hosts without WS_POPUP. Never authorize keyboard input."""
+    if not owned_by(root, child):
+        return False
+    try:
+        if (not win32gui.IsWindowEnabled(root)
+                or win32gui.GetWindow(child, win32con.GW_OWNER) != root
+                or win32process.GetWindowThreadProcessId(root) != win32process.GetWindowThreadProcessId(child)
+                or win32gui.GetWindowLong(child, win32con.GWL_STYLE) & win32con.WS_CAPTION
+                or win32gui.GetWindowText(child) or win32gui.GetClassName(child) == "#32770"):
+            return False
+        node = uia.ControlFromHandle(child)
+        if node.ControlTypeName != "WindowControl":
+            return False
+        children = node.GetChildren()
+        return len(children) == 1 and children[0].ControlTypeName == "ListControl"
+    except Exception:
+        return False
+
+
 def surface_title(hwnd):
     try:
         return win32gui.GetWindowText(hwnd)[:100]

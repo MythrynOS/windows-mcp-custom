@@ -23,7 +23,7 @@ from mcp.types import ToolAnnotations
 from PIL import ImageGrab
 
 from windows_mcp import uia
-from windows_mcp.desktop.text_finder import escape_guard
+from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard
 from windows_mcp.desktop.window_access import input_warning
 from windows_mcp.desktop.window_scope import owned_by, popup_hit
 from windows_mcp.desktop.window_identity import application, matches_application
@@ -333,6 +333,50 @@ def popup_action(root, active, index, rev):
             or root == active):
         return None
     element = _LAST_ELEMENTS.get(root, {}).get(index)
+    return _popup_target(root, active, element, lambda: (
+        _LAST_REVS.get(root) == rev and _LAST_SURFACE.get(root) == active
+    ))
+
+
+def popup_list_item(root, active, name):
+    """Resolve one visible exact list item on the active popup, without touching revisions."""
+    try:
+        stack = [uia.ControlFromHandle(active)]
+        match = None
+        for i in range(400):
+            if not stack:
+                break
+            if i % 16 == 0:
+                escape_guard.check()
+            node = stack.pop()
+            if node.ControlTypeName == "ListItemControl":
+                if (node.Name or "").strip() != name or node.IsOffscreen:
+                    continue
+                if match or not node.IsEnabled:
+                    return None
+                r = node.BoundingRectangle
+                if r.right <= r.left or r.bottom <= r.top:
+                    return None
+                match = dict(type="ListItem", name=name, enabled=True,
+                             x=(r.left+r.right)//2, y=(r.top+r.bottom)//2,
+                             bounds=(r.left, r.top, r.right, r.bottom),
+                             key=_stable_element_key(node, "ListItem", name, {}),
+                             patterns=_detect_patterns(node)[0])
+            else:
+                children = node.GetChildren()
+                if len(children) + len(stack) + i >= 400:
+                    return None
+                stack.extend(children)
+        if not stack and match:
+            return _popup_target(root, active, match, lambda: True)
+    except EscapeAbortedError:
+        raise
+    except Exception:
+        logger.debug("List item lookup failed", exc_info=True)
+    return None
+
+
+def _popup_target(root, active, element, current):
     if (not element or not element["enabled"]
             or element["type"] not in ("Button", "MenuItem", "ListItem") or not element["name"]
             or not element["key"].startswith("rid:")):
@@ -374,8 +418,7 @@ def popup_action(root, active, index, rev):
                     method = "Select"
                 else:
                     return None
-                if (pattern and popup_hit(root, active, x, y) == hit and _LAST_REVS.get(root) == rev
-                        and _LAST_SURFACE.get(root) == active):
+                if (pattern and popup_hit(root, active, x, y) == hit and current()):
                     return element, getattr(pattern, method), method
                 return None
             if node.ControlTypeName not in ("ImageControl", "TextControl"):
