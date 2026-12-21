@@ -201,6 +201,23 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
             raise ValueError(f"第 {i} 步 {op} 需要 name 或 window 指定目标。")
         if op in ("paste_grid", "select_cell", "read_cells"):
             validate_grid_step(step)
+        if op in ("fill", "verify"):
+            if "wait_after" in step:
+                _parse_wait(step["wait_after"])
+            role = step.get("role", "Edit")
+            if not isinstance(step.get("text"), str) or not step["text"].strip():
+                raise ValueError("fill/verify 需要完整控件名称 text。")
+            if role not in ("Edit", "TabItem", "ListItem", "RadioButton", "Button", "Text", "CheckBox"):
+                raise ValueError("verify 不支持该 role。")
+            if op == "fill" or "value" in step:
+                if role != "Edit" or not isinstance(step.get("value"), str):
+                    raise ValueError("输入框需要字符串 value。")
+            if "selected" in step and (step["selected"] is not True or role not in ("TabItem","ListItem","RadioButton")):
+                raise ValueError("selected=true 仅适用于选项控件。")
+            if "timeout" in step and not 0 <= _parse_wait(step["timeout"]) <= 2:
+                raise ValueError("fill/verify timeout 需在 0–2 秒。")
+            if any(k not in ("op","action","window","role","text","value","selected","wait_after","timeout") for k in step):
+                raise ValueError("fill/verify 参数不支持，请核对字段。")
         if op == "activate":
             if (step.get("role") not in ("Button", "TabItem", "ListItem", "RadioButton")
                     or not isinstance(step.get("text"), str) or not step["text"].strip()):
@@ -476,7 +493,9 @@ def _step_guard(cfg, step, idx, owner):
             _sleep_interruptible(0.025)
             fg = _foreground_root()
     if (fg != parent and not child and not _popup_index(step)
-            and cfg.get("last_shortcut") and owned_by(parent, fg)):
+            and (cfg.get("last_shortcut") or (
+                cfg.get("last_button") and step["op"] in ("verify", "fill", "activate")
+            )) and owned_by(parent, fg)):
         # After a menu shortcut an owned window can survive briefly. Only wait
         # for it to close; never send Esc, refocus, or replay the shortcut.
         for _ in range(18):
@@ -496,7 +515,8 @@ def _step_guard(cfg, step, idx, owner):
             return None
         # Wait only while the original document stays active. No reactivation,
         # no retry after dispatch, no waiting through an unrelated foreground.
-        deadline = time.monotonic() + 0.45
+        local_step = step["op"] in ("activate", "fill", "verify")
+        deadline = time.monotonic() + (1.2 if local_step else 0.45)
         while parent == fg and time.monotonic() < deadline:
             if _cooperating(owner) and owner.interaction_epoch != owner.checked_epoch:
                 return "[FOCUS_CHANGED] 等待弹窗时有用户输入，重新检查目标。"
@@ -1134,7 +1154,7 @@ def _run_step(
     _charge_op(cfg, 1)
 
     if op in {"click", "click_idx", "pick_item", "click_text", "invoke_text", "expand_text", "set_value",
-              "activate", "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
+              "verify", "fill", "activate", "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
@@ -1693,11 +1713,17 @@ def _run_step(
             raise RuntimeError(f"等待文字 {query!r} 超时 ({timeout:.1f}s)")
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
-    if op in ("graphic", "set_number", "activate") and (not bound or dest != fg):
+    if op in ("graphic", "set_number", "activate", "fill", "verify") and (not bound or dest != fg):
         raise _BatchYield("[FOCUS_CHANGED] 需绑定当前前台窗口。")
+    if op in ("fill", "verify"):
+        result = pointer_ops.field_action(owner, fg, step, _sleep_interruptible)
+        if "wait_after" in step:
+            _sleep_interruptible(wait_after)
+        return result
     if op == "activate":
         state = pointer_ops.activate(owner, fg, step["role"], step["text"], _sleep_interruptible)
-        _sleep_interruptible(wait_after)
+        if state == "invoked" or "wait_after" in step:
+            _sleep_interruptible(wait_after)
         return f"activate({step['role']},{state})"
     if op == "graphic":
         point = _parse_point(step["loc"], "loc")
@@ -2007,7 +2033,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. Prefer graphic(mode=place,loc=[x,y],to=[left,top]) for an already focused selected graphic, else inspect then place with token. Avoid repeated arrow batches. graphic(loc,mode=inspect|select|place|move|nudge,token,to,direction,count). Group activate(role=TabItem|ListItem|RadioButton|Button,text=exact label) steps in one Batch. Use the full window title, set_number(index,rev,value). Batch known dialog steps together. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. Prefer graphic(mode=place,loc=[x,y],to=[left,top]) for an already focused selected graphic, else inspect then place with token. Avoid repeated arrow batches. graphic(loc,mode=inspect|select|place|move|nudge,token,to,direction,count). Group activate(role=TabItem|ListItem|RadioButton|Button,text=exact label) steps in one Batch. Use the full window title, set_number(index,rev,value). Batch known dialog steps together. fill(text=exact Edit name,value=string) verifies twice. verify(role,text[,value or selected=true]) waits for a unique enabled target. Chain these after activate without intermediate snapshots. Never replay uncertain input. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -2179,6 +2205,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 activity.update(step["op"], idx, len(parsed_steps))
                 summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 ctx_cfg["last_shortcut"] = step["op"] == "shortcut"
+                ctx_cfg["last_button"] = step["op"] == "activate" and step.get("role") == "Button"
                 done_summaries.append(f"{idx}. {summary}")
             except EscapeAbortedError as exc:
                 done_summaries.append(f"{idx}. ABORTED(esc)")
@@ -2209,7 +2236,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 failed_count += 1
                 msg = f"第 {idx} 步 ({step['op']}) 失败: {exc}"
                 done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
-                if stop_flag:
+                if stop_flag or step["op"] in ("fill", "verify", "activate"):
                     aborted_reason = msg
                     break
 
@@ -2281,6 +2308,10 @@ def register(mcp, *, get_desktop, get_analytics):
         need_state_text = (want_state or (bool(yielded_reason) and not (auto_shot and want_shot))
                            or (bool(loaded_recipe_name) and not succeeded)
                            or (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]")))
+        # New local checks don't need a full potentially sensitive form dump on failure.
+        if (yielded_reason and step["op"] in ("fill", "verify") and not want_state
+                and not loaded_recipe_name):
+            need_state_text = False
         state_block = ""
         t_state = 0.0
         state_t0 = time.perf_counter()
@@ -2340,6 +2371,10 @@ def register(mcp, *, get_desktop, get_analytics):
             return (f"[Recipe={loaded_recipe_name}] " + base) if loaded_recipe_name else base
 
         detail = "\n".join(done_summaries)
+        if (succeeded and len(parsed_steps) >= 3 and len(done_summaries) == len(parsed_steps)
+                and all(s["op"] in ("activate", "verify", "fill") for s in parsed_steps)
+                and all("invoked" not in line for line in done_summaries)):
+            detail = f"已核对 {len(parsed_steps)} 步，填写 {sum(s['op']=='fill' for s in parsed_steps)} 项。"
         tail = recipe_saved_note + collected_block + state_block
 
         if not want_shot and not save_path:

@@ -97,3 +97,15 @@ graphic 不移动系统鼠标，不使用剪贴板或回落为坐标点击。它
 ### 已知界面的连续操作
 
 绑定窗口后，Batch 内可组合 `{"op":"activate","role":"TabItem","text":"显示"}` 等步骤。支持 TabItem、RadioButton、ListItem 和 Button。每步重新定位唯一完整名称，检查命中和焦点。前三项读回选中结果，Button 只确认派发，业务结果仍需核对。
+
+### 表单填写和局部验证
+
+在 Batch 中绑定完整窗口标题，先观察可用的控件名。已知路径可以连续执行以下步骤。
+
+```json
+[{"op":"activate","role":"TabItem","text":"高级"},
+ {"op":"fill","text":"显示名称","value":"示例"},
+ {"op":"verify","role":"ListItem","text":"默认","selected":true}]
+```
+
+fill 仅写入可命中且完整名称唯一的普通 Edit，通过 ValuePattern 一次替换全部内容并两次读回，已有相同值时不写入。verify 只读检查当前窗口内唯一、可见、启用的指定控件，可核对 Edit 的 value 或选项的 selected=true。timeout 单位为秒，默认 1.2，每次等待最多 2 秒，不含系统调用本身。重绘只重复查询，遇到身份不明、输入不确定或验证失败即停。只确认按钮派发并不能证明文件已经保存。跨窗口操作仍需验证归属和完整标题。成功的连续核对步骤精简返回，必要时显式请求 return_state。

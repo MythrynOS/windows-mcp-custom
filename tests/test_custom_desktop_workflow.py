@@ -1761,3 +1761,64 @@ def test_confirm_parent_selection_by_identity(monkeypatch):
     parent.GetPattern = lambda _: SimpleNamespace(GetSelection=lambda: [item])
     assert ptr._selected(item, selection)
     assert not ptr._selected(other, selection)
+
+@pytest.mark.parametrize("case", ["write", "same", "delayed", "readonly", "protected", "other",
+                                  "ambiguous", "repaint", "uncertain", "ignored", "replaced", "drift"])
+def test_local_fill_is_verified_without_replay(isolated_cursor, monkeypatch, case):
+    sc = isolated_cursor
+    ptr = batch.pointer_ops
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda _: (1,42))
+    monkeypatch.setattr(ptr.uia, "CreatePropertyCondition", lambda *a: None)
+    sc.app.ControlTypeName = "EditControl"
+    sc.app.ProcessId = 43 if case=="other" else 42
+    sc.app.IsPassword = case=="protected"
+    pattern = SimpleNamespace(IsReadOnly=case=="readonly", Value="target" if case=="same" else "old")
+    sc.app.GetPattern = lambda _:pattern
+    reads = []
+    def lookup(*args):
+        reads.append(1)
+        if len(reads)==1:
+            if case=="delayed":
+                return []
+            if case=="repaint":
+                raise OSError()
+        if case=="drift" and len(reads)>2:
+            pattern.Value="old"
+        if case=="replaced" and len(reads)>1:
+            import copy
+            return [copy.copy(sc.app)]
+        return [sc.app]*(2 if case=="ambiguous" else 1)
+    sc.root.FindAll=lookup
+    def write(value, waitTime):
+        if case!="ignored":
+            pattern.Value=value
+        if case=="uncertain":
+            raise OSError()
+    pattern.SetValue=Mock(side_effect=write)
+    def run():
+        return ptr.field_action(sc.owner,12,dict(op="fill",text="Save",value="target"),lambda _:None)
+    if case in ("write","same","delayed","repaint","uncertain"):
+        assert "verified" in run()
+    else:
+        with pytest.raises(ptr.PointerStop):
+            run()
+    assert pattern.SetValue.call_count == int(case not in ("same","readonly","protected","other","ambiguous"))
+    sc.desktop.shortcut.assert_not_called()
+
+
+@pytest.mark.parametrize("step", [dict(op="fill",text="N"),dict(op="verify",text="N",selected=True),
+                                  dict(op="verify",text="N",timeout=3),dict(op="verify",text="N",typo="O")])
+def test_form_validation_precedes_input(run_batch, scene, step):
+    with pytest.raises(ValueError):
+        run_batch(steps=[dict(op="shortcut",keys="tab"),step])
+    scene.desktop.shortcut.assert_not_called()
+
+
+def test_failed_verification_blocks_following_step_even_when_optional(run_batch, scene, monkeypatch):
+    monkeypatch.setattr(batch,"find_matching_windows",lambda _: [dict(hwnd=12,title="app")])
+    check=Mock(side_effect=batch._BatchYield("[ITEM_UNRESOLVED] stop"))
+    monkeypatch.setattr(batch.pointer_ops,"field_action",check)
+    result=run_batch(window="app",stop_on_error=False,
+                     steps=[dict(op="verify",text="N",value="private"),dict(op="shortcut",keys="enter")])
+    assert "ITEM_UNRESOLVED" in result and "private" not in result and check.called
+    scene.desktop.shortcut.assert_not_called()

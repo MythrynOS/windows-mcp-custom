@@ -1,5 +1,7 @@
 """Cooperative mouse operations target visible UIA elements, never the user's cursor."""
 
+import time
+
 import win32gui
 import win32con
 import win32process
@@ -169,6 +171,117 @@ def _selected(ctrl, pattern):
         return False
 
 
+def _local_target(owner, hwnd, role, name, wait, timeout, predicate=None):
+    """Poll exact UIA matches only. Never retry input, adopt another HWND or pick a duplicate."""
+    from windows_mcp.desktop.control import ControlBlocked
+    from windows_mcp.desktop.text_finder import EscapeAbortedError
+
+    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    condition = uia.CreatePropertyCondition(uia.PropertyId.NameProperty, name)
+    deadline = time.monotonic() + timeout
+    for delay in (0, .015, .035, .07, .12, .18, .25, .3, .4, .5, .6):
+        wait(min(delay, max(0, deadline-time.monotonic())))
+        owner.checkpoint_current()
+        _check_selection(owner)
+        if foreground() != hwnd or win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+            raise PointerStop("[FOCUS_CHANGED] 绑定窗口已变化。")
+        try:
+            root = uia.ControlFromHandle(hwnd)
+            matches = [c for c in root.FindAll(uia.TreeScope.TreeScope_Descendants, condition)
+                       if c.ControlTypeName == role+"Control" and c.Name == name and not c.IsOffscreen]
+            if len(matches) > 1:
+                raise PointerStop(f"[ITEM_UNRESOLVED] 存在多个同名 {role}，未选择。")
+            if matches:
+                ctrl = matches[0]
+                if ctrl.ProcessId != pid:
+                    raise PointerStop("[RECHECK_TARGET] 控件不属于指定进程。")
+                if ctrl.IsEnabled and (predicate is None or predicate(ctrl)):
+                    owner.checkpoint_current()
+                    _check_selection(owner)
+                    if foreground() != hwnd:
+                        raise PointerStop("[FOCUS_CHANGED] 查询期间目标失焦。")
+                    return root, condition, ctrl
+        except (PointerStop, ControlBlocked, EscapeAbortedError):
+            raise
+        except Exception:
+            pass  # A read-only query can race a UIA subtree replacement.
+        if time.monotonic() >= deadline:
+            break
+    raise PointerStop(f"[ITEM_UNRESOLVED] 未确认指定 {role} 的可用状态。")
+
+
+def field_action(owner, hwnd, step, wait):
+    """One optional ValuePattern write. Verify locally, including after provider errors."""
+    from windows_mcp.desktop.control import ControlBlocked
+    from windows_mcp.desktop.text_finder import EscapeAbortedError
+    write = step["op"] == "fill"
+    role, name = step.get("role", "Edit"), step["text"]
+    timeout = min(2.0, float(step.get("timeout", 1.2)))
+    value = step.get("value")
+    sent = False
+    identity = None
+
+    def pattern(ctrl):
+        if ctrl.IsPassword:
+            raise PointerStop("[FIELD_PROTECTED] 禁止读取或写入密码框。")
+        vp = ctrl.GetPattern(PatternId.ValuePattern)
+        if vp is None:
+            raise PointerStop("[ITEM_UNRESOLVED] 无法原生核对输入框。")
+        return vp
+
+    def satisfied(ctrl):
+        if identity is not None and not uia.ControlsAreSame(identity, ctrl):
+            raise PointerStop("[ACTION_UNCERTAIN] 输入框已替换，禁止自动重放。")
+        if value is not None:
+            return pattern(ctrl).Value == value
+        if step.get("selected"):
+            return _selected(ctrl, ctrl.GetPattern(PatternId.SelectionItemPattern))
+        return True
+
+    def locate(test):
+        return _local_target(owner, hwnd, role, name, wait, timeout, test)[2]
+
+    try:
+        if not write:
+            locate(satisfied)
+            return "verify(ok)"
+        identity = locate(None)
+        vp = pattern(identity)
+        if vp.Value == value:
+            wait(.035)
+            locate(satisfied)
+            return "fill(unchanged,verified)"
+        if vp.IsReadOnly:
+            raise PointerStop("[FIELD_READONLY] 输入框只读。")
+        l,t,r,b = _box(identity)
+        x,y = (l+r)//2, (t+b)//2
+        if (l>=r or t>=b or not uia.ControlsAreSame(element(owner, hwnd, x, y), identity)
+                or identity.Name != name or identity.IsPassword or _box(identity) != (l,t,r,b)):
+            raise PointerStop("[RECHECK_TARGET] 输入框已变化或被遮挡。")
+        guard(owner, hwnd, x, y)
+        activity.update(hit={"x":x, "y":y, "pulse":True})
+        sent = True
+        try:
+            vp.SetValue(value, waitTime=0)
+        except (ControlBlocked, EscapeAbortedError, PointerStop):
+            raise
+        except Exception:
+            pass  # Some providers return failure after applying the edit.
+        owner.record_step_current()
+        locate(satisfied)
+        wait(.035)
+        locate(satisfied)
+        return "fill(verified)"
+    except (ControlBlocked, EscapeAbortedError):
+        raise
+    except Exception as exc:
+        if sent:
+            raise PointerStop("[ACTION_UNCERTAIN] 已尝试填写，未通过两次读回，禁止重复写入。") from exc
+        if isinstance(exc, PointerStop):
+            raise
+        raise PointerStop("[ITEM_UNRESOLVED] 无法验证控件。") from exc
+
+
 def activate(owner, hwnd, role, name, wait):
     """Fresh, exact UIA lookup between dialog steps. No stale index, OCR or click fallback."""
     from windows_mcp.desktop.control import ControlBlocked
@@ -177,21 +290,7 @@ def activate(owner, hwnd, role, name, wait):
         raise PointerStop("[ITEM_UNRESOLVED] 需要完整控件名称和类型。")
     pid = win32process.GetWindowThreadProcessId(hwnd)[1]
     try:
-        condition = uia.CreatePropertyCondition(uia.PropertyId.NameProperty, name)
-        root = uia.ControlFromHandle(hwnd)
-        for delay in (0, 0.04, 0.10):
-            wait(delay)
-            owner.checkpoint_current()
-            _check_selection(owner)
-            if foreground() != hwnd:
-                raise PointerStop("[FOCUS_CHANGED] 绑定窗口已变化。")
-            matches = [c for c in root.FindAll(uia.TreeScope.TreeScope_Descendants, condition)
-                       if c.ControlTypeName == role+"Control" and c.Name == name and not c.IsOffscreen]
-            if matches:
-                break
-        if len(matches) != 1:
-            raise PointerStop(f"[ITEM_UNRESOLVED] 同名可见 {role} 数量 {len(matches)}，请核对当前界面。")
-        ctrl = matches[0]
+        root, condition, ctrl = _local_target(owner, hwnd, role, name, wait, .8)
         left, top, right, bottom = bounds = _box(ctrl)
         if not ctrl.IsEnabled or ctrl.ProcessId != pid or left >= right or top >= bottom:
             raise PointerStop("[RECHECK_TARGET] 控件已不可用。")
@@ -217,12 +316,19 @@ def activate(owner, hwnd, role, name, wait):
     if role == "Button":
         dispatch(owner, hwnd, x, y, hit, lambda: pattern.Invoke(waitTime=0), parent=parent)
         return "invoked"
-    dispatch(owner, hwnd, x, y, hit, lambda: pattern.Select(waitTime=0), parent=parent)
-    for delay in (0.015, 0.04, 0.10, 0.18):
+    try:
+        dispatch(owner, hwnd, x, y, hit, lambda: pattern.Select(waitTime=0), parent=parent)
+    except PointerStop as exc:
+        if not str(exc).startswith("[ACTION_UNCERTAIN]"):
+            raise
+        # Confirm an ambiguous selection by reading only, never by dispatching twice.
+        owner.record_step_current()
+    for delay in (0.015, 0.04, 0.10, 0.18, 0.25):
         wait(delay)
         guard(owner, hwnd, x, y)
         try:
-            if _selected(ctrl, pattern) and ctrl.Name == name:
+            if (_selected(ctrl, pattern) and ctrl.Name == name and not ctrl.IsOffscreen
+                    and _box(ctrl) == bounds and ctrl.IsEnabled):
                 return "selected"
         except Exception:
             pass

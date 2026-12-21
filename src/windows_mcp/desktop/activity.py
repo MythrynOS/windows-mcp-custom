@@ -24,7 +24,8 @@ _ACTIONS = {
     "set_value": "填写控件", "paste": "粘贴", "paste_grid": "整块录入表格",
     "select_cell": "定位单元格", "read_cells": "核对表格",
     "read": "读取界面", "expect": "核对界面", "wait_text": "等待界面",
-    "click_text": "定位并点击", "click_idx": "点击控件", "pick_item": "选择列表项", "drag": "拖动",
+    "click_text": "定位并点击", "fill": "填写并复核", "verify": "核对控件", "activate": "操作控件",
+    "click_idx": "点击控件", "pick_item": "选择列表项", "drag": "拖动",
     "ensure_window": "定位窗口", "switch": "切换窗口", "wait": "等待",
     "yield": "暂停本批操作",
 }
