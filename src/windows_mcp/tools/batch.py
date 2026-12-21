@@ -201,17 +201,22 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
             raise ValueError(f"第 {i} 步 {op} 需要 name 或 window 指定目标。")
         if op in ("paste_grid", "select_cell", "read_cells"):
             validate_grid_step(step)
+        if op == "activate":
+            if (step.get("role") not in ("Button", "TabItem", "ListItem", "RadioButton")
+                    or not isinstance(step.get("text"), str) or not step["text"].strip()):
+                raise ValueError("activate 需要 role=Button/TabItem/ListItem/RadioButton 和完整 text。")
         if op == "graphic":
             mode = step.get("mode", "inspect")
-            if mode not in ("inspect", "select", "move", "nudge"):
-                raise ValueError("graphic.mode 仅支持 inspect、select、move、nudge。")
+            if mode not in ("inspect", "select", "move", "nudge", "place"):
+                raise ValueError("graphic.mode 仅支持 inspect、select、move、nudge、place。")
             if mode == "nudge":
                 if (step.get("direction") not in ("left", "right", "up", "down")
                         or type(step.get("count", 1)) is not int or not 1 <= step.get("count", 1) <= 16):
                     raise ValueError("nudge 需要方向和 1–16 次移动。")
-            if mode != "inspect" and not (isinstance(step.get("token"), str) and step["token"]):
+            if mode != "inspect" and (mode != "place" or "token" in step) and not (
+                    isinstance(step.get("token"), str) and step["token"]):
                 raise ValueError("先用 graphic inspect 获取对象 token。")
-            if mode == "move":
+            if mode in ("move", "place"):
                 _parse_point(step.get("to"), "to")
         if op == "set_number":
             if (type(step.get("value")) is not int or type(step.get("index")) is not int
@@ -1129,7 +1134,7 @@ def _run_step(
     _charge_op(cfg, 1)
 
     if op in {"click", "click_idx", "pick_item", "click_text", "invoke_text", "expand_text", "set_value",
-              "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
+              "activate", "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
         fg = _foreground_root()
         bound = step.get("window") or cfg.get("default_window")
         dest = resolve_window_hwnd(bound)[0] if bound else fg
@@ -1688,19 +1693,29 @@ def _run_step(
             raise RuntimeError(f"等待文字 {query!r} 超时 ({timeout:.1f}s)")
         return f"wait_text({query!r}@{hit['x']},{hit['y']},{hit['source']})"
 
-    if op in ("graphic", "set_number") and (not bound or dest != fg):
+    if op in ("graphic", "set_number", "activate") and (not bound or dest != fg):
         raise _BatchYield("[FOCUS_CHANGED] 需绑定当前前台窗口。")
+    if op == "activate":
+        state = pointer_ops.activate(owner, fg, step["role"], step["text"], _sleep_interruptible)
+        _sleep_interruptible(wait_after)
+        return f"activate({step['role']},{state})"
     if op == "graphic":
         point = _parse_point(step["loc"], "loc")
         desktop._validate_screen_point(*point)
         mode = step.get("mode", "inspect")
-        target = _parse_point(step["to"], "to") if mode == "move" else None
+        target = _parse_point(step["to"], "to") if mode in ("move", "place") else None
         if target:
             desktop._validate_screen_point(*target)
         if mode == "nudge":
             _charge_op(cfg, step.get("count", 1) - 1)
+        def charge(box):
+            if cfg.get("ops_used", 0) >= cfg.get("ops_limit", _MAX_TOTAL_OPS):
+                raise _BatchYield(f"[RECHECK_TARGET] 本批动作预算已用完，当前边界 {box}。请重新核对目标。")
+            _charge_op(cfg)
+
+        arrow = desktop.graphic_arrow if mode == "place" else desktop.shortcut
         outcome = pointer_ops.graphic(owner, fg, point, mode, step.get("token"), target,
-                                      _sleep_interruptible, shortcut=desktop.shortcut,
+                                      _sleep_interruptible, shortcut=arrow, charge=charge,
                                       direction=step.get("direction"), count=step.get("count", 1))
         return "graphic=" + json.dumps(outcome, ensure_ascii=False)
     if op == "set_number":
@@ -1992,7 +2007,7 @@ def _encode_image_bytes(
 def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. graphic(loc,mode=inspect|select|move|nudge,token,to,direction,count), set_number(index,rev,value). Batch known dialog steps together. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch.',
+        description='Run ordered desktop steps in one call. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. The paste step uses keyboard focus when loc is omitted. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. Prefer graphic(mode=place,loc=[x,y],to=[left,top]) for an already focused selected graphic, else inspect then place with token. Avoid repeated arrow batches. graphic(loc,mode=inspect|select|place|move|nudge,token,to,direction,count). Group activate(role=TabItem|ListItem|RadioButton|Button,text=exact label) steps in one Batch. Use the full window title, set_number(index,rev,value). Batch known dialog steps together. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch.',
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,

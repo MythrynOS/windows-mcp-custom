@@ -7,6 +7,7 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 
 遵守用户的工具、权限和文件范围。纯桌面任务只用获准的桌面工具，主对话执行，不调用脚本、后台接口或子代理。
 
+- 减少模型往返。已识别的对话框、设置页和列表用同一批连续执行，例如 {"op":"activate","role":"TabItem","text":"显示"}、{"op":"activate","role":"ListItem","text":"紧凑"}。每一步实时按完整名称和类型查找，无需在中间刷新编号。也支持 RadioButton、Button。已授权且明确的按钮才执行，提交后核对状态。遇未知页面、歧义或用户输入先读取状态。不要猜名称。
 - 按需加载工具说明。常规任务先用 Batch，结束时用 ControlStatus。只有需要其他工具时才看它的定义。同一会话参数已知时无需反复读取。
 - 每批传公开短句 progress，禁止隐私、原文或内部推理。用完整标题绑定 window，steps 为动作数组。可把确定的连续操作合并，但弹窗、未知菜单、文件覆盖前先确认目标。
 - 首次定位可用 {"op":"ensure_window","name":"Excel","launch":true}。已有多个工作簿时按完整标题选取。不得覆盖无关文件。窗口、控件不明才用 WindowState。使用最新的 click_idx(index,rev)，[STALE_INDEX] 后按新状态重选。
@@ -36,7 +37,7 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先批量输入与局
 - 打开对话框的批次用 return_state=true，已返回实际对话框完整标题与 rev 时直接使用，不必再查 WindowState。已核对的同类表单按焦点顺序合并定位、填写、切换和读回，遇到未知界面、提交、覆盖提示先停下核对。不要每点一下都等模型。
 - 二级菜单首次查看完整列表项名。再次操作可在同一 Batch 绑定实际对话框，依次发送已核实的展开快捷键和 {"op":"pick_item","text":"列表项完整名称"}，只匹配所属弹层的唯一可见 ListItem。找不到时核对返回状态。ListItem [inv] 或 [sel] 可用 click_idx(index,rev)。主窗口与对话框的 rev 不通用，遇重绘或换页先刷新。
 - 要求固定小数位时，先选数值或百分比类别。复合 Spinner 需先用可见访问键或 Tab 聚焦，核对数字输入框后用 set_number(index,rev,value=2)。verified 仅表示输入框已回读，确认对话框后再核对实际显示。
-- 图形对象先在绑定窗口用 graphic(mode="inspect",loc=[x,y]) 查询边界，勿用普通 click 点画布。选定唯一目标后同一 loc 和 token 用 mode="move",to=[左,上]，仅限 can_move；否则 can_select 时用 select，再用 nudge(direction="right",count=2) 试移并核对新边界。移动后重新 inspect。目标不明、焦点不符或位置未确认时用选择窗格或属性面板，禁止盲剪切、重插或重复移动。
+- 移动图形优先一次定位。绑定完整标题，已选中且聚焦的图形直接 {"op":"graphic","mode":"place","loc":[对象内部屏幕X,对象内部屏幕Y],"to":[目标左边X,目标上边Y]}，坐标取原始屏幕像素，避开侧栏并留边距。未选中时先 graphic(mode="inspect",loc=[x,y])，确认对象后在 place 加 token。读回 verified 和 bounds。不要反复发方向键、截图猜距离、盲剪切或重插。无法验证时用属性面板。
 
 ## 接管与权限
 

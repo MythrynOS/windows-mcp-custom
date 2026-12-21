@@ -1576,6 +1576,13 @@ class Desktop:
             owner.record_step_current()
             sleep(0.003)
 
+    def graphic_arrow(self, direction: str):
+        """Single unmodified key pair. The caller verifies movement before the next pair."""
+        vk = {"left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28}[direction]
+        get_controller().checkpoint_current()
+        _send_shortcut_vk(vk, True)
+        _send_shortcut_vk(vk, False)
+
     def shortcut(self, shortcut: str):
         vks = _shortcut_to_vks(shortcut)
         owner = get_controller()

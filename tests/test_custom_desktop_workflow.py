@@ -1560,7 +1560,7 @@ def test_set_number_requires_visible_readback(isolated_cursor, monkeypatch, fail
     sc.desktop.shortcut.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["select", "move", "nudge", "lost", "stale", "immobile", "underlying"])
+@pytest.mark.parametrize("mode", ["select", "move", "place", "nudge", "lost", "stale", "immobile", "underlying"])
 def test_graphic_never_clicks_through(isolated_cursor, monkeypatch, mode):
     sc = isolated_cursor
     ptr = batch.pointer_ops
@@ -1596,6 +1596,10 @@ def test_graphic_never_clicks_through(isolated_cursor, monkeypatch, mode):
     token=out[0]["token"]
     if mode == "move":
         assert act("move",token)["bounds"] == (100,100,120,120)
+    elif mode=="place":
+        assert act("place") == dict(verified="place", bounds=(100,100,120,120), method="transform")
+        transform.Move.assert_called_once()
+        sc.desktop.shortcut.assert_not_called()
     elif mode=="select":
         assert act(mode,token)["verified"]=="select"
         sel.Select.assert_called_once()
@@ -1669,3 +1673,91 @@ def test_batch_state_follows_only_unique_owned_dialog(monkeypatch, case):
     monkeypatch.setattr(batch, "menu_of", lambda a,b: False)
     monkeypatch.setattr(batch, "surface_title", lambda h: "Dialog")
     assert batch._state_target("Doc") == ("Dialog" if case=="exact" else "Doc")
+
+@pytest.mark.parametrize("case", ["target", "focus", "unexpected", "stalled", "budget", "overshoot", "interrupt"])
+def test_place_tracks_every_step(isolated_cursor, monkeypatch, case):
+    sc = isolated_cursor
+    ptr = batch.pointer_ops
+    obj = sc.app
+    monkeypatch.setattr(ptr.uia, "GetFocusedControl", lambda: obj)
+    sel = SimpleNamespace(IsSelected=True)
+    r = obj.BoundingRectangle
+    sent = []
+    def arrow(key):
+        sent.append(key)
+        if case == "focus":
+            sel.IsSelected = False
+        if case == "stalled":
+            return
+        dist = 15 if case == "overshoot" and len(sent)==1 else 1
+        dx = {"right": dist, "left": -1}.get(key, 0)
+        dy = {"down": 1, "up": -1}.get(key, 0)
+        r.left += dx
+        r.right += dx + (5 if case == "unexpected" else 0)
+        r.top += dy
+        r.bottom += dy
+    def charge(box):
+        if case == "budget":
+            raise ptr.PointerStop("budget")
+        if case == "interrupt" and sent:
+            sc.owner.interaction_epoch += 1
+
+    def place():
+        return ptr._place(sc.owner, 12, obj, ptr._box(obj), (20, 15), sel, arrow, lambda _: None, charge)
+    if case in ("target", "overshoot"):
+        result = place()
+        assert ptr._at_target(result["bounds"], (10,20,30,40), (20,15))
+        assert result["count"] == len(sent)
+    else:
+        with pytest.raises(ptr.PointerStop):
+            place()
+        assert len(sent) == int(case!="budget")
+    sc.point.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["duplicate", "missing", "other", "offscreen", "success", "selected"])
+def test_activate_exact_selection(isolated_cursor, monkeypatch, case):
+    sc = isolated_cursor
+    ptr = batch.pointer_ops
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda _: (1,42))
+    monkeypatch.setattr(ptr.uia, "CreatePropertyCondition", lambda *a: None)
+    sc.app.ControlTypeName = "TabItemControl"
+    sc.app.ProcessId = 43 if case=="other" else 42
+    sc.app.IsOffscreen = case=="offscreen"
+    sc.root.FindAll = lambda *args: [sc.app] * (2 if case=="duplicate" else 0 if case=="missing" else 1)
+    pattern = SimpleNamespace(IsSelected=case=="selected")
+    def select(waitTime):
+        pattern.IsSelected=True
+        return True
+    pattern.Select=Mock(side_effect=select)
+    sc.app.GetPattern=lambda _:pattern
+    def act():
+        return ptr.activate(sc.owner,12,"TabItem","Save",lambda _:None)
+    if case in ("success", "selected"):
+        assert "selected" in act()
+    else:
+        with pytest.raises(ptr.PointerStop):
+            act()
+    assert pattern.Select.call_count==int(case=="success")
+
+
+def test_place_rejects_sidebar_before_input():
+    ptr = batch.pointer_ops
+    panel = Element("Canvas", [7])
+    panel.BoundingRectangle = SimpleNamespace(left=0, top=0, right=250, bottom=250)
+    panel.NativeWindowHandle = 7
+    obj = Element("Drawing", [8], parent=panel)
+    with pytest.raises(ptr.PointerStop, match="OBJECT_UNAVAILABLE"):
+        ptr._check_viewport(obj, (10,20,30,40), (240,200,260,220))
+
+
+def test_confirm_parent_selection_by_identity(monkeypatch):
+    ptr = batch.pointer_ops
+    monkeypatch.setattr(ptr.uia, "ControlsAreSame", lambda a,b: a is b)
+    parent = Element("List", [1])
+    item = Element("Item", [2], parent=parent)
+    other = Element("Item", [3], parent=parent)
+    selection = SimpleNamespace(IsSelected=False)
+    parent.GetPattern = lambda _: SimpleNamespace(GetSelection=lambda: [item])
+    assert ptr._selected(item, selection)
+    assert not ptr._selected(other, selection)

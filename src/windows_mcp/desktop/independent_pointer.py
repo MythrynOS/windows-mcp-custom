@@ -157,6 +157,88 @@ def _native_button(owner, hwnd, x, y):
     return "BM_CLICK:sent"
 
 
+def _selected(ctrl, pattern):
+    if pattern.IsSelected:
+        return True
+    # Some providers expose selection only on the container. Focus alone is
+    # insufficient: compare the actual selected UIA element identities.
+    try:
+        group = ctrl.GetParentControl().GetPattern(PatternId.SelectionPattern)
+        return bool(group and any(uia.ControlsAreSame(ctrl, c) for c in group.GetSelection()))
+    except Exception:
+        return False
+
+
+def activate(owner, hwnd, role, name, wait):
+    """Fresh, exact UIA lookup between dialog steps. No stale index, OCR or click fallback."""
+    from windows_mcp.desktop.control import ControlBlocked
+    from windows_mcp.desktop.text_finder import EscapeAbortedError
+    if role not in ("Button", "TabItem", "ListItem", "RadioButton") or not name:
+        raise PointerStop("[ITEM_UNRESOLVED] 需要完整控件名称和类型。")
+    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    try:
+        condition = uia.CreatePropertyCondition(uia.PropertyId.NameProperty, name)
+        root = uia.ControlFromHandle(hwnd)
+        for delay in (0, 0.04, 0.10):
+            wait(delay)
+            owner.checkpoint_current()
+            _check_selection(owner)
+            if foreground() != hwnd:
+                raise PointerStop("[FOCUS_CHANGED] 绑定窗口已变化。")
+            matches = [c for c in root.FindAll(uia.TreeScope.TreeScope_Descendants, condition)
+                       if c.ControlTypeName == role+"Control" and c.Name == name and not c.IsOffscreen]
+            if matches:
+                break
+        if len(matches) != 1:
+            raise PointerStop(f"[ITEM_UNRESOLVED] 同名可见 {role} 数量 {len(matches)}，请核对当前界面。")
+        ctrl = matches[0]
+        left, top, right, bottom = bounds = _box(ctrl)
+        if not ctrl.IsEnabled or ctrl.ProcessId != pid or left >= right or top >= bottom:
+            raise PointerStop("[RECHECK_TARGET] 控件已不可用。")
+        x, y = (left+right)//2, (top+bottom)//2
+        hit = element(owner, hwnd, x, y)
+        parent = None
+        if not uia.ControlsAreSame(ctrl, hit):
+            if (hit.ControlTypeName not in ("TextControl", "ImageControl")
+                    or not uia.ControlsAreSame(ctrl, hit.GetParentControl())):
+                raise PointerStop("[RECHECK_TARGET] 目标中心被遮挡。")
+            parent = ctrl
+        pattern = ctrl.GetPattern(PatternId.InvokePattern if role=="Button" else PatternId.SelectionItemPattern)
+        if not pattern:
+            raise PointerStop("[ITEM_UNRESOLVED] 控件不支持指定操作。")
+        if ctrl.Name != name or _box(ctrl) != bounds or not ctrl.IsEnabled:
+            raise PointerStop("[RECHECK_TARGET] 控件已变化。")
+        if role != "Button" and _selected(ctrl, pattern):
+            return "already_selected"
+    except (PointerStop, ControlBlocked, EscapeAbortedError):
+        raise
+    except Exception as exc:
+        raise PointerStop("[ITEM_UNRESOLVED] 无法核对当前控件。") from exc
+    if role == "Button":
+        dispatch(owner, hwnd, x, y, hit, lambda: pattern.Invoke(waitTime=0), parent=parent)
+        return "invoked"
+    dispatch(owner, hwnd, x, y, hit, lambda: pattern.Select(waitTime=0), parent=parent)
+    for delay in (0.015, 0.04, 0.10, 0.18):
+        wait(delay)
+        guard(owner, hwnd, x, y)
+        try:
+            if _selected(ctrl, pattern) and ctrl.Name == name:
+                return "selected"
+        except Exception:
+            pass
+        # Selecting can recreate a list. Re-query the same role, label and
+        # bounds for confirmation only, without sending another action.
+        try:
+            current = [c for c in root.FindAll(uia.TreeScope.TreeScope_Descendants, condition)
+                       if c.ControlTypeName == role+"Control" and c.Name == name and not c.IsOffscreen]
+            if (len(current) == 1 and current[0].ProcessId == pid and _box(current[0]) == bounds
+                    and _selected(current[0], current[0].GetPattern(PatternId.SelectionItemPattern))):
+                return "selected"
+        except Exception:
+            pass
+    raise PointerStop("[ACTION_UNCERTAIN] 已派发选中操作但未确认，禁止重放。")
+
+
 def invoke_named_button(owner, hwnd, hit):
     """Prefer the actual UIA button over a coordinate that may hit its container."""
     ctrl = hit.get("ctrl")
@@ -333,7 +415,7 @@ def _graphic_patterns(node):
     return move if move and move.CanMove else None, selection, legacy
 
 
-def graphic(owner, hwnd, point, mode, token, destination, wait, *, shortcut=None, direction=None, count=1):
+def graphic(owner, hwnd, point, mode, token, destination, wait, *, shortcut=None, direction=None, count=1, charge=None):
     """Only act on an observed object. No coordinate clicks or clipboard fallback."""
     from windows_mcp.uia.enums import AccessibleSelection
     from windows_mcp.desktop.control import ControlBlocked
@@ -349,6 +431,16 @@ def graphic(owner, hwnd, point, mode, token, destination, wait, *, shortcut=None
                                   type=node.ControlTypeName, bounds=_box(node),
                                   can_move=bool(move), can_select=bool(selection or legacy)))
             return items
+        focused_only = mode == "place" and not token
+        if focused_only:
+            focused = uia.GetFocusedControl()
+            matches = [key for key, obj in candidates.items() if uia.ControlsAreSame(obj, focused)]
+            if len(matches) != 1:
+                raise PointerStop("[OBJECT_UNAVAILABLE] 需要唯一已聚焦图形，或先 inspect 并给出 token。")
+            token = matches[0]
+            selected = _graphic_patterns(candidates[token])[1]
+            if not selected or not selected.IsSelected:
+                raise PointerStop("[OBJECT_UNAVAILABLE] 无法确认选中状态，请先 inspect。")
         node = candidates.get(token)
         if node is None:
             raise PointerStop("[OBJECT_UNAVAILABLE] 未命中已核实对象，未点击底层控件。")
@@ -357,14 +449,20 @@ def graphic(owner, hwnd, point, mode, token, destination, wait, *, shortcut=None
         if mode == "nudge":
             if not selection or shortcut is None or not selection.IsSelected:
                 raise PointerStop("[OBJECT_UNAVAILABLE] 请先选中对象并核对焦点。")
-        elif mode == "move" and move:
+        elif mode == "place" or (mode == "move" and move):
             tx, ty = destination
             end = tx + bounds[2] - bounds[0], ty + bounds[3] - bounds[1]
             left, top, right, bottom = win32gui.GetWindowRect(hwnd)
             if not (left <= tx < end[0] <= right and top <= ty < end[1] <= bottom):
                 raise PointerStop("[OBJECT_UNAVAILABLE] 移动范围超出绑定窗口。")
             guard(owner, hwnd, tx, ty)
-            perform = lambda: move.Move(tx, ty, waitTime=0)
+            guard(owner, hwnd, end[0]-1, end[1]-1)
+            if mode == "place":
+                _check_viewport(node, bounds, (tx, ty, *end))
+            if move:
+                perform = lambda: move.Move(tx, ty, waitTime=0)
+            elif not selection or not shortcut:
+                raise PointerStop("[OBJECT_UNAVAILABLE] 无原生移动能力，且无法验证选择。")
         elif mode == "select" and selection:
             perform = lambda: selection.Select(waitTime=0)
         elif mode == "select" and legacy:
@@ -380,6 +478,15 @@ def graphic(owner, hwnd, point, mode, token, destination, wait, *, shortcut=None
         raise
     except Exception as exc:
         raise PointerStop("[OBJECT_UNAVAILABLE] 无法确认图形对象，未派发。") from exc
+    if focused_only and (not selection.IsSelected or not uia.ControlsAreSame(node, uia.GetFocusedControl())):
+        raise PointerStop("[RECHECK_TARGET] 已选图形失焦，未移动。")
+    if mode == "place" and not move:
+        try:
+            return _place(owner, hwnd, node, bounds, destination, selection, shortcut, wait, charge)
+        except (PointerStop, ControlBlocked, EscapeAbortedError):
+            raise
+        except Exception as exc:
+            raise PointerStop("[ACTION_UNCERTAIN] 定位中断，请核对当前位置，禁止重放。") from exc
     if mode == "nudge":
         return _nudge(owner, hwnd, node, bounds, selection, shortcut, direction, count, wait)
     guard(owner, hwnd, x, y)
@@ -394,15 +501,99 @@ def graphic(owner, hwnd, point, mode, token, destination, wait, *, shortcut=None
         guard(owner, hwnd, x, y)
         try:
             box = _box(node)
-            if mode == "move":
-                verified = all(abs(a - b) <= 2 for a, b in zip(box[:2], destination))
+            if mode in ("move", "place"):
+                verified = _at_target(box, bounds, destination)
             else:
                 verified = selection.IsSelected if selection else bool(legacy.State & 2)
             if verified:
+                if mode in ("move", "place"):
+                    activity.update(hit={"x": box[0], "y": box[1], "pulse": False})
+                    return dict(verified=mode, bounds=box, method="transform")
                 return dict(verified=mode, bounds=box)
         except Exception:
             break
     raise PointerStop("[ACTION_UNCERTAIN] 无法核实选中状态或位置，先核对界面，禁止重放。")
+
+
+def _check_viewport(node, original, target):
+    """Reject moves outside a visible containing surface before dispatch."""
+    for _ in range(10):
+        node = node.GetParentControl()
+        if not node:
+            break
+        left, top, right, bottom = _box(node)
+        if (left <= original[0] and top <= original[1] and right >= original[2]
+                and bottom >= original[3] and (left, top, right, bottom) != original):
+            if not (left <= target[0] and top <= target[1] and target[2] <= right
+                    and target[3] <= bottom):
+                raise PointerStop(f"[OBJECT_UNAVAILABLE] 目标超出可见区域 {(left, top, right, bottom)}，未移动。")
+        if node.NativeWindowHandle:
+            break
+
+
+def _at_target(box, original, target):
+    return (all(abs(a-b) <= 2 for a, b in zip(box[:2], target))
+            and all(abs((box[i+2]-box[i]) - (original[i+2]-original[i])) <= 1 for i in (0, 1)))
+
+
+def _place(owner, hwnd, node, original, target, selection, shortcut, wait, charge):
+    """Use closed-loop positioning for selected graphics lacking Transform.Move."""
+    box = original
+
+    def check():
+        guard(owner, hwnd, (box[0]+box[2])//2, (box[1]+box[3])//2)
+        if (not node.IsEnabled or node.IsOffscreen or not selection.IsSelected
+                or not uia.ControlsAreSame(node, uia.GetFocusedControl()) or _box(node) != box):
+            raise PointerStop(f"[RECHECK_TARGET] 图形焦点或位置已改变。最后确认 {box}")
+
+    if not selection.IsSelected:
+        guard(owner, hwnd, (box[0]+box[2])//2, (box[1]+box[3])//2)
+        selection.Select(waitTime=0)
+        owner.record_step_current()
+    for _ in range(20):
+        if selection.IsSelected and uia.ControlsAreSame(node, uia.GetFocusedControl()):
+            break
+        wait(0.015)
+    corrections = [0, 0]
+    for sent in range(121):
+        check()
+        if _at_target(box, original, target):
+            wait(0.045)
+            check()
+            activity.update(hit={"x": box[0], "y": box[1], "pulse": False})
+            return dict(verified="place", bounds=box, count=sent, method="arrows")
+        if sent == 120:
+            break
+        axis = 0 if abs(target[0]-box[0]) > 2 else 1
+        delta = target[axis] - box[axis]
+        direction = (("left", "right"), ("up", "down"))[axis][delta > 0]
+        if charge:
+            charge(box)
+        guard(owner, hwnd, *target)
+        activity.update(hit={"x": box[0], "y": box[1], "pulse": False})
+        shortcut(direction)
+        owner.record_step_current()
+        for delay in (0.004, 0.008, 0.016, 0.032, 0.05, 0.08, 0.12, 0.18):
+            wait(delay)
+            guard(owner, hwnd, *target)
+            new = _box(node)
+            if new != box:
+                break
+        shift = new[axis]-box[axis]
+        if (shift * delta <= 0 or abs(shift) > abs(delta)+16
+                or new[1-axis] != box[1-axis] or new[3-axis] != box[3-axis]
+                or abs(new[axis+2]-box[axis+2]-shift) > 1
+                or abs(new[axis+2]-new[axis] - (original[axis+2]-original[axis])) > 1):
+            raise PointerStop(f"[ACTION_UNCERTAIN] 位移不符，已发 {sent+1} 次。最新边界 {new}，禁止重放。")
+        box = new
+        # Some applications accelerate successive presses. Let acceleration decay
+        # before a bounded correction. Never repeat an unconfirmed press.
+        if abs(shift) > abs(delta)+2:
+            corrections[axis] += 1
+            if corrections[axis] > 2:
+                raise PointerStop(f"[RECHECK_TARGET] 无法精确对齐，当前边界 {box}。")
+            wait(0.35)
+    raise PointerStop(f"[RECHECK_TARGET] 已达移动上限，当前位置 {box}。")
 
 
 def _nudge(owner, hwnd, node, box, selection, shortcut, direction, count, wait):
