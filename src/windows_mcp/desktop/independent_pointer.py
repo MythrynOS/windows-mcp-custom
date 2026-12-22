@@ -948,12 +948,13 @@ def click(owner, x, y, hwnd, *, allow_transient: bool = False):
             # 已通过 guard() 的 4 条安全底线（Esc/UIPI/同进程/用户未按键），UIA 误报离屏/不可用时自动走瞬时点击
             return transient_click(owner, hwnd, x, y, wait_after=0.0)
         unsupported()
-    # 显式坐标点击时，UIA ControlFromPoint 在表格/画布上极易穿透浮动图形（如图表/形状）命中底层 DataItem/Document。
-    # 仅对明确的独立具名交互控件走纯 UIA（零光标移动）；其余画布/单元格/容器直接走瞬时借用点击并毫秒归位，避免点穿！
+    # 显式坐标点击时，仅对纯按钮/开关/菜单/超链接走 UIA 零光标直调；
+    # ListItem/TabItem/TreeItem（Qt/eNSP 图标栏、Office 模板卡片、Electron 侧栏等）的 SelectionItem.Select 往往只改高亮不触发业务回调，
+    # 与画布/自绘/图形控件统一走 transient_click（悬停+真点击+收尾+原位归还光标），既不抢鼠标又确保 100% 触发回调！
     safe_uia_types = {
-        "ButtonControl", "TabItemControl", "MenuItemControl",
+        "ButtonControl", "MenuItemControl",
         "CheckBoxControl", "RadioButtonControl", "HyperlinkControl",
-        "ListItemControl", "TreeItemControl", "SplitButtonControl",
+        "SplitButtonControl",
     }
     ctrl_kind = getattr(ctrl, "ControlTypeName", "")
     if allow_transient and ctrl_kind not in safe_uia_types:

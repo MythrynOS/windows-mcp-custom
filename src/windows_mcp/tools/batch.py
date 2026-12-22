@@ -603,9 +603,9 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
             op not in ("click", "click_idx", "click_text", "drag", "move", "scroll")
-            or step["pointer"] not in ("auto", "virtual", "system")
+            or step["pointer"] not in ("auto", "virtual", "transient", "system")
         ):
-            raise ValueError("点击可选 pointer=auto/virtual/system。")
+            raise ValueError("点击可选 pointer=auto/virtual/transient/system。")
         if op == "click_idx" and step.get("index") is None:
             raise ValueError(f"第 {i} 步 click_idx 需要当前 WindowState 的 index 和对应的 rev。")
         if op in ("click_idx", "set_value") and step.get("index") is not None:
@@ -1594,7 +1594,8 @@ def _paste_text(
     field = desktop._focused_control() if require_field else None
     track_field = field is not None and desktop._is_text_field(field)
     is_password = bool(field is not None and desktop._is_password(field))
-    verify = track_field and not is_password
+    want_verify = _as_bool(step.get("verify", True), "verify")
+    verify = track_field and not is_password and (want_verify or expected_field is not None)
     if expected_field is not None and (not verify or not uia.ControlsAreSame(expected_field, field)):
         raise _BatchYield("[RECHECK_TARGET] 输入焦点不在已核对的编辑框，未粘贴。")
     status = ",unverified" if require_field else ""
@@ -1666,7 +1667,7 @@ def _paste_text(
             # Retain the clipboard while the provider is catching up. A single
             # transient match must never authorize a submit.
             expected = text.replace("\r\n", "\n")
-            matched = observed = False
+            matched = observed = observed_nonempty = False
             deadline = time.monotonic() + 1.25
             for delay in (.025, .035, .055, .08, .10, .12, .15, .18, .20, .22, .08):
                 _sleep_interruptible(.045 if matched else delay)
@@ -1674,7 +1675,16 @@ def _paste_text(
                 actual = desktop._read_value(field)
                 check_field()
                 observed |= actual is not None
-                same = actual is not None and actual.replace("\r\n", "\n") == expected
+                actual_norm = actual.replace("\r\n", "\n") if actual is not None else None
+                if actual_norm:
+                    observed_nonempty = True
+                if actual_norm is None:
+                    same = False
+                elif clear_all:
+                    same = actual_norm == expected
+                else:
+                    # 追加型输入框/命令行终端/编辑器保留原有提示符或历史文本，包含或末尾命中即算通过
+                    same = (actual_norm == expected) or (bool(expected) and (actual_norm.endswith(expected) or expected in actual_norm))
                 if same and matched:
                     status = ",verified"
                     break
@@ -1682,7 +1692,11 @@ def _paste_text(
                 if time.monotonic() >= deadline:
                     break
             if status != ",verified":
-                if matched or not observed:
+                # 自绘终端/黑框暴露了空 ValuePattern（始终读回 ""）且非密码框/非受限框时，视为不可读自绘输入，不误报 MISMATCH 阻断回车
+                unreadable_custom = (not observed_nonempty and expected != "" and expected_field is None and not is_password)
+                if unreadable_custom:
+                    status = ",unreadable"
+                elif matched or not observed:
                     if observed or expected_field is not None:
                         raise _BatchYield("[PASTE_UNVERIFIED] 未取得两次一致读回，未提交。先核对结果，勿重复粘贴。")
                 else:
@@ -1993,7 +2007,7 @@ def _run_step(
         if not name:
             raise ValueError("ensure_window 操作缺少 'name' 字段。")
         allow_launch = _as_bool(step.get("launch", True), "launch")
-        timeout = _parse_wait(step.get("timeout"), 8.0)
+        timeout = _parse_wait(step.get("timeout"), 12.0 if allow_launch else 8.0)
         matches = find_matching_windows(name)
         if not matches and not allow_launch:
             # launch=False 时按 timeout 轮询等待目标窗口出现（如双击打开文件或应用启动过程）
@@ -2092,11 +2106,18 @@ def _run_step(
                     _sleep_interruptible(0.12)
                     continue
                 return f"ensure_window(launch:{actual_title!r})"
-            # 若输入名与实际窗口标题语言不同（如 "记事本" -> "无标题 - Notepad"），
-            # 优先识别新进入前台的窗口，其次识别唯一新出现的普通顶层可见窗口并激活（跳过启动闪屏）。
+            # 若输入名与实际窗口标题语言不同或带后缀（如 "eNSP" -> "eNSP_Client"，"记事本" -> "无标题 - Notepad"），
+            # 优先识别新进入前台的窗口，或当前前台标题直接子串命中目标名的窗口，其次识别唯一新出现的普通顶层窗口。
             cand_hwnd = 0
             fg_now = _foreground_root()
-            if fg_now and fg_now not in before_hwnds and not _is_shell_window(fg_now) and not _is_splash_title(surface_title(fg_now)):
+            fg_title_now = surface_title(fg_now) if fg_now else ""
+            if (
+                fg_now
+                and not _is_shell_window(fg_now)
+                and fg_title_now
+                and not _is_splash_title(fg_title_now)
+                and (fg_now not in before_hwnds or name.casefold() in fg_title_now.casefold())
+            ):
                 cand_hwnd = fg_now
             else:
                 new_tops = [
@@ -2119,6 +2140,15 @@ def _run_step(
                     if _foreground_root() == cand_hwnd:
                         return f"ensure_window(launch:{actual_title!r})"
             _sleep_interruptible(0.06)
+        # 超时收尾兜底：若目标软件刚好在最后一刻落到前台且标题命中，绝不误报超时
+        fg_end = _foreground_root()
+        fg_end_title = surface_title(fg_end) if fg_end else ""
+        if fg_end and fg_end_title and not _is_splash_title(fg_end_title) and name.casefold() in fg_end_title.casefold():
+            warning = input_warning(fg_end)
+            if warning:
+                raise _BatchYield(warning)
+            actual_title = _wait_launch_ready(fg_end, fg_end_title)
+            return f"ensure_window(launch:{actual_title!r})"
         raise RuntimeError(f"ensure_window 启动 {name!r} 后在 {timeout:.1f}s 内未检测到窗口。")
 
     if op == "expect":
@@ -2857,9 +2887,18 @@ def _run_step(
                     except ValueError:
                         use_goto = True
                 if use_goto:
-                    # 逗号分隔不连续多区域（如 A1:A7,G1:G7）或超大选区直接走 Ctrl+G 无剪贴板直输一步选中
+                    # 逗号分隔不连续多区域（如 A1:A7,G1:G7）或超大选区直接走 Ctrl+G 无剪贴板直输一步选中；带 sheet 时拼接原生 '表名'!区域 自动切表
                     check_grid()
-                    target_addr = str(step["cell"]).strip()
+                    raw_addr = str(step["cell"]).strip()
+                    sheet_opt = str(step.get("sheet") or "").strip()
+                    if sheet_opt:
+                        safe_sheet = sheet_opt.replace("'", "''")
+                        target_addr = ",".join(
+                            f"'{safe_sheet}'!{seg.strip()}" if "!" not in seg else seg.strip()
+                            for seg in raw_addr.split(",")
+                        )
+                    else:
+                        target_addr = raw_addr
                     desktop.shortcut("ctrl+g")
                     _sleep_interruptible(0.18)
                     _send_text_without_clipboard(desktop, owner, target_addr, hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
@@ -3069,12 +3108,18 @@ def _run_step(
         if not name:
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
-        switch_hwnd = resolve_window_hwnd(name)[0]
+        switch_hwnd, switch_title, _ = resolve_window_hwnd(name)
         _activate_document(desktop, owner, switch_hwnd, name, cfg, 0.5)
         owner.record_step_current()
+        # 显式切换窗口成功后，同步更新本批后续步骤的目标绑定，避免关闭旧窗切新窗后被旧绑定误拦
+        live_title = surface_title(switch_hwnd) or switch_title or name
+        cfg["default_window"] = live_title
+        cfg["last_input_hwnd"] = switch_hwnd
+        if cfg.get("expect_window") is not None and not cfg.get("explicit_expect"):
+            cfg["expect_window"] = live_title
         if wait_after > 0:
             _sleep_interruptible(wait_after)
-        return f"switch({name})"
+        return f"switch({live_title})"
 
     raise ValueError(
         f"不支持的操作类型 op={op!r}，可选: ensure_window/expect/read/yield/click/click_idx/click_text/"

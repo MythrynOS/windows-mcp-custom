@@ -761,6 +761,90 @@ def test_universal_pacing_and_four_interruption_fixes(monkeypatch):
     fast_click_mock.assert_called_once()
 
 
+def test_cross_app_universal_fixes(monkeypatch):
+    """覆盖跨软件通用修复：ListItem/Qt图标走transient_click、动态变亮按钮缓存放行、终端/自绘黑框paste、switch同步绑定、pointer='transient'合法。"""
+    from windows_mcp.tools import window_state as ws
+
+    owner = SimpleNamespace(
+        cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+        interaction_epoch=0, checked_epoch=0,
+        checkpoint_current=Mock(), record_step_current=Mock(),
+    )
+
+    # 1. ListItemControl（如 Qt/eNSP 图标栏、模板卡片）不再只调 Select()，改走 transient_click 触发真实回调
+    monkeypatch.setattr(ptr, "guard", Mock())
+    monkeypatch.setattr(ptr, "_hwnd_pid", lambda h: 100)
+    tclick = Mock(return_value="transient(leftx1)")
+    monkeypatch.setattr(ptr, "transient_click", tclick)
+    select_fn = Mock(return_value=True)
+    qt_icon = FakeNode("交换机", [90], kind="ListItem", pid=100)
+    qt_icon._patterns[ptr.PatternId.SelectionItemPattern] = SimpleNamespace(Select=select_fn)
+    monkeypatch.setattr(ptr.uia, "ControlFromPoint", lambda x, y: qt_icon)
+    assert ptr.click(owner, 352, 347, 10, allow_transient=True) == "transient(leftx1)"
+    tclick.assert_called_once()
+    select_fn.assert_not_called()
+
+    # 2. pointer="transient" 被步校验正式接纳
+    parsed = batch._parse_steps([{"op": "click", "loc": [100, 200], "pointer": "transient"}])
+    assert parsed[0]["pointer"] == "transient"
+
+    # 3. 拍照时 disabled 的按钮（如表单 Apply），填写后实时变亮时 get_cached_element 不再用旧 enabled=False 拦截
+    monkeypatch.setattr(ws, "_LAST_HWND", 10)
+    monkeypatch.setattr(ws, "_LAST_REVS", {10: 28})
+    monkeypatch.setattr(ws, "_LAST_ELEMENTS", {
+        10: {25: {"name": "Apply", "type": "Button", "enabled": False, "x": 1435, "y": 881, "key": "rid:1", "bounds": (1400, 860, 1470, 900)}}
+    })
+    monkeypatch.setattr(ws, "resolve_window_hwnd", lambda w: (10, w, None))
+    monkeypatch.setattr(ws.ctypes.windll.user32, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(ws, "_matches_live_target", lambda el, x, y: True)
+    el = ws.get_cached_element(25, window="PC1", rev=28)
+    assert el is not None and el["name"] == "Apply"
+
+    # 4. 命令行终端追加粘贴（带 PC> 提示符）与自绘黑框（读回空串 ""）均顺利发 Enter，不再误报 PASTE_MISMATCH
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", lambda *a, **k: None)
+    monkeypatch.setattr(batch, "_check_selection", Mock())
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 10)
+    monkeypatch.setattr(batch, "_same_app", lambda a, b: a == b == 10)
+    monkeypatch.setattr(batch, "_clipboard_seq", lambda: 7)
+    monkeypatch.setattr(batch.uia, "ControlsAreSame", lambda a, b: a is b)
+    monkeypatch.setattr(batch.uia, "SetClipboardText", lambda t: True)
+    monkeypatch.setattr(batch.uia, "GetClipboardText", lambda: "ping 192.168.1.1")
+    fake_term = object()
+    # 4a. 终端读回带提示符 "PC>ping 192.168.1.1"
+    desktop_cli = SimpleNamespace(
+        shortcut=Mock(), _focused_control=lambda: fake_term,
+        _is_text_field=lambda f: True, _is_password=lambda f: False,
+        _read_value=lambda f: "PC>ping 192.168.1.1",
+    )
+    r_cli = batch._paste_text(
+        desktop_cli, owner, {"op": "paste", "text": "ping 192.168.1.1", "clear": False, "press_enter": True}, 0, hwnd=10
+    )
+    assert "verified" in r_cli and "enter" in r_cli
+    # 4b. 自绘黑框始终读回 ""（非密码框），不误报 PASTE_MISMATCH 阻断回车
+    desktop_blank = SimpleNamespace(
+        shortcut=Mock(), _focused_control=lambda: fake_term,
+        _is_text_field=lambda f: True, _is_password=lambda f: False,
+        _read_value=lambda f: "",
+    )
+    r_blank = batch._paste_text(
+        desktop_blank, owner, {"op": "paste", "text": "ping 192.168.1.1", "clear": False, "press_enter": True}, 0, hwnd=10
+    )
+    assert "unreadable" in r_blank and "enter" in r_blank
+
+    # 5. switch 切到新窗口后，同步更新 default_window / expect_window / last_input_hwnd
+    monkeypatch.setattr(batch, "resolve_window_hwnd", lambda n: (55, "MCP经营测试 - 文件资源管理器", None))
+    monkeypatch.setattr(batch, "_activate_document", Mock())
+    monkeypatch.setattr(batch, "surface_title", lambda h: "MCP经营测试 - 文件资源管理器" if h == 55 else "")
+    cfg = {"default_window": "旧窗口", "expect_window": "旧窗口", "explicit_expect": False, "last_input_hwnd": 10}
+    sw = batch._run_step(SimpleNamespace(), owner, {"op": "switch", "name": "MCP经营测试", "wait_after": 0}, ctx_cfg=cfg)
+    assert "MCP经营测试" in sw
+    assert cfg["default_window"] == "MCP经营测试 - 文件资源管理器"
+    assert cfg["expect_window"] == "MCP经营测试 - 文件资源管理器"
+    assert cfg["last_input_hwnd"] == 55
+
+
+
 
 
 

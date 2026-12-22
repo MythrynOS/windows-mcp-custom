@@ -278,7 +278,8 @@ def get_cached_element(
     if not table:
         return None
     element = table.get(int(index))
-    if not element or not element["enabled"] or hwnd != ctypes.windll.user32.GetForegroundWindow():
+    # 不再拿拍照时的旧 enabled 状态直接否决（表单填完后灰按钮常动态变亮），交由 _matches_live_target 核验实时 IsEnabled
+    if not element or hwnd != ctypes.windll.user32.GetForegroundWindow():
         return None
     if not _matches_live_target(element, element["x"] + dx, element["y"] + dy):
         return None
