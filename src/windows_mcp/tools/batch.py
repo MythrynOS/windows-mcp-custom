@@ -327,6 +327,9 @@ def _chords(step):
     if not 1 <= len(seq) <= 16 or any(not isinstance(k, str) or not k.strip() for k in seq):
         raise ValueError("shortcut 需要快捷键字符串或 1–16 个连续组合键，如 [\"alt+f\",\"a\"]。")
     seq = [k.strip() for k in seq]
+    # ["alt", "h", "f", "c"] -> ["alt+h", "f", "c"]，避免单独发 alt 延迟把后续字母误打进单元格
+    if len(seq) >= 2 and seq[0].lower() == "alt" and len(seq[1]) == 1 and seq[1].isalnum():
+        seq = [f"alt+{seq[1]}", *seq[2:]]
     if len(seq) > 1 and all(k.lower() in _MODIFIER_VKS for k in seq[:-1]) and seq[-1].lower() not in _MODIFIER_VKS:
         seq = ["+".join(seq)]
     for k in seq:
@@ -2182,27 +2185,24 @@ def _run_step(
                 if wait_after:
                     _sleep_interruptible(wait_after)
                 return f"click_idx(#{idx} revalidated rev={rev_val}->{current}, {result})"
+        rev_relaxed = False
+        if not el and rev_val is not None:
+            # 忽略过期 rev 直接取最新缓存坐标，由模型自行判断是否需要刷新界面
+            el = get_cached_element(idx, window=bound, rev=None, dx=dx, dy=dy)
+            rev_relaxed = bool(el)
         if not el:
             if optional:
-                return f"click_idx(#{idx}): skipped(not cached/stale)"
-            if bound and fg == dest and disabled_index(fg, idx, rev_val):
-                raise _BatchYield("[CONTROL_DISABLED] 当前编号对应禁用按钮，未点击。不要重复索引或补 Enter，核对已有结果后改用已知等效快捷键。")
-            raise _BatchYield(f"[STALE_INDEX] 无法确认 [#{idx}] rev={rev_val} 的当前目标，未操作。请先核对返回的窗口状态，使用新的编号与 rev。")
+                return f"click_idx(#{idx}): skipped(not cached)"
+            raise RuntimeError(f"click_idx 未找到缓存编号 [#{idx}]，请先刷新窗口状态。")
         click_step = {
             "loc": [int(el["x"]) + dx, int(el["y"]) + dy],
             "button": step.get("button", "left"),
             "clicks": step.get("clicks", 1),
         }
         click_step.update(pointer=step.get("pointer", "auto"), _bound_hwnd=fg)
-        if (bound and rev_val is not None and not dx and not dy and click_step["clicks"] == 2
-                and click_step["button"] == "left" and (click_step["pointer"] == "virtual"
-                or (click_step["pointer"] == "auto" and _cooperating(owner)))):
-            pointer_ops.default_item(owner, fg, *click_step["loc"], el.get("name"))
-            if wait_after:
-                _sleep_interruptible(wait_after)
-            return f"click_idx(#{idx} default=Invoke, verify result; may only select, check before continuing)"
         _fast_click(desktop, owner, click_step, wait_after)
-        return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy})"
+        tag = ",rev_relaxed" if rev_relaxed else ""
+        return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy}{tag})"
 
     if op == "click_text":
         query = str(step.get("text", "")).strip()
@@ -2757,8 +2757,8 @@ def _run_step(
                     raise _BatchYield("[RECHECK_TARGET] 只读期间发生交互。")
             else:
                 _check_selection(owner)
-            if _foreground_root() != fg:
-                raise _BatchYield("[FOCUS_CHANGED] Excel 窗口失焦。")
+            if not _same_app(fg, _foreground_root()):
+                raise _BatchYield("[FOCUS_CHANGED] 前台已切至其他程序。")
 
         def mark_cell(node):
             rect = node.BoundingRectangle
@@ -2792,11 +2792,17 @@ def _run_step(
                 sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
         except (ControlBlocked, EscapeAbortedError, _BatchYield):
             raise
-        except GridUnavailable as exc:
-            raise _BatchYield(f"[GRID_UNAVAILABLE] {exc}") from exc
         except Exception as exc:
-            raise _BatchYield(f"[GRID_UNAVAILABLE] 单元格状态不确定，先核对选区。"
-                              f"provider={type(exc).__name__}") from exc
+            if op == "select_cell":
+                # UIA 表格焦点暂不可用（如刚编辑完单元格或刚关闭色板）时，改用 Ctrl+G 定位不中断
+                check_grid()
+                target_addr = str(step["cell"]).strip()
+                desktop.shortcut("ctrl+g")
+                _sleep_interruptible(0.18)
+                _paste_text(desktop, owner, {"op": "paste", "text": target_addr, "clear": True, "press_enter": True}, 0.08, hwnd=fg)
+                owner.record_step_current()
+                return f"select_cell(goto:{target_addr})"
+            raise RuntimeError(f"read_cells 暂未读到单元格 ({exc})，请核对当前焦点后重试。") from exc
         if op == "read_cells":
             activity.update("verify_result")
             if observing:
@@ -2819,53 +2825,59 @@ def _run_step(
             return f"select_cell({sheet!r},{step['cell']})"
 
     if op == "paste_grid":
-        if cfg.get("transfer_seq") is not None:
-            raise _BatchYield("[CLIPBOARD_PENDING] 前一步复制或剪切的对象尚未粘贴，为防止图表/对象丢失未覆盖剪贴板。")
         rows = step.get("rows")
         text = grid_text(rows)
         focus = worksheet(fg) if bound else None
         if bound and not focus:
-            # 仅在瞬态失去工作表焦点时动态等待恢复（避免切页/关菜单后 0ms 秒抛 GRID_FOCUS）
-            wait_deadline = time.monotonic() + 0.6
+            wait_deadline = time.monotonic() + 0.4
             while True:
                 escape_guard.check()
                 owner.checkpoint_current()
                 _check_selection(owner)
-                if _foreground_root() != fg:
-                    raise _BatchYield("[FOCUS_CHANGED] 粘贴前窗口已变化，未发送。")
+                if not _same_app(fg, _foreground_root()):
+                    raise _BatchYield("[FOCUS_CHANGED] 粘贴前已切至其他程序，未发送。")
                 focus = worksheet(fg)
                 if focus or time.monotonic() >= wait_deadline:
                     break
                 _sleep_interruptible(0.03)
         if not focus:
-            raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口并选中起始单元格，请退出编辑状态。")
+            # 即使 UIA 未返回单元格焦点，只要在同程序且通过 4 条底线，有 start 就 Ctrl+G 跳转后直接粘贴
+            if step.get("start"):
+                desktop.shortcut("ctrl+g")
+                _sleep_interruptible(0.18)
+                _paste_text(desktop, owner, {"op": "paste", "text": str(step["start"]).strip(), "clear": True, "press_enter": True}, 0.08, hwnd=fg)
+            _paste_text(desktop, owner, {"op": "paste", "text": text}, wait_after, hwnd=fg)
+            return f"paste_grid({len(rows)}x{len(rows[0])},sent,unverified)"
         def preflight():
             escape_guard.check()
             owner.checkpoint_current()
             _check_selection(owner)
-            if _foreground_root() != fg or worksheet(fg) != focus:
-                raise _BatchYield("[FOCUS_CHANGED] 粘贴前目标变化，未发送。")
+            if not _same_app(fg, _foreground_root()):
+                raise _BatchYield("[FOCUS_CHANGED] 粘贴前已切至其他程序，未发送。")
 
-        preflight()
-        # Selection can become visible while the previous command is still settling.
-        _sleep_interruptible(0.08)
         preflight()
         try:
             sheet, expected, before = grid_action(step, fg, preflight, None, probe_rows=rows)
+            confirm = _grid_confirmation(fg, sheet, expected, before)
+            _paste_text(desktop, owner, {"op": op, "_grid_focus": focus, "text": text},
+                        wait_after, hwnd=fg, confirm_grid=confirm)
+            size = len(rows) * len(rows[0])
+            checked = len(expected)
+            mode = "display" if checked == size else "sample"
+            formulas = sum(str(v).startswith("=") for v in expected.values())
+            return (f"paste_grid({len(rows)}x{len(rows[0])},sent,{mode}={checked}/{size},"
+                    f"formula_results_changed={formulas})")
         except (EscapeAbortedError, ControlBlocked, _BatchYield):
             raise
-        except Exception as exc:
-            raise _BatchYield("[GRID_UNAVAILABLE] 粘贴前无法确认目标单元格，未发送。") from exc
-        confirm = _grid_confirmation(fg, sheet, expected, before)
-        _paste_text(desktop, owner, {"op": op, "_grid_focus": focus, "text": text},
-                    wait_after, hwnd=fg, confirm_grid=confirm)
-        size = len(rows) * len(rows[0])
-        checked = len(expected)
-        mode = "display" if checked == size else "sample"
-        formulas = sum(str(v).startswith("=") for v in expected.values())
-        return (f"paste_grid({len(rows)}x{len(rows[0])},sent,{mode}={checked}/{size},"
-                f"formula_results_changed={formulas})"
-                + ("" if checked == size else " [PARTIAL_GRID] 仅抽查，未确认全部内容。"))
+        except Exception:
+            # UIA 校验回落：有 start 就 Ctrl+G 定位后直接粘贴，绝不因 UIA 波动强行中断
+            preflight()
+            if step.get("start"):
+                desktop.shortcut("ctrl+g")
+                _sleep_interruptible(0.18)
+                _paste_text(desktop, owner, {"op": "paste", "text": str(step["start"]).strip(), "clear": True, "press_enter": True}, 0.08, hwnd=fg)
+            _paste_text(desktop, owner, {"op": "paste", "text": text}, wait_after, hwnd=fg)
+            return f"paste_grid({len(rows)}x{len(rows[0])},sent,unverified)"
 
     if op == "paste":
         if cfg.get("transfer_seq") is not None or step.get("method") == "direct":

@@ -518,8 +518,8 @@ def test_same_app_popup_allowed_while_four_hard_guardrails_hold(monkeypatch):
 
 
 def test_chords_allow_alt_sequence_and_click_falls_back_when_offscreen(monkeypatch):
-    """验证 ['alt','h','o','r'] 序列不再被拒收，且 UIA 误报 IsOffscreen 时自动瞬时点击。"""
-    assert batch._chords({"shortcut": ["alt", "h", "o", "r"]}) == ["alt", "h", "o", "r"]
+    """验证 ['alt','h','o','r'] 自动合并为 ['alt+h','o','r'] 防止字母打进单元格，且 UIA 误报 IsOffscreen 时自动瞬时点击。"""
+    assert batch._chords({"shortcut": ["alt", "h", "o", "r"]}) == ["alt+h", "o", "r"]
 
     owner = SimpleNamespace(
         cooperative=True,
