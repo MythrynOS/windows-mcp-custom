@@ -90,7 +90,7 @@ _MAX_TOTAL_OPS = 120
 _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.04
-_MAX_WAIT_SECONDS = 10.0
+_MAX_WAIT_SECONDS = 30.0
 # 默认 ~64KB 清晰预览图（优先 1920->960 即 Scale=2.0 整数倍率，坐标换算零误差），高清终审传 inline_max_bytes=0
 _DEFAULT_INLINE_MAX_BYTES = 65536
 _SPLASH_TITLE_MARKERS = ("正在打开", "正在启动", "opening", "starting", "loading")
@@ -3750,7 +3750,7 @@ def register(mcp, *, get_desktop, get_analytics):
             image = Image(data=encoded_bytes, format=out_fmt)
             report = _make_header(t_shot, evidence=total_factor <= 2) + "\n" + detail + tail
             if release_after and pipeline.enabled:
-                meta += "\n[VISUAL_CHECK] 打开本图检查细节；仅收到图片不代表通过，发现问题重新列入 review.recheck。"
+                meta += "\n[VISUAL_CHECK] 请查看高清原图确认文字、样式、数值与无遮挡细节。"
             return [report + meta, image]
         except EscapeAbortedError as exc:
             return f"[ESC_ABORT] Batch 急停（截图阶段）: {exc}"
