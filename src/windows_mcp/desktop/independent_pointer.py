@@ -432,17 +432,20 @@ def _local_target(owner, hwnd, role, name, wait, timeout, predicate=None, *, ref
                               "TabItemControl", "ListItemControl", "CheckBoxControl", "RadioButtonControl"):
                     alternatives.add(kind[:-7])
             if len(matches) == 2 and role == "Edit" and matches[0].Name == matches[1].Name:
-                # Some providers list both the wrapper and editor. Only fold a
-                # direct, exact pair; unrelated same-name fields stay ambiguous.
+                # Some providers (e.g. WinUI3 AutoSuggestBox) expose both a wrapper
+                # Edit and its inner Edit. Safely fold only a direct same-PID parent-child pair.
                 for outer, inner in (matches, matches[::-1]):
                     if (outer.ProcessId == inner.ProcessId == pid and outer.IsEnabled
                             and inner.IsEnabled and not outer.IsPassword and not inner.IsPassword
                             and (parent := inner.GetParentControl()) is not None
-                            and uia.ControlsAreSame(outer, parent)
-                            and outer.GetPattern(PatternId.ValuePattern).IsReadOnly
-                            and not inner.GetPattern(PatternId.ValuePattern).IsReadOnly):
-                        matches = [inner]
-                        break
+                            and uia.ControlsAreSame(outer, parent)):
+                        inner_vp = inner.GetPattern(PatternId.ValuePattern)
+                        outer_vp = outer.GetPattern(PatternId.ValuePattern)
+                        if inner_vp is not None and not inner_vp.IsReadOnly and (
+                            outer_vp is None or outer_vp.IsReadOnly or _box(outer) == _box(inner)
+                        ):
+                            matches = [inner]
+                            break
             if len(matches) > 1:
                 raise PointerStop(f"[ITEM_UNRESOLVED] 存在多个同名 {role}，未选择。")
             if matches:

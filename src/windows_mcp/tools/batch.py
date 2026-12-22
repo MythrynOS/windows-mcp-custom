@@ -2088,6 +2088,37 @@ def _run_step(
             before_hwnds.add(before_fg)
         if not _fast_launch_app(desktop, name):
             desktop.app(mode="launch", name=name)
+        def _wait_launch_ready(target_hwnd: int, title: str) -> str:
+            """确保新启动窗口已激活到前台，并等待 UWP/WinUI3 闪屏壳加载出基础内容树（最多 1.2s）。"""
+            if _foreground_root() != target_hwnd:
+                try:
+                    desktop.bring_window_to_top(target_hwnd)
+                except Exception:
+                    pass
+                _sleep_interruptible(0.12)
+            # 若窗口刚亮出仅有标题栏 3~5 个系统按钮（如 Win11 设置闪屏壳），短等其正文控件就绪
+            ready_deadline = time.monotonic() + 1.2
+            while time.monotonic() < ready_deadline:
+                escape_guard.check()
+                try:
+                    root_ctrl = uia.ControlFromHandle(target_hwnd)
+                    if root_ctrl is not None:
+                        kids = root_ctrl.GetChildren()
+                        if len(kids) >= 2:
+                            grand = sum(len(c.GetChildren()) for c in kids[:4])
+                            if len(kids) + grand >= 8:
+                                break
+                except Exception:
+                    break
+                _sleep_interruptible(0.1)
+            live_t = surface_title(target_hwnd) or title
+            cfg["default_window"] = live_t
+            if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
+                cfg["expect_window"] = live_t
+            cfg["last_input_hwnd"] = target_hwnd
+            owner.record_step_current()
+            return live_t
+
         deadline = time.monotonic() + max(0.5, timeout)
         while time.monotonic() < deadline:
             escape_guard.check()
@@ -2099,32 +2130,37 @@ def _run_step(
                 if warning:
                     raise _BatchYield(warning)
                 if _foreground_root() != found[0]["hwnd"]:
+                    try:
+                        desktop.bring_window_to_top(found[0]["hwnd"])
+                    except Exception:
+                        pass
                     _sleep_interruptible(0.08)
-                    continue
-                actual_title = found[0]["title"] or name
-                cfg["default_window"] = actual_title
-                if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
-                    cfg["expect_window"] = actual_title
-                cfg["last_input_hwnd"] = found[0]["hwnd"]
-                owner.record_step_current()
+                    if _foreground_root() != found[0]["hwnd"]:
+                        continue
+                actual_title = _wait_launch_ready(found[0]["hwnd"], found[0]["title"] or name)
                 return f"ensure_window(launch:{actual_title!r})"
             # 若输入名与实际窗口标题语言不同（如 "记事本" -> "无标题 - Notepad"），
-            # 检测到启动后新出现并稳定在前台的普通顶层窗口即直接绑定其真实标题。
+            # 优先识别新进入前台的窗口，其次识别唯一新出现的普通顶层可见窗口并激活。
+            cand_hwnd = 0
             fg_now = _foreground_root()
             if fg_now and fg_now not in before_hwnds and not _is_shell_window(fg_now):
-                actual_title = surface_title(fg_now)
+                cand_hwnd = fg_now
+            else:
+                new_tops = [
+                    h for h in (_visible_top_hwnds() - before_hwnds)
+                    if not _is_shell_window(h) and surface_title(h)
+                ]
+                if len(new_tops) == 1:
+                    cand_hwnd = new_tops[0]
+            if cand_hwnd:
+                actual_title = surface_title(cand_hwnd)
                 if actual_title:
-                    warning = input_warning(fg_now)
+                    warning = input_warning(cand_hwnd)
                     if warning:
                         raise _BatchYield(warning)
                     _sleep_interruptible(0.06)
-                    if _foreground_root() == fg_now:
-                        actual_title = surface_title(fg_now) or actual_title
-                        cfg["default_window"] = actual_title
-                        if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
-                            cfg["expect_window"] = actual_title
-                        cfg["last_input_hwnd"] = fg_now
-                        owner.record_step_current()
+                    actual_title = _wait_launch_ready(cand_hwnd, actual_title)
+                    if _foreground_root() == cand_hwnd:
                         return f"ensure_window(launch:{actual_title!r})"
             _sleep_interruptible(0.06)
         raise RuntimeError(f"ensure_window 启动 {name!r} 后在 {timeout:.1f}s 内未检测到窗口。")
