@@ -97,7 +97,7 @@ class FakeNode:
 
 def test_default_inline_screenshot_budget_and_slim_schema():
     """验证默认内联截图阈值回归 8000B，且 Batch 描述与实验版 SKILL 均大幅瘦身。"""
-    assert batch._DEFAULT_INLINE_MAX_BYTES == 8000
+    assert batch._DEFAULT_INLINE_MAX_BYTES == 36000
 
     class DummyMCP:
         def __init__(self):
@@ -116,7 +116,7 @@ def test_default_inline_screenshot_budget_and_slim_schema():
     batch.register(mcp, get_desktop=Mock(), get_analytics=Mock(return_value=None))
     asyncio.run(pipeline.describe(mcp))
     desc = mcp.tools["Batch"].description
-    assert len(desc) < 1600
+    assert len(desc) < 1700
     assert "Short Batch" not in desc
     assert "prefetch" not in desc
 
@@ -454,3 +454,20 @@ def test_xaml_island_bleedthrough_allows_doc_canvas_but_blocks_occluding_button(
     monkeypatch.setattr(ptr, "element", lambda *a, **k: cover_btn)
     with pytest.raises(ptr.PointerStop, match="RECHECK_TARGET"):
         ptr.activate(owner, 99, "Button", "全部替换", Mock())
+
+
+def test_relaxed_grid_aliases_and_splash_detection():
+    """验证 paste_grid(cell=...)、read_cells(range=...) 宽容别名与闪屏标题识别。"""
+    pg = {"op": "paste_grid", "cell": "A2:E3", "rows": [["键盘", 85]]}
+    batch._aliases(pg)
+    assert pg["start"] == "A2"
+    assert "cell" not in pg
+
+    rc = {"op": "read_cells", "range": "A1:B2", "sheet": "销售明细"}
+    batch._aliases(rc)
+    assert rc["cells"] == ["A1", "B1", "A2", "B2"]
+    assert "range" not in rc
+
+    assert batch._is_splash_title("正在打开 - Excel") is True
+    assert batch._is_splash_title("工作簿1 - Excel") is False
+

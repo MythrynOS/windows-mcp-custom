@@ -2640,12 +2640,13 @@ def test_page_change_waits_for_overlay(scene, monkeypatch, closes):
     (["new","new"], True),
     ([None,"old",None,"old","old","old","old","new","new"], True),
     (["new"]+["old"]*10, False),
-    ([None]*11, False),
+    ([None]*11, True),
 ])
 def test_adaptive_field_never_submits_transient_value(scene, values, ok):
     scene.desktop._read_value.side_effect = values
     if ok:
-        assert "verified" in replace(scene)
+        out = replace(scene)
+        assert ("unverified,enter" if all(v is None for v in values) else "verified") in out
         if len(values) == 2:
             assert call(.28) not in batch._sleep_interruptible.call_args_list
     else:
@@ -3374,6 +3375,10 @@ def test_inline_submit_without_clear_checks_the_destination(scene, actual):
     step = dict(op="paste", text="new", press_enter=True)
     if actual == "new":
         assert "verified,enter" in batch._paste_text(scene.desktop, Mock(), step, 0, hwnd=12)
+        assert scene.desktop.shortcut.call_args_list == [call("ctrl+v"), call("enter")]
+    elif actual is None:
+        # 不支持 UIA 读回的普通编辑框（如工作表标签）允许提交并标 unverified 交模型核对
+        assert "unverified,enter" in batch._paste_text(scene.desktop, Mock(), step, 0, hwnd=12)
         assert scene.desktop.shortcut.call_args_list == [call("ctrl+v"), call("enter")]
     else:
         with pytest.raises(batch._BatchYield, match="PASTE_MISMATCH|PASTE_UNVERIFIED"):

@@ -12,11 +12,11 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先语义定位与批
 - **收尾交还控制权**：最后一次 `Batch` 设置 `release_after=true`（或在结束时调用 `ControlStatus(release=true)`），交还键鼠。
 
 ## 二、高效批处理与定位策略
+- **按需读工具定义**：常规任务只需读 `Batch.json`（结束时用 `ControlStatus`），不要开局把所有无关工具 JSON 全读一遍。
 - **首选 `Batch` + 绑定 `window`**：首次切入用 `ensure_window(name, launch=true)`；后续每批尽量绑定目标窗口完整标题 `window` 与简短公开进度 `progress`（禁止隐私或正文）。
 - **语义优先、按需看图**：
   - 常规翻页与控件交互用 `return_state=true, wait_settled=true`，优先用 `invoke_text`、`activate`、`fill`、`click_idx(index, rev)`、`set_value`、`while_not_text`、`read` 完成连续动作，不要每点一步就截图。
-  - 常规快速核对用 `screenshot_after=true`（默认 ≤8KB 预览图，直接内联不落盘）。
-  - **视觉终审严禁糊图验收**：凡涉及排版、遮挡、颜色、小数位、图形位置或最终交付核验，必须使用 `inline_max_bytes=0` 原图或局部 `region` 1:1 高清图逐项核对，切勿凭 `[LOW_RES_PREVIEW]` 下结论。
+  - 常规快速核对用 `screenshot_after=true`（默认 ~36KB 清晰预览图）；涉及细小文字/小数位/精确颜色终审传 `inline_max_bytes=0` 或局部 `region` 1:1 高清图，切勿凭模糊缩略图下结论。
 - **合理分段、禁止盲重放**：
   - 确定性流程（约 4–8 步）合并成单批；弹窗、文件覆盖、不可逆提交前先观察确认。
   - 遇 `[ACTION_UNCERTAIN]` 先读取当前窗口状态/内容核实是否已生效，绝不盲目整批重放。
@@ -30,4 +30,4 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先语义定位与批
 - **文本输入与替换**：已知具名输入框优先 `fill(text, value)`（双次读回核验）；普通焦点整框替换用 `paste(text, clear=true)`；带 `press_enter=true` 时确保输入值准确可读后再提交。
 - **动态窗口与弹窗**：同窗口新建标签页、标脏（`*`）或保存改名后会自动追踪最新标题；弹窗关闭返回主窗口后，下一步请绑定主窗口标题。
 - **保存与重开验证**：保存文件优先填绝对路径并核对真实路径，不得仅凭标题栏判断；若任务要求关闭并重开验证，严格按指定路径重开并逐页复核。
-- **表格与图表**：表格类软件批量读写优先 `select_cell` / `paste_grid` / `read_cells`（附 `sheet` 防写错页）；图形对象避免遮挡数据，位置与样式均须高清图复验。
+- **表格与图表**：表格类软件批量读写优先 `select_cell(cell, sheet)` / `paste_grid(start, rows, sheet)` / `read_cells(cells/range, sheet)`；连续组合键用 `shortcut(keys=["alt","h","b","a"])` 一次发送而非拆成多步；图形对象避免遮挡数据，位置与样式均须高清图复验。

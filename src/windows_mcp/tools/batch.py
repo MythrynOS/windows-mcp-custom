@@ -91,8 +91,35 @@ _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.04
 _MAX_WAIT_SECONDS = 10.0
-# 按保守值 8000B 严格卡死硬上限（低于实测可内联样本 8552B），防止超限图被宿主落盘 offload
-_DEFAULT_INLINE_MAX_BYTES = 8000
+# 默认 ~36KB 清晰预览图（兼顾色板/文字辨认与体积），高清终审传 inline_max_bytes=0 或局部 region
+_DEFAULT_INLINE_MAX_BYTES = 36000
+_SPLASH_TITLE_MARKERS = ("正在打开", "正在启动", "opening", "starting", "loading")
+
+
+def _is_splash_title(title: str | None) -> bool:
+    """识别 Office 等重型软件启动阶段的短暂闪屏窗口，避免过早绑定闪屏。"""
+    low = (title or "").strip().lower()
+    return bool(low and any(m in low for m in _SPLASH_TITLE_MARKERS))
+
+
+def _expand_cell_range(expr: str, max_cells: int = 64) -> list[str]:
+    """将 'A1:H8' 或单格 'A1' 展开为单元格地址列表，超过上限时报错提示缩小范围。"""
+    from windows_mcp.tools.grid import address, _cell_name
+    raw = expr.strip()
+    if ":" not in raw:
+        address(raw)
+        return [raw.upper()]
+    parts = [p.strip() for p in raw.split(":")]
+    if len(parts) != 2:
+        raise ValueError(f"无效单元格范围: {expr!r}")
+    r1, c1 = address(parts[0])
+    r2, c2 = address(parts[1])
+    if r2 < r1 or c2 < c1:
+        raise ValueError(f"单元格范围应从左上到右下: {expr!r}")
+    total = (r2 - r1 + 1) * (c2 - c1 + 1)
+    if total > max_cells:
+        raise ValueError(f"read_cells 范围 {expr!r} 共 {total} 格，超过单次上限 {max_cells} 格，请缩小范围。")
+    return [_cell_name(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
 _EDITABLE_CONTROL_TYPES = ("EditControl", "ComboBoxControl", "DocumentControl", "SpinnerControl")
 _DECOR_READ_TOKENS = {"复制", "已复制", "已复制 ✓", "copy", "copied", "copied ✓"}
 _SHELL_WINDOW_CLASSES = {
@@ -249,13 +276,29 @@ def _aliases(item):
         raw = item["shortcut"]
         if "," in raw and raw.strip() != "," and not raw.rstrip().endswith("+,"):
             item["shortcut"] = [k.strip() for k in raw.split(",")]
-    if op == "paste_grid" and "pad_rows" in item:
-        pad = _as_bool(item.pop("pad_rows"), "pad_rows")
-        rows = item.get("rows")
-        if pad and isinstance(rows, list) and 0 < len(rows) <= 1000 and all(isinstance(r, list) for r in rows):
-            width = max(map(len, rows))
-            if width <= 256 and width * len(rows) <= 10000:
-                item["rows"] = [r + [None] * (width - len(r)) for r in rows]
+    if op == "paste_grid":
+        # 兼容常见无歧义别名：cell / address / range -> start（避免因字段名微差打回整批）
+        if "start" not in item:
+            for alt_key in ("cell", "address", "range"):
+                if alt_key in item:
+                    raw_start = str(item.pop(alt_key)).strip()
+                    item["start"] = raw_start.split(":")[0].strip() if ":" in raw_start else raw_start
+                    break
+        if "pad_rows" in item:
+            pad = _as_bool(item.pop("pad_rows"), "pad_rows")
+            rows = item.get("rows")
+            if pad and isinstance(rows, list) and 0 < len(rows) <= 1000 and all(isinstance(r, list) for r in rows):
+                width = max(map(len, rows))
+                if width <= 256 and width * len(rows) <= 10000:
+                    item["rows"] = [r + [None] * (width - len(r)) for r in rows]
+    if op == "read_cells":
+        # 兼容 range="A1:H8" 或 cells="A1:H8" 自动展开（不超过 64 格）
+        if "range" in item and "cells" not in item:
+            rng = item.pop("range")
+            if isinstance(rng, str) and rng.strip():
+                item["cells"] = _expand_cell_range(rng)
+        elif isinstance(item.get("cells"), str) and item["cells"].strip():
+            item["cells"] = _expand_cell_range(item["cells"])
     if op in ("ensure_window", "switch") and "name" not in item and "window" in item:
         item["name"] = item["window"]
 
@@ -1042,6 +1085,28 @@ def _step_guard(cfg, step, idx, owner):
         # A page change consumed by a surviving menu leaves the next write on
         # the old page. Do not send navigation to the wrong surface.
         allowed = not _page_change(step) and menu_of(parent, fg)
+    # 同进程无标题浮层（如 Office 选区“快速分析”图标或正在收起的下拉面板）不作一刀切拦截：
+    # 短等其自动收起；若仍留在同进程无标题层且操作为明确的主窗动作，尝试切回主窗后继续。
+    if (not allowed and not child and owned_by(parent, fg)
+            and not input_warning(fg) and not surface_title(fg)
+            and step["op"] not in ("paste", "type")):
+        for _ in range(10):
+            _sleep_interruptible(0.035)
+            escape_guard.check()
+            owner.checkpoint_current()
+            _check_selection(owner)
+            if _foreground_root() == parent:
+                fg = parent
+                return None
+        # 仍为无标题同进程浮层时，允许主窗聚焦动作继续（不跨软件、不越权限）
+        try:
+            ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(int(parent)))
+            _sleep_interruptible(0.04)
+            if _foreground_root() == parent:
+                fg = parent
+                return None
+        except Exception:
+            pass
     if not allowed:
         if owned_by(parent, fg) and not input_warning(fg):
             title = surface_title(fg)
@@ -1288,14 +1353,17 @@ def _fresh_target(owner, cfg, step):
             or cfg.get("pending_edit") or cfg.get("transfer_seq") or cfg.get("bound_dialog")):
         return
     op = step["op"]
-    named = op in ("verify", "activate", "fill") and step.get("text")
+    named = op in ("verify", "activate", "fill", "click_text", "invoke_text", "expand_text", "set_value", "read", "expect") and (
+        step.get("text") or step.get("section") or step.get("as")
+    )
     # A bound write with a named sheet and an absolute origin always
     # reselects that cell and verifies its focus before any text is sent.
     # A paste at the current cursor has no such independent target.
     addressed = step.get("sheet") and (op in ("read_cells", "select_cell")
                 or (op == "paste_grid" and step.get("start") and "transfer_seq" not in cfg))
     indexed = op == "click_idx" and _popup_index(step) and not step.get("optional")
-    if not (named or addressed or indexed):
+    pointed = op in ("click", "drag", "scroll") and step.get("loc") is not None
+    if not (named or addressed or indexed or pointed):
         return
     epoch = owner.interaction_epoch
     hwnd = _foreground_root()
@@ -1642,12 +1710,13 @@ def _paste_text(
     require_field = clear_all or press_enter
     field = desktop._focused_control() if require_field else None
     track_field = field is not None and desktop._is_text_field(field)
-    verify = track_field and not desktop._is_password(field)
+    is_password = bool(field is not None and desktop._is_password(field))
+    verify = track_field and not is_password
     if expected_field is not None and (not verify or not uia.ControlsAreSame(expected_field, field)):
         raise _BatchYield("[RECHECK_TARGET] 输入焦点不在已核对的编辑框，未粘贴。")
     status = ",unverified" if require_field else ""
-    if press_enter and not clear_all and not verify:
-        raise _BatchYield("[PASTE_UNVERIFIED] 未找到可核对的编辑框，未发送文本或回车。先定位字段。")
+    if (is_password or expected_field is not None) and press_enter and not clear_all and not verify:
+        raise _BatchYield("[PASTE_UNVERIFIED] 密码框或受限编辑框未核对，未发送文本或回车。")
 
     def check_field() -> None:
         check_target()
@@ -1733,7 +1802,7 @@ def _paste_text(
                     break
             if status != ",verified":
                 if matched or not observed:
-                    if observed or press_enter or expected_field is not None:
+                    if observed or expected_field is not None:
                         raise _BatchYield("[PASTE_UNVERIFIED] 未取得两次一致读回，未提交。先核对结果，勿重复粘贴。")
                 else:
                     raise _BatchYield("[PASTE_MISMATCH] 读回内容与预期不符，未发 Enter。请检查输入框，勿重复粘贴。")
@@ -1741,7 +1810,7 @@ def _paste_text(
             check_field()
             if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
                 raise _BatchYield("[CLIPBOARD_CHANGED] 提交前剪贴板变化，先核对内容，未发 Enter。")
-            if status != ",verified":
+            if (is_password or expected_field is not None) and status != ",verified":
                 raise _BatchYield("[PASTE_UNVERIFIED] 无法读回替换结果，未发 Enter。请核对后再提交，勿重复粘贴。")
             desktop.shortcut("enter")
     finally:
@@ -2053,7 +2122,7 @@ def _run_step(
         if not name:
             raise ValueError("ensure_window 操作缺少 'name' 字段。")
         allow_launch = _as_bool(step.get("launch", True), "launch")
-        timeout = _parse_wait(step.get("timeout"), 4.0)
+        timeout = _parse_wait(step.get("timeout"), 8.0)
         matches = find_matching_windows(name)
         if len(matches) > 1:
             cands = [{"hwnd": m["hwnd"], "title": m["title"]} for m in matches[:6]]
@@ -2122,7 +2191,7 @@ def _run_step(
         deadline = time.monotonic() + max(0.5, timeout)
         while time.monotonic() < deadline:
             escape_guard.check()
-            found = find_matching_windows(name)
+            found = [m for m in find_matching_windows(name) if not _is_splash_title(m.get("title"))]
             if len(found) > 1:
                 raise _BatchYield("[WINDOW_AMBIGUOUS] 启动后发现多个候选。")
             if found:
@@ -2138,28 +2207,34 @@ def _run_step(
                     if _foreground_root() != found[0]["hwnd"]:
                         continue
                 actual_title = _wait_launch_ready(found[0]["hwnd"], found[0]["title"] or name)
+                if _is_splash_title(actual_title):
+                    _sleep_interruptible(0.12)
+                    continue
                 return f"ensure_window(launch:{actual_title!r})"
             # 若输入名与实际窗口标题语言不同（如 "记事本" -> "无标题 - Notepad"），
-            # 优先识别新进入前台的窗口，其次识别唯一新出现的普通顶层可见窗口并激活。
+            # 优先识别新进入前台的窗口，其次识别唯一新出现的普通顶层可见窗口并激活（跳过启动闪屏）。
             cand_hwnd = 0
             fg_now = _foreground_root()
-            if fg_now and fg_now not in before_hwnds and not _is_shell_window(fg_now):
+            if fg_now and fg_now not in before_hwnds and not _is_shell_window(fg_now) and not _is_splash_title(surface_title(fg_now)):
                 cand_hwnd = fg_now
             else:
                 new_tops = [
                     h for h in (_visible_top_hwnds() - before_hwnds)
-                    if not _is_shell_window(h) and surface_title(h)
+                    if not _is_shell_window(h) and surface_title(h) and not _is_splash_title(surface_title(h))
                 ]
                 if len(new_tops) == 1:
                     cand_hwnd = new_tops[0]
             if cand_hwnd:
                 actual_title = surface_title(cand_hwnd)
-                if actual_title:
+                if actual_title and not _is_splash_title(actual_title):
                     warning = input_warning(cand_hwnd)
                     if warning:
                         raise _BatchYield(warning)
                     _sleep_interruptible(0.06)
                     actual_title = _wait_launch_ready(cand_hwnd, actual_title)
+                    if _is_splash_title(actual_title):
+                        _sleep_interruptible(0.12)
+                        continue
                     if _foreground_root() == cand_hwnd:
                         return f"ensure_window(launch:{actual_title!r})"
             _sleep_interruptible(0.06)
@@ -3190,13 +3265,13 @@ def register(mcp, *, get_desktop, get_analytics):
         description=(
             "Run ordered Windows desktop steps in one call with low latency and semantic verification. "
             "Bind the full window title via window, use return_state=True and wait_settled=True for UIA diffs, "
-            "and use screenshot_after=True on demand (<=8KB inline preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
+            "and use screenshot_after=True on demand (~36KB preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
             "Core steps=[{\"op\": ...}]:\n"
             "- Window & wait: ensure_window(name,launch=True), switch(name), await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
             "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
-            "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys), type(loc,text)\n"
-            "- Read & flow: read(as,section,scroll_if_missing), if_text, while_not_text, yield; tables: select_cell/paste_grid/read_cells; graphics: graphic.\n"
+            "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys='ctrl+s' or ['alt','h','b','a']), type(loc,text)\n"
+            "- Read & flow: read(as,section,scroll_if_missing), if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
             "- Safety: elevated/UIPI windows require human approval via reviewed_pointer or pointer_begin/pointer_send/pointer_end. "
             "Set release_after=True on the final Batch. Stop immediately on [ESC_ABORT]; verify state before retrying on [ACTION_UNCERTAIN]."
         ),
