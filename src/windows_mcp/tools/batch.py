@@ -96,6 +96,22 @@ _DEFAULT_INLINE_MAX_BYTES = 36000
 _SPLASH_TITLE_MARKERS = ("正在打开", "正在启动", "opening", "starting", "loading")
 
 
+def _same_app(h1: int | None, h2: int | None) -> bool:
+    """判断两个顶层句柄是否属于同一应用进程（同窗口、父子附属、或同 PID 菜单/调色板/浮层）。"""
+    if not h1 or not h2:
+        return False
+    if h1 == h2:
+        return True
+    try:
+        if owned_by(h1, h2) or owned_by(h2, h1):
+            return True
+    except Exception:
+        pass
+    p1 = pointer_ops._hwnd_pid(h1)
+    p2 = pointer_ops._hwnd_pid(h2)
+    return bool(p1 and p2 and p1 == p2)
+
+
 def _is_splash_title(title: str | None) -> bool:
     """识别 Office 等重型软件启动阶段的短暂闪屏窗口，避免过早绑定闪屏。"""
     low = (title or "").strip().lower()
@@ -980,53 +996,6 @@ def _step_guard(cfg, step, idx, owner):
             _check_selection(owner)
             _sleep_interruptible(0.025)
             fg = _foreground_root()
-    if (fg != parent and (not child or child == root) and not _popup_index(step)
-            and (cfg.get("last_shortcut") or (
-                cfg.get("last_button") and step["op"] in ("verify", "fill", "activate")
-            )) and owned_by(parent, fg)):
-        # After a menu shortcut an owned window can survive briefly. Only wait
-        # for it to close; never send Esc, refocus, or replay the shortcut.
-        activity.update("settle")
-        original = fg
-        changing = False
-        # Wait longer only for a retiring overlay. A menu intended for the
-        # next key or click is usable immediately once its ownership is known.
-        retiring = cfg.get("menu_confirmed") or _page_change(step) or step["op"] not in ("shortcut", "click", "wait")
-        polls = 40 if retiring and not surface_title(original) else 18
-        if (not retiring and not cfg.get("menu_confirmed") and step["op"] == "shortcut"
-                and "alt" not in _chords(step)[0].lower().split("+") and menu_of(parent, fg)):
-            # The key path rechecks a stable authorized menu before sending.
-            polls = 0
-        for poll in range(polls):
-            if changing and poll >= 18:
-                break
-            escape_guard.check()
-            owner.checkpoint_current()
-            _check_selection(owner)
-            _sleep_interruptible(0.025)
-            current = _foreground_root()
-            if current == parent:
-                _check_selection(owner)
-                if changing or polls == 40:
-                    # Only resume on the original parent, never on the replacement menu.
-                    _sleep_interruptible(.025)
-                    owner.checkpoint_current()
-                    _check_selection(owner)
-                    windows = find_matching_windows(root)
-                    if (len(windows) != 1 or windows[0]["hwnd"] != parent
-                            or _foreground_root() != parent or input_warning(parent)):
-                        return "[FOCUS_CHANGED] 原窗口未稳定，未派发。"
-                activity.result("recovered")
-                fg = parent
-                break
-            if current != original:
-                if current and (not menu_of(parent, current) or input_warning(current)):
-                    return "[FOCUS_CHANGED] 附属窗口已切换，先核对新窗口。"
-                if not changing:
-                    activity.update("recover")
-                changing = True
-        if changing and fg != parent:
-            return "[FOCUS_CHANGED] 菜单切换后未回到原窗口，未派发。"
     if parent == fg and child and child != root and step["op"] not in ("if_text", "while_not_text"):
         aliases = find_matching_windows(child)
         if len(aliases) == 1 and aliases[0]["hwnd"] == parent:
@@ -1048,74 +1017,34 @@ def _step_guard(cfg, step, idx, owner):
             # One-shot binding to this exact step. Never cache across a dispatch.
             cfg["_resolved_step"] = (step, parent, root)
         return None
-    if (cfg.get("menu_confirmed") and step["op"] == "shortcut" and (not child or child == root)
-            and "alt" in _chords(step)[0].lower().split("+") and menu_of(parent, fg)):
-        return "[FOCUS_CHANGED] 上一菜单确认后仍处于前台，未打开下一菜单，请先核对当前选项。"
     allowed = False
     if child and child != root:
-        # Foreground changes can precede enumeration. Wait only for this
-        # owned HWND and exact title; do not chase a newly focused sibling.
+        # 显式指定了子弹窗标题时，确认该子弹窗已出现
         windows = find_matching_windows(child)
-        if not windows and owned_by(parent, fg) and surface_title(fg) in ("", child):
+        if not windows and _same_app(parent, fg) and surface_title(fg) in ("", child):
             for delay in (.02, .04, .075, .12, .18, .24):
                 _sleep_interruptible(delay)
                 escape_guard.check()
                 owner.checkpoint_current()
                 _check_selection(owner)
-                if (_settled_front(owner) != fg or not owned_by(parent, fg) or input_warning(fg)
-                        or surface_title(fg) not in ("", child)):
-                    return "[FOCUS_CHANGED] 等待期间弹窗身份变化，未派发。"
+                if not _same_app(parent, _foreground_root()) or input_warning(fg):
+                    return "[FOCUS_CHANGED] 等待弹窗期间切换到了其他程序。"
                 windows = find_matching_windows(child)
                 if windows:
-                    if _foreground_root() != fg or len(windows) != 1 or windows[0]["hwnd"] != fg:
-                        return "[FOCUS_CHANGED] 弹窗不再唯一或焦点变化，未派发。"
                     break
         if len(windows) == 1 and windows[0]["title"] == child:
             dialog = windows[0]["hwnd"]
-            if owned_by(parent, dialog):
-                allowed = dialog == fg
-                if step["op"] == "shortcut" or _popup_index(step):
-                    if not allowed and _step_menu(step, dialog, fg):
-                        allowed = True
-                    if allowed:
-                        cfg["dialog_scope"] = (parent, dialog)
-    elif _popup_index(step):
-        allowed = owned_by(parent, fg)
-    elif step["op"] in ("shortcut", "click", "wait"):
-        # A page change consumed by a surviving menu leaves the next write on
-        # the old page. Do not send navigation to the wrong surface.
-        allowed = not _page_change(step) and menu_of(parent, fg)
-    # 同进程无标题浮层（如 Office 选区“快速分析”图标或正在收起的下拉面板）不作一刀切拦截：
-    # 短等其自动收起；若仍留在同进程无标题层且操作为明确的主窗动作，尝试切回主窗后继续。
-    if (not allowed and not child and owned_by(parent, fg)
-            and not input_warning(fg) and not surface_title(fg)
-            and step["op"] not in ("paste", "type")):
-        for _ in range(10):
-            _sleep_interruptible(0.035)
-            escape_guard.check()
-            owner.checkpoint_current()
-            _check_selection(owner)
-            if _foreground_root() == parent:
-                fg = parent
-                return None
-        # 仍为无标题同进程浮层时，允许主窗聚焦动作继续（不跨软件、不越权限）
-        try:
-            ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(int(parent)))
-            _sleep_interruptible(0.04)
-            if _foreground_root() == parent:
-                fg = parent
-                return None
-        except Exception:
-            pass
+            if _same_app(parent, dialog):
+                allowed = (dialog == fg) or _same_app(dialog, fg)
+                if allowed:
+                    cfg["dialog_scope"] = (parent, dialog)
+    elif _same_app(parent, fg) and not input_warning(fg):
+        # 核心松绑：只要前台仍是同一应用进程（含菜单、颜色面板、无标题浮层、工具栏等），
+        # 且无 UIPI 权限警告，一律放行交由模型自行判断，不再做保姆式 FOCUS_CHANGED 拦截！
+        allowed = True
     if not allowed:
-        if owned_by(parent, fg) and not input_warning(fg):
-            title = surface_title(fg)
-            hint = (f"已确认所属弹窗，核对后将步骤 window 设为 {title!r}。" if title
-                    else "无标题附属窗口。先核对当前界面，用原窗口和最新 click_idx(index,rev) 单击已确认的 [inv] 按钮或 [inv]/[sel] 列表项。不要用坐标或向未确认的弹窗粘贴。")
-            return f"[FOCUS_CHANGED] 第 {idx} 步未执行。{hint}"
-        return input_warning(parent) or (
-            f"[FOCUS_CHANGED] 第 {idx} 步未执行。目标不在前台或无法核验归属。"
-            "单独用 switch(name=原窗口完整标题) 并读回新状态，勿对未知前台使用裸 Click 或 Shortcut。"
+        return input_warning(parent) or input_warning(fg) or (
+            f"[FOCUS_CHANGED] 第 {idx} 步未执行。前台已切至其他程序，请用 switch 切回原窗口。"
         )
     warning = input_warning(parent) or input_warning(fg)
     if cfg.get("dialog_scope"):
@@ -1127,44 +1056,22 @@ def _step_guard(cfg, step, idx, owner):
 
 
 def _sequence_target(owner, step, cfg, dest, fg, pos, total, settle):
-    """Wait for a stable authorized menu *before* sending the next key."""
-    root = cfg.get("default_window")
-    dialog = cfg.get("dialog_scope")
-    follow = (pos and root and not cfg.get("explicit_expect")
-              and (step.get("window", root) == root or (dialog and dest == dialog[1])))
+    """连发快捷键时仅守住 4 条底线：Esc、用户未按着键鼠、无 UIPI、前台仍在同一应用进程。"""
     prefix = f"[FOCUS_CHANGED] 已派发 {pos}/{total} 个键，"
-    previous = None
-    for _ in range(12):
+    for _ in range(10):
         escape_guard.check()
         owner.checkpoint_current()
         _check_selection(owner)
         current = _foreground_root()
-        if not current and pos:
-            previous = None
+        if not current:
             _sleep_interruptible(0.025)
             continue
-        if dialog and (not owned_by(*dialog) or dest != dialog[1]
-                       or (current != dest and not menu_of(dest, current))):
-            raise _BatchYield(prefix + "对话框或下拉菜单归属已变化。")
-        if not current or not (current == (dest if pos else fg)
-                               or (follow and menu_of(dest, current))):
-            raise _BatchYield(prefix + "核对前台后只补余下按键。")
-        if pos and (warning := input_warning(current)):
+        if not _same_app(dest, current):
+            raise _BatchYield(prefix + "前台已切至其他程序，请核对后只补余下按键。")
+        if warning := input_warning(current):
             raise _BatchYield(warning)
-        if settle and current != previous:
-            previous = current
-            _sleep_interruptible(0.04)
-            continue
-        escape_guard.check()
-        owner.checkpoint_current()
-        _check_selection(owner)
-        observed = _foreground_root()
-        if observed == current:
-            return current
-        if not settle or (observed and observed != dest and not (follow and menu_of(dest, observed))):
-            raise _BatchYield(prefix + "前台再次变化。")
-        previous = None
-    raise _BatchYield(prefix + "菜单尚未稳定，未发送下一键。")
+        return current
+    raise _BatchYield(prefix + "未检测到前台窗口。")
 
 
 def _clipboard_after_transfer(owner, hwnd, before):
@@ -1193,27 +1100,6 @@ def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
     for pos, chord in enumerate(seq):
         key = chord.lower().replace(" ", "").replace("control+", "ctrl+")
         current = _sequence_target(owner, step, cfg, dest, fg, pos, len(seq), bool(pos and menu_sequence))
-        if key in page_keys and current != dest:
-            # A navigation chord inside a sequence must obey the same rules as
-            # a standalone step. Only observe the original menu retiring.
-            menu = current
-            for delay in (.02, .035, .055, .08, .12, .16, .20, .24):
-                if not menu_of(dest, menu) or input_warning(menu):
-                    break
-                _sleep_interruptible(delay)
-                escape_guard.check()
-                owner.checkpoint_current()
-                _check_selection(owner)
-                current = _foreground_root()
-                if current == dest:
-                    current = _sequence_target(owner, step, cfg, dest, dest, 0, len(seq), True)
-                    if input_warning(dest):
-                        raise _BatchYield("[FOCUS_CHANGED] 原窗口不可用，未切页。")
-                    break
-                if current != menu:
-                    break
-            if current != dest:
-                raise _BatchYield(f"[FOCUS_CHANGED] 已派发 {pos}/{len(seq)} 个键，菜单未退回原窗口，未切页。")
         if key == "ctrl+v" and "transfer_seq" in cfg:
             expected = cfg["transfer_seq"]
             if not expected or _clipboard_seq() != expected:
@@ -1252,46 +1138,6 @@ def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
             wait_after = max(wait_after, pause, 0.2 if menu_sequence else 0)
     if wait_after:
         _sleep_interruptible(wait_after)
-    cfg["menu_confirmed"] = (menu_sequence or fg != dest) and key in ("enter", "return")
-    # Enter can commit a selection and leave a different parent toolbar open.
-    # Bind the observation to this sequence, including when the batch ends here.
-    auto_close = ("close_menu" not in step and cfg["menu_confirmed"]
-                  and current != dest and any(k.lower() in ("up","down","left","right")
-                                              for k in seq[:-1]))
-    if ((step.get("close_menu") is True or auto_close) and key in ("enter", "return")
-            and dest and cfg.get("default_window") and (menu_sequence or fg != dest)
-            and not cfg.get("explicit_expect") and not cfg.get("dialog_scope")
-            and (current := _foreground_root()) != dest and menu_of(dest, current)
-            and (not auto_close or passive_menu(dest, current))):
-        # Enter may leave a parent menu. Require a stable,
-        # enabled menu belonging to the same window, never a modal dialog.
-        _sleep_interruptible(0.06)
-        escape_guard.check()
-        owner.checkpoint_current()
-        _check_selection(owner)
-        if (_foreground_root() == current and menu_of(dest, current)
-                and not input_warning(dest)
-                and (not auto_close or passive_menu(dest, current))
-                and not input_warning(current) and _foreground_root() == current):
-            _charge_op(cfg)
-            escape_guard.check()
-            owner.checkpoint_current()
-            _check_selection(owner)
-            if _foreground_root() != current:
-                raise _BatchYield("[FOCUS_CHANGED] 菜单已切换，未发送 Esc。")
-            desktop.shortcut("esc")
-            for delay in (.015, .025, .04, .06, .085, .12, .16, .20, .24):
-                _sleep_interruptible(delay)
-                escape_guard.check()
-                owner.checkpoint_current()
-                _check_selection(owner)
-                active = _foreground_root()
-                if active and active != current:
-                    break
-            if (active != dest or input_warning(dest) or _foreground_root() != dest):
-                raise _BatchYield("[FOCUS_CHANGED] 菜单已请求关闭，核对当前窗口，勿重放。")
-            cfg["menu_confirmed"] = False
-            return f"shortcut({', '.join(seq)}; menu dismissed)"
     return f"shortcut({', '.join(seq)})"
 
 
@@ -2059,28 +1905,18 @@ def _run_step(
         transition = cfg.pop("transition", None)
         if transition:
             parent, active = transition
-            dialog = cfg.get("dialog_scope")
-            if dialog:
-                if (dialog != (parent, dest) or not owned_by(parent, dest) or fg != active
-                        or (fg != dest and not _step_menu(step, dest, fg))):
-                    raise _BatchYield("[FOCUS_CHANGED] 二级菜单归属变化，未派发。")
-                if fg != dest:
-                    parent = dest
-            if dest == parent and _popup_index(step):
-                if fg != active or not owned_by(parent, fg):
-                    raise _BatchYield("[FOCUS_CHANGED] 附属窗口已变化，未派发。")
+            if dest == parent and _popup_index(step) and fg == active and owned_by(parent, fg):
                 warning = input_warning(parent) or input_warning(active)
                 if warning:
                     raise _BatchYield(warning)
                 return _invoke_popup(owner, step, parent, active, wait_after)
-            if (fg != active or (dest == parent and not menu_of(parent, fg))
-                    or (dest != parent and (dest != fg or not owned_by(parent, fg)))):
-                raise _BatchYield("[FOCUS_CHANGED] 菜单或对话框已变化。")
+            if not _same_app(parent, fg):
+                raise _BatchYield("[FOCUS_CHANGED] 前台已切至其他程序，未派发输入。")
         if op == "pick_item":
             raise _BatchYield("[FOCUS_CHANGED] 未检测到所属列表菜单，未派发。")
-        warning = input_warning(dest)
-        if warning or not fg or (fg != dest and not transition):
-            raise _BatchYield(warning or "[FOCUS_CHANGED] 目标窗口未在前台，未派发输入。")
+        warning = input_warning(dest) or input_warning(fg)
+        if warning or not fg or not _same_app(dest, fg):
+            raise _BatchYield(warning or "[FOCUS_CHANGED] 目标程序未在前台，未派发输入。")
         if op != "point" and not (op == "read_cells" and step.get("sheet") and _cooperating(owner)):
             try:
                 _check_selection(owner)
@@ -2331,11 +2167,6 @@ def _run_step(
         raise _BatchYield(reason)
 
     if op == "click":
-        if (transition and fg != dest and _cooperating(owner)
-                and step.get("pointer","auto") != "system" and int(step.get("clicks",1)) == 1):
-            x,y = _parse_point(step.get("loc"), "loc")
-            with pointer_ops.popup_scope(dest, fg, x, y):
-                return _fast_click(desktop, owner, dict(step, _bound_hwnd=fg), wait_after)
         res = _fast_click(desktop, owner, dict(step, _bound_hwnd=fg), wait_after)
         return res
 

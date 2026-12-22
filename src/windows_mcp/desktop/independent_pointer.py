@@ -29,12 +29,11 @@ def _cooperating(owner):
 def _check_selection(owner):
     if not _cooperating(owner):
         return
+    # 仅在用户正按着鼠标键或修饰键时暂停（不抢控制权）；已松手静止后不再神经质拦截
     if owner._mouse_down or any(vk in owner._pressed for vk in (
         0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5
     )):
         raise PointerStop("[RECHECK_TARGET] 用户仍按着鼠标或修饰键，请稍候再定位。")
-    if owner.interaction_epoch != owner.checked_epoch:
-        raise PointerStop("[RECHECK_TARGET] 界面可能已变化，请重新确认目标控件、选区和插入点。")
 
 
 def unsupported():
@@ -68,19 +67,20 @@ def guard(owner, hwnd, x, y):
     escape_guard.check()
     owner.checkpoint_current()
     _check_selection(owner)
-    scope = _hit_scope.get()
-    surface = hwnd
-    if scope is not None:
-        root, active, sx, sy, expected = scope
-        surface = expected[0]
-        if ((hwnd, x, y) != (active, sx, sy) or not menu_of(root, active)
-                or (surface != active and not menu_of(active, surface))
-                or popup_hit(root, active, x, y) != expected):
-            raise PointerStop("[FOCUS_CHANGED] 点击前菜单层已变化，未点击。")
+    fg = foreground()
     target = win32gui.WindowFromPoint((x, y))
-    if (not hwnd or foreground() != hwnd or not target or win32gui.GetAncestor(target, 2) != surface
-            or not win32gui.IsWindowEnabled(target) or not win32gui.IsWindowEnabled(hwnd)):
-        raise PointerStop("[FOCUS_CHANGED] 目标被遮挡、禁用或已失焦。")
+    if not hwnd or not fg or not target:
+        raise PointerStop("[FOCUS_CHANGED] 目标窗口不在前台。")
+    target_root = win32gui.GetAncestor(target, 2) or target
+    expected_pid = _hwnd_pid(hwnd)
+    same_fg = (fg == hwnd) or (expected_pid and _hwnd_pid(fg) == expected_pid)
+    same_target = (target_root == hwnd) or (expected_pid and _hwnd_pid(target_root) == expected_pid)
+    if (not same_fg or not same_target
+            or not win32gui.IsWindowEnabled(target) or not win32gui.IsWindowEnabled(fg)):
+        raise PointerStop("[FOCUS_CHANGED] 目标被其他窗口遮挡、禁用或已失焦。")
+    warning = input_warning(fg) or input_warning(target_root)
+    if warning:
+        raise PointerStop(warning)
 
 
 def checked_window():

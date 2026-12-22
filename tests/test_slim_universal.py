@@ -471,3 +471,49 @@ def test_relaxed_grid_aliases_and_splash_detection():
     assert batch._is_splash_title("正在打开 - Excel") is True
     assert batch._is_splash_title("工作簿1 - Excel") is False
 
+
+def test_same_app_popup_allowed_while_four_hard_guardrails_hold(monkeypatch):
+    """验证同进程菜单/调色板浮层放行，同时 4 条安全底线（Esc/UIPI/跨软件/用户按键）依然严格拦截。"""
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=5,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(ptr.escape_guard, "check", Mock())
+    monkeypatch.setattr(ptr, "input_warning", lambda h: "")
+    monkeypatch.setattr(ptr.win32gui, "IsWindowEnabled", lambda h: True)
+    monkeypatch.setattr(ptr.win32gui, "GetAncestor", lambda h, flag: h)
+    # 10=主窗(PID 100), 11=同进程颜色面板浮层(PID 100), 20=其他软件窗口(PID 200)
+    pids = {10: 100, 11: 100, 20: 200}
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda h: (1, pids.get(h, 0)))
+
+    # 1. 同进程颜色调色板浮层（fg=11, target=11, bound=10）且用户已松手 -> 放行！
+    monkeypatch.setattr(ptr, "foreground", lambda: 11)
+    monkeypatch.setattr(ptr.win32gui, "WindowFromPoint", lambda pt: 11)
+    ptr.guard(owner, 10, 480, 535)
+
+    # 2. 跨软件切窗（fg=20, PID 200 != 100）-> 必须拦截！
+    monkeypatch.setattr(ptr, "foreground", lambda: 20)
+    monkeypatch.setattr(ptr.win32gui, "WindowFromPoint", lambda pt: 20)
+    with pytest.raises(ptr.PointerStop, match="FOCUS_CHANGED"):
+        ptr.guard(owner, 10, 480, 535)
+
+    # 3. 管理员/UIPI 权限墙 -> 必须拦截！
+    monkeypatch.setattr(ptr, "foreground", lambda: 10)
+    monkeypatch.setattr(ptr.win32gui, "WindowFromPoint", lambda pt: 10)
+    monkeypatch.setattr(ptr, "input_warning", lambda h: "[UIPI] 管理员窗口")
+    with pytest.raises(ptr.PointerStop, match="UIPI"):
+        ptr.guard(owner, 10, 480, 535)
+
+    # 4. 用户正按着鼠标左键 -> 必须拦截！
+    monkeypatch.setattr(ptr, "input_warning", lambda h: "")
+    owner._mouse_down.add(1)
+    with pytest.raises(ptr.PointerStop, match="RECHECK_TARGET"):
+        ptr.guard(owner, 10, 480, 535)
+
+
