@@ -551,5 +551,107 @@ def test_chords_allow_alt_sequence_and_click_falls_back_when_offscreen(monkeypat
     select_fn.assert_not_called()
 
 
+def test_five_real_world_fixes(monkeypatch):
+    """覆盖 Excel 实测挖出的 5 个修复：Ctrl+G 不冲剪贴板、transient_drag 先移动光标并归位、
+    ensure_window(launch=False) 轮询等待、_paste_text 瞬态 fg==0 容错与忽略提交前剪贴板抖动。"""
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=0,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", lambda *a, **k: None)
+    monkeypatch.setattr(batch, "_check_selection", Mock())
+
+    # 1. _send_text_without_clipboard 绝不调用 SetClipboardText，保护已剪切的图表/对象
+    set_clip = Mock(side_effect=AssertionError("不应触碰剪贴板"))
+    monkeypatch.setattr(batch.uia, "SetClipboardText", set_clip)
+    monkeypatch.setattr(batch.uia, "KeyboardInput", lambda *a: a)
+    sent_batches = []
+    monkeypatch.setattr(batch.uia, "SendInput", lambda *ev: (sent_batches.append(ev), len(ev))[1])
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 10)
+    monkeypatch.setattr(batch, "_same_app", lambda a, b: a == b == 10)
+    desktop = SimpleNamespace(shortcut=Mock())
+    batch._send_text_without_clipboard(desktop, owner, "G2", hwnd=10, clear=True, press_enter=True, wait_after=0)
+    set_clip.assert_not_called()
+    assert len(sent_batches) == 1 and len(sent_batches[0]) == 4  # 2 个字符 * (down + up)
+    assert [c.args[0] for c in desktop.shortcut.call_args_list] == ["ctrl+a", "enter"]
+
+    # 2. transient_drag 在 PressMouse 前先 SetCursorPos(cx, cy)，松手后归还用户原光标
+    monkeypatch.setattr(ptr.escape_guard, "check", Mock())
+    monkeypatch.setattr(ptr, "_sleep_guard", lambda *a, **k: None)
+    monkeypatch.setattr(ptr, "_assert_transient_safe", Mock())
+    monkeypatch.setattr(ptr, "_hwnd_pid", lambda h: 100)
+    monkeypatch.setattr(ptr, "foreground", lambda: 10)
+    monkeypatch.setattr(ptr.uia, "GetCursorPos", lambda: (50, 60))
+    call_seq = []
+    monkeypatch.setattr(ptr.uia, "SetCursorPos", lambda x, y: call_seq.append(("move", x, y)))
+    monkeypatch.setattr(ptr.uia, "AbsoluteMouseEvent", lambda *a: None)
+    monkeypatch.setattr(ptr.uia, "PressMouse", lambda x, y, **k: call_seq.append(("press", x, y)))
+    monkeypatch.setattr(ptr.uia, "ReleaseMouse", lambda **k: call_seq.append(("release",)))
+    ptr.transient_drag(owner, 10, (300, 400), (600, 400), duration=0.02, wait_after=0)
+    assert call_seq[0] == ("move", 300, 400)
+    assert call_seq[1] == ("press", 300, 400)
+    assert call_seq[-2] == ("release",)
+    assert call_seq[-1] == ("move", 50, 60)
+
+    # 3. _foreground_root_stable 在瞬态 0 后短等恢复不误报 FOCUS_CHANGED
+    fg_iter = iter([0, 0, 10])
+    monkeypatch.setattr(batch, "_foreground_root", lambda: next(fg_iter))
+    assert batch._foreground_root_stable(retries=4, interval=0) == 10
+
+    # 4. _paste_text 在读回验证一致后，即便剪贴板序号被后台刷新也不误报 [CLIPBOARD_CHANGED]
+    fake_field = object()
+    desktop_paste = SimpleNamespace(
+        shortcut=Mock(),
+        _focused_control=lambda: fake_field,
+        _is_text_field=lambda f: True,
+        _is_password=lambda f: False,
+        _read_value=lambda f: "MCP经营测试",
+    )
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 10)
+    monkeypatch.setattr(batch.uia, "ControlsAreSame", lambda a, b: a is b)
+    monkeypatch.setattr(batch.uia, "GetClipboardText", lambda: "MCP经营测试")
+    monkeypatch.setattr(batch.uia, "SetClipboardText", lambda t: True)
+    # 写入后 seq=5，粘贴后变为 6（模拟后台剪贴板同步），但控件读回一致仍应顺利发 Enter
+    seq_iter = iter([5, 5, 6, 6, 6])
+    monkeypatch.setattr(batch, "_clipboard_seq", lambda: next(seq_iter, 6))
+    res = batch._paste_text(
+        desktop_paste,
+        owner,
+        {"op": "paste", "text": "MCP经营测试", "clear": True, "press_enter": True},
+        0,
+        hwnd=10,
+    )
+    assert "verified" in res and "enter" in res
+    assert "enter" in [c.args[0] for c in desktop_paste.shortcut.call_args_list]
+
+    # 5. ensure_window(launch=False) 在窗口延迟出现时按 timeout 轮询命中，而非首次为空立刻报错
+    match_calls = [0]
+
+    def delayed_match(name):
+        match_calls[0] += 1
+        return [] if match_calls[0] < 3 else [{"hwnd": 77, "title": "电子产品经营分析.xlsx - Excel", "iconic": False}]
+
+    monkeypatch.setattr(batch, "find_matching_windows", delayed_match)
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+    monkeypatch.setattr(batch, "_activate_document", Mock())
+    cfg = {"default_window": None, "expect_window": None, "explicit_expect": False}
+    out = batch._run_step(
+        desktop,
+        owner,
+        {"op": "ensure_window", "name": "电子产品经营分析", "launch": False, "timeout": 1.0},
+        ctx_cfg=cfg,
+    )
+    assert "switch:'电子产品经营分析.xlsx - Excel'" in out
+    assert match_calls[0] == 3
+
+
+
 
 

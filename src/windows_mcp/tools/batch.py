@@ -1484,6 +1484,64 @@ def _paste_around_transfer(desktop, owner, cfg, step, hwnd, bound, delay):
         ",enter)" if press_enter else ")")
 
 
+def _foreground_root_stable(retries: int = 5, interval: float = 0.03) -> int:
+    """获取前台顶层窗口句柄；切窗/关弹窗瞬间短暂为 0 时短等恢复，避免误报失焦。"""
+    fg = _foreground_root()
+    if fg:
+        return fg
+    for _ in range(max(0, retries)):
+        _sleep_interruptible(interval)
+        fg = _foreground_root()
+        if fg:
+            return fg
+    return 0
+
+
+def _send_text_without_clipboard(
+    desktop: Any,
+    owner: Any,
+    text: str,
+    *,
+    hwnd: int,
+    clear: bool = True,
+    press_enter: bool = True,
+    wait_after: float = 0.08,
+) -> None:
+    """通过原生 Unicode SendInput 直接键入文本，完全不触碰系统剪贴板（保护已剪切的图表/富对象）。"""
+    def _check_fg() -> None:
+        escape_guard.check()
+        owner.checkpoint_current()
+        _check_selection(owner)
+        fg_cur = _foreground_root_stable()
+        if not hwnd or not _same_app(hwnd, fg_cur):
+            raise _BatchYield("[FOCUS_CHANGED] 直输定位期间前台切至其他程序，已停止输入。")
+
+    _check_fg()
+    if clear:
+        desktop.shortcut("ctrl+a")
+        _sleep_interruptible(0.02)
+    for start in range(0, len(text), 12):
+        _check_fg()
+        data = text[start:start + 12].encode("utf-16-le")
+        events = [
+            uia.KeyboardInput(0, int.from_bytes(data[n:n + 2], "little"), flag)
+            for n in range(0, len(data), 2)
+            for flag in (4, 6)
+        ]
+        if events and uia.SendInput(*events) != len(events):
+            raise RuntimeError("SendInput 直输未完整发送。")
+        owner.record_step_current()
+        if start + 12 < len(text):
+            _sleep_interruptible(0.008)
+    if press_enter:
+        _sleep_interruptible(0.03)
+        _check_fg()
+        desktop.shortcut("enter")
+        owner.record_step_current()
+    if wait_after > 0:
+        _sleep_interruptible(wait_after)
+
+
 def _paste_text(
     desktop: Any, owner: Any, step: dict[str, Any], wait_after: float, *, hwnd: int, confirm_grid=None, expected_field=None
 ) -> str:
@@ -1503,7 +1561,8 @@ def _paste_text(
             escape_guard.check()
             owner.checkpoint_current()
             _check_selection(owner)
-            if not hwnd or not _same_app(hwnd, _foreground_root()):
+            fg_cur = _foreground_root_stable()
+            if not hwnd or not _same_app(hwnd, fg_cur):
                 raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台切至其他程序，已停止后续输入。")
             current = worksheet(hwnd) if grid_focus else None
             if not grid_focus or current == grid_focus:
@@ -1612,8 +1671,6 @@ def _paste_text(
             for delay in (.025, .035, .055, .08, .10, .12, .15, .18, .20, .22, .08):
                 _sleep_interruptible(.045 if matched else delay)
                 check_field()
-                if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
-                    raise _BatchYield("[CLIPBOARD_CHANGED] 粘贴已派发，剪贴板已变化。未提交，先核对结果，勿重放。")
                 actual = desktop._read_value(field)
                 check_field()
                 observed |= actual is not None
@@ -1632,8 +1689,6 @@ def _paste_text(
                     raise _BatchYield("[PASTE_MISMATCH] 读回内容与预期不符，未发 Enter。请检查输入框，勿重复粘贴。")
         if press_enter:
             check_field()
-            if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
-                raise _BatchYield("[CLIPBOARD_CHANGED] 提交前剪贴板变化，先核对内容，未发 Enter。")
             if (is_password or expected_field is not None) and status != ",verified":
                 raise _BatchYield("[PASTE_UNVERIFIED] 无法读回替换结果，未发 Enter。请核对后再提交，勿重复粘贴。")
             desktop.shortcut("enter")
@@ -1938,6 +1993,16 @@ def _run_step(
         allow_launch = _as_bool(step.get("launch", True), "launch")
         timeout = _parse_wait(step.get("timeout"), 8.0)
         matches = find_matching_windows(name)
+        if not matches and not allow_launch:
+            # launch=False 时按 timeout 轮询等待目标窗口出现（如双击打开文件或应用启动过程）
+            poll_deadline = time.monotonic() + max(0.2, timeout)
+            while time.monotonic() < poll_deadline:
+                escape_guard.check()
+                owner.checkpoint_current()
+                _sleep_interruptible(0.06)
+                matches = find_matching_windows(name)
+                if matches:
+                    break
         if len(matches) > 1:
             cands = [{"hwnd": m["hwnd"], "title": m["title"]} for m in matches[:6]]
             raise _BatchYield(f"[WINDOW_AMBIGUOUS] ensure_window({name!r}) 匹配到 {len(matches)} 个窗口存在歧义: {cands}")
@@ -1963,7 +2028,7 @@ def _run_step(
             cfg["expect_window"] = name
             return f"ensure_window(foreground={title!r})"
         if not allow_launch:
-            raise RuntimeError(f"ensure_window 未找到窗口 {name!r} (launch=False)。")
+            raise RuntimeError(f"ensure_window 在 {timeout:.1f}s 内未找到窗口 {name!r} (launch=False)。")
         owner.checkpoint_current()
         before_fg = _foreground_root()
         before_hwnds = _visible_top_hwnds()
@@ -2805,12 +2870,12 @@ def _run_step(
             raise
         except Exception as exc:
             if op in ("select_cell", "paste_grid"):
-                # UIA 表格焦点暂不可用（如刚编辑完单元格或刚关闭色板）时，改用 Ctrl+G 定位不中断
+                # UIA 表格焦点暂不可用（如选中图表或刚关色板）时，改用 Ctrl+G 直输定位（不碰剪贴板，保护已剪切的图表/对象）
                 check_grid()
                 target_addr = str(step.get("cell") or step.get("start")).strip()
                 desktop.shortcut("ctrl+g")
                 _sleep_interruptible(0.18)
-                _paste_text(desktop, owner, {"op": "paste", "text": target_addr, "clear": True, "press_enter": True}, 0.08, hwnd=fg)
+                _send_text_without_clipboard(desktop, owner, target_addr, hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
                 owner.record_step_current()
                 if op == "select_cell":
                     return f"select_cell(goto:{target_addr})"
@@ -2855,11 +2920,11 @@ def _run_step(
                     break
                 _sleep_interruptible(0.03)
         if not focus:
-            # 即使 UIA 未返回单元格焦点，只要在同程序且通过 4 条底线，有 start 就 Ctrl+G 跳转后直接粘贴
+            # 即使 UIA 未返回单元格焦点，只要在同程序且通过 4 条底线，有 start 就 Ctrl+G 直输跳转后直接粘贴（不冲剪贴板）
             if step.get("start"):
                 desktop.shortcut("ctrl+g")
                 _sleep_interruptible(0.18)
-                _paste_text(desktop, owner, {"op": "paste", "text": str(step["start"]).strip(), "clear": True, "press_enter": True}, 0.08, hwnd=fg)
+                _send_text_without_clipboard(desktop, owner, str(step["start"]).strip(), hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
             _paste_text(desktop, owner, {"op": "paste", "text": text}, wait_after, hwnd=fg)
             return f"paste_grid({len(rows)}x{len(rows[0])},sent,unverified)"
         def preflight():
@@ -3578,19 +3643,21 @@ def register(mcp, *, get_desktop, get_analytics):
                             update_cache=True,
                         )
                 except Exception:
-                    # 原标题因动态改名/弹窗关闭消失时，仅当当前前台是已绑定的同一窗口或其合法父窗口时自动续抓
-                    fg_now = _foreground_root()
-                    prior_hwnd = ctx_cfg.get("last_input_hwnd")
-                    fallback_title = surface_title(fg_now) if fg_now and not input_warning(fg_now) else ""
-                    can_fallback = bool(
-                        fallback_title
-                        and fg_now
-                        and (
-                            fg_now == prior_hwnd
-                            or (prior_hwnd and pointer_ops._hwnd_pid(fg_now) == pointer_ops._hwnd_pid(prior_hwnd))
-                        )
+                    # 原标题因动态改名（保存后换文件名）或子弹窗关闭（如另存为关掉）消失时，自动续抓当前合法前台主窗
+                    fg_now = _foreground_root_stable()
+                    fg_cls = ""
+                    if fg_now:
+                        try:
+                            fg_cls = pointer_ops.win32gui.GetClassName(fg_now) or ""
+                        except Exception:
+                            fg_cls = ""
+                    is_shell_surface = fg_cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW")
+                    fallback_title = (
+                        surface_title(fg_now)
+                        if fg_now and not is_shell_surface and not input_warning(fg_now)
+                        else ""
                     )
-                    if not can_fallback:
+                    if not fallback_title:
                         raise
                     with nullcontext() if want_state else automatic_scan():
                         state_txt, _hwnd, _reg = capture_window_state_text(

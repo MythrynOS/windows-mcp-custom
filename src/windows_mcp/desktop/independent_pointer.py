@@ -836,16 +836,20 @@ def transient_drag(
     activity.update(hit={"x": cx, "y": cy, "pulse": True})
     pressed = False
     try:
+        # 先显式移动物理光标并等待目标捕获悬停态，再稳稳按下左键，避免 Excel 图表等自绘对象拖不动
+        uia.SetCursorPos(cx, cy)
         uia.AbsoluteMouseEvent(0, cx, cy)
-        _sleep_guard(0.015)
+        _sleep_guard(0.025)
         _assert_transient_safe(owner, hwnd, cx, cy)
-        uia.PressMouse(cx, cy, waitTime=0.02)
+        uia.PressMouse(cx, cy, waitTime=0.04)
         pressed = True
+        bound_pid = _hwnd_pid(hwnd)
         for i in range(1, steps_n + 1):
             escape_guard.check()
             owner.checkpoint_current()
-            if foreground() != hwnd:
-                raise PointerStop("[FOCUS_CHANGED] 拖拽期间前台窗口变化，已立即释放鼠标。")
+            fg_now = foreground()
+            if fg_now != hwnd and not (bound_pid and fg_now and _hwnd_pid(fg_now) == bound_pid):
+                raise PointerStop("[FOCUS_CHANGED] 拖拽期间前台切至其他程序，已立即释放鼠标。")
             tx = cx + round((ex - cx) * i / steps_n)
             ty = cy + round((ey - cy) * i / steps_n)
             uia.SetCursorPos(tx, ty)
@@ -854,10 +858,11 @@ def transient_drag(
             owner.record_step_current()
             if interval > 0:
                 _sleep_guard(interval)
+        _sleep_guard(0.03)
     finally:
         if pressed:
             try:
-                uia.ReleaseMouse(waitTime=0.02)
+                uia.ReleaseMouse(waitTime=0.03)
             except Exception:
                 pass
         try:
