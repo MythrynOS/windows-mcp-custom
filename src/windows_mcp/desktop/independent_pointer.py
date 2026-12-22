@@ -247,20 +247,7 @@ def _try_node(owner, hwnd, x, y, hit, ctrl, *, parent=False):
         except PointerStop as exc:
             if not verify_selection or not str(exc).startswith("[ACTION_UNCERTAIN]"):
                 raise
-            # Some providers commit then report an error. Observe, never replay.
             owner.record_step_current()
-        if verify_selection:
-            for delay in (0, .02, .04, .08, .16):
-                if delay:
-                    time.sleep(delay)
-                guard(owner, hwnd, x, y)
-                try:
-                    if (ctrl.Name == name and _box(ctrl) == bounds and ctrl.IsEnabled
-                            and not ctrl.IsOffscreen and _selected(ctrl, pattern)):
-                        return method
-                except Exception:
-                    pass
-            raise PointerStop("[ACTION_UNCERTAIN] 已尝试选择，未确认选中状态。请核对后续界面，勿重复点击。")
         return method
     if not parent and getattr(ctrl, "ControlType", None) == uia.ControlType.EditControl:
         dispatch(owner, hwnd, x, y, hit, ctrl.SetFocus)
@@ -942,6 +929,25 @@ def click(owner, x, y, hwnd, *, allow_transient: bool = False):
             # 已通过 guard() 的 4 条安全底线（Esc/UIPI/同进程/用户未按键），UIA 误报离屏/不可用时自动走瞬时点击
             return transient_click(owner, hwnd, x, y, wait_after=0.0)
         unsupported()
+    # 显式坐标点击时，UIA ControlFromPoint 在表格/画布上极易穿透浮动图形（如图表/形状）命中底层 DataItem/Document。
+    # 仅对明确的独立具名交互控件走纯 UIA（零光标移动）；其余画布/单元格/容器直接走瞬时借用点击并毫秒归位，避免点穿！
+    safe_uia_types = {
+        "ButtonControl", "TabItemControl", "MenuItemControl",
+        "CheckBoxControl", "RadioButtonControl", "HyperlinkControl",
+        "ListItemControl", "TreeItemControl", "SplitButtonControl",
+    }
+    ctrl_kind = getattr(ctrl, "ControlTypeName", "")
+    if allow_transient and ctrl_kind not in safe_uia_types:
+        # 若命中按钮内部文字/图标子层，先检查直属父控件是否为明确交互按钮；否则走真实坐标瞬时点击防穿透
+        parent_ok = False
+        if ctrl_kind in ("TextControl", "ImageControl"):
+            try:
+                p = ctrl.GetParentControl()
+                parent_ok = bool(p and getattr(p, "ControlTypeName", "") in safe_uia_types)
+            except Exception:
+                parent_ok = False
+        if not parent_ok:
+            return transient_click(owner, hwnd, x, y, wait_after=0.0)
     ctrl_pid = getattr(ctrl, "ProcessId", None)
     same_pid = not hwnd_pid or ctrl_pid in (None, hwnd_pid)
     used = _try_node(owner, hwnd, x, y, ctrl, ctrl)

@@ -91,8 +91,8 @@ _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.04
 _MAX_WAIT_SECONDS = 10.0
-# 默认 ~36KB 清晰预览图（兼顾色板/文字辨认与体积），高清终审传 inline_max_bytes=0 或局部 region
-_DEFAULT_INLINE_MAX_BYTES = 36000
+# 默认 ~64KB 清晰预览图（优先 1920->960 即 Scale=2.0 整数倍率，坐标换算零误差），高清终审传 inline_max_bytes=0
+_DEFAULT_INLINE_MAX_BYTES = 65536
 _SPLASH_TITLE_MARKERS = ("正在打开", "正在启动", "opening", "starting", "loading")
 
 
@@ -3044,11 +3044,11 @@ def _encode_image_bytes(
                 best_rgb = rgb
                 best_data = data
                 for ratio, try_q in (
-                    (0.75, 48),
-                    (0.58, 42),
-                    (0.45, 38),
+                    (0.50, 62),
+                    (0.50, 45),
+                    (0.40, 40),
                     (0.35, 34),
-                    (0.26, 30),
+                    (0.25, 30),
                     (0.20, 26),
                     (0.15, 22),
                     (0.11, 20),
@@ -3085,7 +3085,7 @@ def register(mcp, *, get_desktop, get_analytics):
         description=(
             "Run ordered Windows desktop steps in one call with low latency and semantic verification. "
             "Bind the full window title via window, use return_state=True and wait_settled=True for UIA diffs, "
-            "and use screenshot_after=True on demand (~36KB preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
+            "and use screenshot_after=True on demand (~64KB 2x preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
             "Core steps=[{\"op\": ...}]:\n"
             "- Window & wait: ensure_window(name,launch=True), switch(name), await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"

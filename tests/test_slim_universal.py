@@ -97,7 +97,7 @@ class FakeNode:
 
 def test_default_inline_screenshot_budget_and_slim_schema():
     """验证默认内联截图阈值回归 8000B，且 Batch 描述与实验版 SKILL 均大幅瘦身。"""
-    assert batch._DEFAULT_INLINE_MAX_BYTES == 36000
+    assert batch._DEFAULT_INLINE_MAX_BYTES == 65536
 
     class DummyMCP:
         def __init__(self):
@@ -539,6 +539,17 @@ def test_chords_allow_alt_sequence_and_click_falls_back_when_offscreen(monkeypat
     monkeypatch.setattr(ptr, "transient_click", tclick)
     assert ptr.click(owner, 353, 1022, 10, allow_transient=True) == "transient(leftx1)"
     tclick.assert_called_once()
+
+    # 点击图表/浮层上方的坐标时，UIA 常穿透返回底层 DataItemControl，此时必须走瞬时坐标点击而非调用底层单元格 Select
+    tclick.reset_mock()
+    select_fn = Mock(return_value=True)
+    cell = FakeNode("G4", [71], kind="DataItem", pid=100)
+    cell._patterns["Select"] = SimpleNamespace(Select=select_fn)
+    monkeypatch.setattr(ptr.uia, "ControlFromPoint", lambda x, y: cell)
+    assert ptr.click(owner, 688, 482, 10, allow_transient=True) == "transient(leftx1)"
+    tclick.assert_called_once()
+    select_fn.assert_not_called()
+
 
 
 
