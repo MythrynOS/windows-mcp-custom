@@ -4,11 +4,13 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
-### 1.1.0 更新
+### 1.2.0 更新
 
-Batch 新增表格写入与读回、图形对象定位及弹窗等待。依赖应用提供的 Windows 辅助功能接口，部分自绘控件不支持虚拟点击或移动。操作后请检查实际结果。
+- **三层光标与流畅拖拽**：标准控件继续零光标直调，自绘区域、图表与拖拽自动瞬时借用光标并在松手后毫秒级归还原位；修复拖拽循环中 `SetCursorPos` 吞掉移动事件的问题，支持直接拖拽图表和自绘对象。
+- **显著提速与减负**：消除 `ensure_window` 启动慢等，移除同进程菜单/浮层、索引缓存、剪贴板同步等过度软拦截，仅保留 4 条必要安全底线（实体 `Esc` 急停、管理员/UIPI 权限墙、跨软件失焦保护、用户正按着键鼠与密码框保护）。
+- **更稳的表格与窗口恢复**：`Ctrl+G` 定位改用原生直输不再冲掉剪贴板对象（剪切图表/图片后再粘贴不再丢失）；弹窗关闭或窗口改名后自动续抓前台主窗；`ensure_window(launch=False)` 支持按 `timeout` 轮询等待新窗口出现。
 
-安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。支持的控件可以使用虚拟指针，键盘焦点仍与用户共享。按实体 Esc 可停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
+安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。按实体 Esc 可随时停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
 
 ### 适合什么任务
 

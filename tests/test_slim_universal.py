@@ -373,11 +373,9 @@ def test_transient_click_drag_and_large_scroll_restore_cursor(monkeypatch):
     monkeypatch.setattr(ptr.uia, "SetCursorPos", lambda x, y: set_calls.append((x, y)))
     monkeypatch.setattr(ptr.uia, "AbsoluteMouseEvent", Mock())
     click_mock = Mock()
-    press_mock = Mock()
-    release_mock = Mock()
+    mouse_ev_calls = []
     monkeypatch.setattr(ptr.uia, "Click", click_mock)
-    monkeypatch.setattr(ptr.uia, "PressMouse", press_mock)
-    monkeypatch.setattr(ptr.uia, "ReleaseMouse", release_mock)
+    monkeypatch.setattr(ptr.uia, "mouse_event", lambda flag, *a: mouse_ev_calls.append(flag))
     monkeypatch.setattr(ptr.uia, "GetDoubleClickTime", lambda: 500)
 
     # 1. 画布 Pane 无 UIA Pattern，allow_transient=True 时走瞬时借用并归还 (123, 456)
@@ -389,13 +387,13 @@ def test_transient_click_drag_and_large_scroll_restore_cursor(monkeypatch):
     click_mock.assert_called_once_with(400, 300, waitTime=0)
     assert set_calls[-1] == (123, 456)
 
-    # 2. 拖拽自动瞬时借用、松开左键并归还原位
+    # 2. 拖拽自动瞬时借用、纯 LeftDown/LeftUp 并在循环中不混调 SetCursorPos，松手后归还原位
     set_calls.clear()
+    mouse_ev_calls.clear()
     drag_out = ptr.transient_drag(owner, 55, (300, 300), (500, 400), duration=0.04, wait_after=0.0)
     assert "transient-drag" in drag_out
-    press_mock.assert_called_once()
-    release_mock.assert_called_once()
-    assert set_calls[-1] == (123, 456)
+    assert mouse_ev_calls == [ptr.uia.MouseEventFlag.LeftDown, ptr.uia.MouseEventFlag.LeftUp]
+    assert set_calls == [(300, 300), (123, 456)]
 
     # 3. ScrollPattern 步数 >= 3 自动合并为 LargeIncrement + 余数 SmallIncrement
     scroll_calls = []
@@ -582,7 +580,7 @@ def test_five_real_world_fixes(monkeypatch):
     assert len(sent_batches) == 1 and len(sent_batches[0]) == 4  # 2 个字符 * (down + up)
     assert [c.args[0] for c in desktop.shortcut.call_args_list] == ["ctrl+a", "enter"]
 
-    # 2. transient_drag 在 PressMouse 前先 SetCursorPos(cx, cy)，松手后归还用户原光标
+    # 2. transient_drag 起点 SetCursorPos 后纯 LeftDown + 仅 AbsoluteMouseEvent 移动（循环中不调 SetCursorPos）+ 纯 LeftUp + 归位
     monkeypatch.setattr(ptr.escape_guard, "check", Mock())
     monkeypatch.setattr(ptr, "_sleep_guard", lambda *a, **k: None)
     monkeypatch.setattr(ptr, "_assert_transient_safe", Mock())
@@ -590,15 +588,17 @@ def test_five_real_world_fixes(monkeypatch):
     monkeypatch.setattr(ptr, "foreground", lambda: 10)
     monkeypatch.setattr(ptr.uia, "GetCursorPos", lambda: (50, 60))
     call_seq = []
-    monkeypatch.setattr(ptr.uia, "SetCursorPos", lambda x, y: call_seq.append(("move", x, y)))
-    monkeypatch.setattr(ptr.uia, "AbsoluteMouseEvent", lambda *a: None)
-    monkeypatch.setattr(ptr.uia, "PressMouse", lambda x, y, **k: call_seq.append(("press", x, y)))
-    monkeypatch.setattr(ptr.uia, "ReleaseMouse", lambda **k: call_seq.append(("release",)))
-    ptr.transient_drag(owner, 10, (300, 400), (600, 400), duration=0.02, wait_after=0)
-    assert call_seq[0] == ("move", 300, 400)
-    assert call_seq[1] == ("press", 300, 400)
-    assert call_seq[-2] == ("release",)
-    assert call_seq[-1] == ("move", 50, 60)
+    monkeypatch.setattr(ptr.uia, "SetCursorPos", lambda x, y: call_seq.append(("setcur", x, y)))
+    monkeypatch.setattr(ptr.uia, "AbsoluteMouseEvent", lambda f, x, y: call_seq.append(("abs", x, y)))
+    monkeypatch.setattr(ptr.uia, "mouse_event", lambda f, *a: call_seq.append(("btn", f)))
+    ptr.transient_drag(owner, 10, (300, 400), (600, 400), duration=0.20, wait_after=0)
+    # 仅起点和 finally 归位调用 SetCursorPos，拖拽过程中绝不夹杂 SetCursorPos
+    setcur_calls = [c for c in call_seq if c[0] == "setcur"]
+    assert setcur_calls == [("setcur", 300, 400), ("setcur", 50, 60)]
+    assert call_seq[0] == ("setcur", 300, 400)
+    assert ("btn", ptr.uia.MouseEventFlag.LeftDown) in call_seq
+    assert call_seq[-2] == ("btn", ptr.uia.MouseEventFlag.LeftUp)
+    assert call_seq[-1] == ("setcur", 50, 60)
 
     # 3. _foreground_root_stable 在瞬态 0 后短等恢复不误报 FOCUS_CHANGED
     fg_iter = iter([0, 0, 10])

@@ -819,30 +819,30 @@ def transient_drag(
     from_loc: tuple[int, int],
     end_loc: tuple[int, int],
     *,
-    duration: float = 0.08,
+    duration: float = 0.20,
     wait_after: float = 0.04,
 ) -> str:
-    """自绘画布/滑块/选区的受控拖拽：瞬时借用光标、逐帧检查 Esc 与前台、松键后立即归还原位。"""
+    """自绘画布/滑块/选区/图表的受控拖拽：瞬时借用光标、逐帧检查 Esc 与前台、松键后立即归还原位。"""
     cx, cy = from_loc
     ex, ey = end_loc
     _assert_transient_safe(owner, hwnd, cx, cy)
     # 校验终点也在合法前台或同窗范围内（避免误拖到无关窗口），但允许终点贴近窗口内边界
     escape_guard.check()
     saved = uia.GetCursorPos()
-    steps_n = max(2, min(120, max(1, round(duration / 0.01)))) if duration > 0 else max(
-        2, min(40, max(abs(ex - cx), abs(ey - cy)) // 25)
-    )
-    interval = (duration / steps_n) if duration > 0 else 0.008
+    eff_dur = max(0.16, float(duration)) if duration > 0 else 0.16
+    steps_n = max(12, min(120, round(eff_dur / 0.012)))
+    interval = eff_dur / steps_n
     activity.update(hit={"x": cx, "y": cy, "pulse": True})
     pressed = False
     try:
-        # 先显式移动物理光标并等待目标捕获悬停态，再稳稳按下左键，避免 Excel 图表等自绘对象拖不动
+        # 仅在起点就位后发纯 LeftDown；拖拽循环中严禁混调 SetCursorPos，否则 Win32 会把后续同坐标 AbsoluteMouseEvent 当成 0 位移吞掉，导致 Excel 图表等拖拽不动
         uia.SetCursorPos(cx, cy)
         uia.AbsoluteMouseEvent(0, cx, cy)
-        _sleep_guard(0.025)
+        _sleep_guard(0.05)
         _assert_transient_safe(owner, hwnd, cx, cy)
-        uia.PressMouse(cx, cy, waitTime=0.04)
+        uia.mouse_event(uia.MouseEventFlag.LeftDown, 0, 0, 0, 0)
         pressed = True
+        _sleep_guard(0.05)
         bound_pid = _hwnd_pid(hwnd)
         for i in range(1, steps_n + 1):
             escape_guard.check()
@@ -852,17 +852,17 @@ def transient_drag(
                 raise PointerStop("[FOCUS_CHANGED] 拖拽期间前台切至其他程序，已立即释放鼠标。")
             tx = cx + round((ex - cx) * i / steps_n)
             ty = cy + round((ey - cy) * i / steps_n)
-            uia.SetCursorPos(tx, ty)
             activity.update(hit={"x": tx, "y": ty, "pulse": False})
             uia.AbsoluteMouseEvent(0, tx, ty)
             owner.record_step_current()
             if interval > 0:
                 _sleep_guard(interval)
-        _sleep_guard(0.03)
+        _sleep_guard(0.05)
     finally:
         if pressed:
             try:
-                uia.ReleaseMouse(waitTime=0.03)
+                uia.mouse_event(uia.MouseEventFlag.LeftUp, 0, 0, 0, 0)
+                _sleep_guard(0.04)
             except Exception:
                 pass
         try:

@@ -1730,7 +1730,7 @@ def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float
     from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else uia.GetCursorPos()
     desktop._validate_screen_point(*from_loc)
     desktop._validate_screen_point(*end_loc)
-    duration = float(step.get("duration", 0.08))
+    duration = float(step.get("duration", 0.20))
     duration = max(0.0, min(10.0, duration))
     if pointer == "transient" or (_cooperating(owner) and pointer != "system"):
         bound_hwnd = step.get("_bound_hwnd") or pointer_ops.checked_window()
@@ -1742,31 +1742,33 @@ def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float
     cx, cy = from_loc
     ex, ey = end_loc
     activity.update(hit={"x": cx, "y": cy, "pulse": False})
-    steps_n = max(2, min(120, max(1, round(duration / 0.01)))) if duration > 0 else max(
-        2, min(40, max(abs(ex - cx), abs(ey - cy)) // 25)
-    )
-    interval = (duration / steps_n) if duration > 0 else 0.008
+    eff_dur = max(0.16, duration) if duration > 0 else 0.16
+    steps_n = max(12, min(120, round(eff_dur / 0.012)))
+    interval = eff_dur / steps_n
 
     escape_guard.check()
     owner.checkpoint_current()
+    uia.SetCursorPos(cx, cy)
     uia.AbsoluteMouseEvent(0, cx, cy)
-    _sleep_interruptible(0.02)
-    uia.PressMouse(cx, cy, waitTime=0.03)
+    _sleep_interruptible(0.05)
+    uia.mouse_event(uia.MouseEventFlag.LeftDown, 0, 0, 0, 0)
+    _sleep_interruptible(0.05)
     try:
         for i in range(1, steps_n + 1):
             escape_guard.check()
             owner.checkpoint_current()
             tx = cx + round((ex - cx) * i / steps_n)
             ty = cy + round((ey - cy) * i / steps_n)
-            uia.SetCursorPos(tx, ty)
             activity.update(hit={"x": tx, "y": ty, "pulse": False})
             uia.AbsoluteMouseEvent(0, tx, ty)
             owner.record_step_current()
             if interval > 0:
                 _sleep_interruptible(interval)
+        _sleep_interruptible(0.05)
     finally:
         # 无论正常结束还是被 Esc 急停，都保证立刻松开左键！
-        uia.ReleaseMouse(waitTime=0.04)
+        uia.mouse_event(uia.MouseEventFlag.LeftUp, 0, 0, 0, 0)
+        _sleep_interruptible(0.04)
     if wait_after > 0:
         _sleep_interruptible(wait_after)
     return f"drag({from_loc}->{end_loc})"
