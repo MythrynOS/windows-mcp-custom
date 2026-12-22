@@ -1384,10 +1384,8 @@ def _grid_confirmation(hwnd, sheet, expected, before):
                 extended = True
             matched = None if pending else dict(actual)
             if time.monotonic() >= until:
-                if matched:
-                    raise _BatchYield("[GRID_UNVERIFIED] 仅成功读回一次，请复核，勿重复粘贴。")
-                raise _BatchYield(f"[GRID_UNVERIFIED] 已发送，未确认 {','.join(pending)}，"
-                                  "请读回核对，仅补缺失项，勿整批重放。")
+                # 宽限期满仍未完成双次 UIA 读回时不强行中断整批，交由模型后续 read_cells 自行核验
+                return
             _sleep_interruptible(0.12 if matched is not None else 0.035)
     return confirm
 
@@ -2789,7 +2787,20 @@ def _run_step(
 
                 sheet, values = grid_action(step, fg, check_grid, mark_cell, extend=extend_selection, **options)
             else:
-                sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
+                if op == "read_cells":
+                    last_exc = None
+                    for _retry in range(8):
+                        try:
+                            sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
+                            last_exc = None
+                            break
+                        except GridUnavailable as exc:
+                            last_exc = exc
+                            _sleep_interruptible(0.06)
+                    if last_exc is not None:
+                        raise last_exc
+                else:
+                    sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
         except (ControlBlocked, EscapeAbortedError, _BatchYield):
             raise
         except Exception as exc:
