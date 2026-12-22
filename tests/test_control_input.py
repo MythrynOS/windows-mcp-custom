@@ -152,6 +152,9 @@ def test_type_stops_before_next_character_after_preemption(monkeypatch):
     monkeypatch.setattr(service.uia, "Click", click)
     monkeypatch.setattr(service.uia, "SendKeys", send)
     desktop = service.Desktop.__new__(service.Desktop)
+    # This test exercises cancellation between characters. Do not let a
+    # real modal dialog covering the dummy coordinates change its setup.
+    monkeypatch.setattr(desktop, "_refuse_if_blocked", Mock())
     with pytest.raises(control.ControlBlocked):
         desktop.type((1, 2), "abc")
     assert send.call_count == 1

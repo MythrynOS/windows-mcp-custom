@@ -23,7 +23,7 @@ from windows_mcp.desktop import screenshot as screenshot_capture
 from windows_mcp.desktop.control import get_controller
 from windows_mcp.desktop import flash_overlay
 from windows_mcp.infrastructure import safe_get
-from windows_mcp.desktop import control_overlay
+from windows_mcp.desktop import control_overlay, independent_pointer as pointer_ops
 from urllib.parse import urljoin
 from locale import getpreferredencoding
 from typing import Literal
@@ -499,7 +499,10 @@ class Desktop:
         return uia.GetCursorPos()
 
     def get_apps_from_start_menu(self) -> dict[str, str]:
-        """Get installed apps. Tries Get-StartApps first, falls back to shortcut scanning."""
+        return self._launch_catalog(None)
+
+    def _launch_catalog(self, requested: str | None) -> dict[str, str]:
+        """Skip the secondary localized scan only for a canonical exact hit."""
         command = "Get-StartApps | ConvertTo-Csv -NoTypeInformation"
         apps_info, status = PowerShellExecutor.execute_command(command)
 
@@ -519,6 +522,10 @@ class Desktop:
             # Fallback: scan Start Menu shortcut folders (works on all Windows versions)
             logger.info("Get-StartApps unavailable, falling back to Start Menu folder scan")
             apps = self._get_apps_from_shortcuts()
+
+        # AppsFolder can add aliases, never replace a primary exact name.
+        if requested and requested.lower() in apps:
+            return apps
 
         # AppsFolder supplies the display name rendered for the current Windows locale.
         for name, appid in self._get_apps_folder_display_names().items():
@@ -606,6 +613,15 @@ class Desktop:
         if not window_list:
             return None, "No windows found on the desktop."
 
+        from windows_mcp.desktop.window_identity import application, matches_application
+        identity = application(name)
+        if identity:
+            verified = [item for item in window_list if matches_application(item.handle, identity)]
+            if len(verified) > 1:
+                return None, "[WINDOW_AMBIGUOUS] Specify a complete window title."
+            if not verified:
+                return None, f"Application {name.title()} not found."
+            return verified[0], ""
         windows = {window.name: window for window in window_list}
         matched_window = process.extractOne(name, list(windows.keys()), score_cutoff=70)
         if matched_window is None:
@@ -662,6 +678,20 @@ class Desktop:
                 if status != 0:
                     return response
 
+                # Office may delegate a launch to an existing process. Never
+                # accept a chat window advertising the requested app name.
+                from windows_mcp.desktop.window_identity import application
+                identity = application(name)
+                if identity and identity[0] in ("excel.exe", "winword.exe", "powerpnt.exe"):
+                    from windows_mcp.tools.window_state import find_matching_windows
+                    deadline = perf_counter() + 5.0
+                    while perf_counter() < deadline:
+                        get_controller().checkpoint_current()
+                        found = find_matching_windows(name)
+                        if any(w["is_fg"] for w in found):
+                            return f"{name.title()} launched."
+                        sleep(0.10)
+                    return f"Launching {name.title()} sent. Verify the window before input."
                 # Smart wait using UIA Exists (avoids manual Python loops)
                 window = None
                 if pid > 0:
@@ -710,8 +740,9 @@ class Desktop:
         return status == 0 and response.strip().lower() == "true"
 
     def launch_app(self, name: str) -> tuple[str, int, int]:
-        apps_map = self.get_apps_from_start_menu()
-        matched_app = process.extractOne(name, apps_map.keys(), score_cutoff=70)
+        apps_map = self._launch_catalog(name)
+        matched_app = ((name.lower(), 100) if name.lower() in apps_map
+                       else process.extractOne(name, apps_map.keys(), score_cutoff=70))
         if matched_app is None:
             return (f"{name.title()} not found in start menu.", 1, 0)
         app_name, _ = matched_app
@@ -980,6 +1011,14 @@ class Desktop:
         else:
             x, y = loc
         self._validate_screen_point(x, y)
+        if pointer_ops._cooperating(owner):
+            if button == "left" and clicks == 2:
+                pointer_ops.default_item(owner, pointer_ops.checked_window(), x, y, None, from_point=True)
+                return "virtual(default=Invoke, verify result; may only select, check before continuing)"
+            if button != "left" or clicks != 1:
+                pointer_ops.unsupported()
+            method = pointer_ops.click(owner, x, y, pointer_ops.checked_window())
+            return f"virtual({method})"
         if clicks == 0:
             owner.checkpoint_current()
             uia.SetCursorPos(x, y)
@@ -1049,8 +1088,11 @@ class Desktop:
         self._validate_screen_point(x, y)
         # The modal's focused field would take the keys, so refuse before any input.
         self._refuse_if_blocked(x, y)
-        uia.Click(x, y)
-        owner.record_step_current()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.focus_field(self, owner, pointer_ops.checked_window(), x, y)
+        else:
+            uia.Click(x, y)
+            owner.record_step_current()
         if caret_position in ("start", "end"):
             key = "{Home}" if caret_position == "start" else "{End}"
             # In a multi-line field Home and End stop at the ends of the clicked
@@ -1194,6 +1236,16 @@ class Desktop:
             return pattern is not None and not pattern.IsReadOnly
         except Exception:
             return False
+
+    def _field_accepts_input(self, control) -> bool:
+        try:
+            pattern = control.GetPattern(uia.PatternId.ValuePattern)
+            if pattern is not None:
+                return not pattern.IsReadOnly
+        except Exception:
+            pass
+        style = self._edit_style(control)
+        return style is not None and not style & win32con.ES_READONLY
 
     def _read_value(self, control) -> str | None:
         """The field's text through UIA ValuePattern, else WM_GETTEXT for a native Edit."""
@@ -1397,6 +1449,10 @@ class Desktop:
             raise ValueError(f'Invalid direction. Use "{first}" or "{second}".')
         if wheel_times < 1:
             raise ValueError("wheel_times must be 1 or more")
+        if pointer_ops._cooperating(owner):
+            if loc:
+                self._validate_screen_point(*loc)
+            return pointer_ops.scroll(owner, pointer_ops.checked_window(), loc, type, direction, wheel_times)
         if loc:
             self.move(loc)
         match type:
@@ -1474,6 +1530,8 @@ class Desktop:
         duration: float | int | str | None = None,
     ) -> dict[str, object]:
         owner = get_controller()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.unsupported()
         x, y = self._normalize_drag_point(loc, "loc")
         normalized_from_loc = (
             None if from_loc is None else self._normalize_drag_point(from_loc, "from_loc")
@@ -1528,6 +1586,9 @@ class Desktop:
         x, y = loc
         self._validate_screen_point(x, y)
         owner.checkpoint_current()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.point(owner, x, y)
+            return "AI pointer only"
         cx, cy = uia.GetCursorPos()
         steps = max(1, min(80, max(abs(x - cx), abs(y - cy)) // 20))
         for step in range(1, steps + 1):
@@ -1535,6 +1596,13 @@ class Desktop:
             uia.SetCursorPos(cx + (x - cx) * step // steps, cy + (y - cy) * step // steps)
             owner.record_step_current()
             sleep(0.003)
+
+    def graphic_arrow(self, direction: str):
+        """Single unmodified key pair. The caller verifies movement before the next pair."""
+        vk = {"left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28}[direction]
+        get_controller().checkpoint_current()
+        _send_shortcut_vk(vk, True)
+        _send_shortcut_vk(vk, False)
 
     def shortcut(self, shortcut: str):
         vks = _shortcut_to_vks(shortcut)
@@ -1550,6 +1618,10 @@ class Desktop:
             _send_shortcut_vk(vks[-1], True)
             sleep(0.02)
             _send_shortcut_vk(vks[-1], False)
+            if vks[-1] == 0x1B:
+                # Standalone Shortcut and Batch use this same key-up path.
+                from windows_mcp.desktop.text_finder import escape_guard
+                escape_guard.flush_after_ai_esc()
             sleep(0.02)
         except Exception as error:
             failure = error
@@ -1571,6 +1643,8 @@ class Desktop:
     def multi_select(self, press_ctrl: bool | str = False, locs: list[tuple[int, int]] = []):
         owner = get_controller()
         owner.checkpoint_current()
+        if pointer_ops._cooperating(owner):
+            pointer_ops.unsupported()
         press_ctrl = press_ctrl is True or (
             isinstance(press_ctrl, str) and press_ctrl.lower() == "true"
         )

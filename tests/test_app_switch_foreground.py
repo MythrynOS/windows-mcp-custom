@@ -117,7 +117,10 @@ async def test_app_tool_reports_switch_failure_as_mcp_error(
 
 
 @pytest.mark.parametrize("refresh_state", [False, True])
-def test_find_window_by_name_lists_windows_without_tree_walk(sample_window, refresh_state):
+def test_find_window_by_name_lists_windows_without_tree_walk(sample_window, refresh_state, monkeypatch):
+    from windows_mcp.desktop import window_identity
+    monkeypatch.setattr(window_identity, "matches_application",
+                        lambda h, spec: h == sample_window.handle and spec[0] == "notepad.exe")
     desktop = Desktop.__new__(Desktop)
     desktop.desktop_state = None
     desktop.get_state = Mock(side_effect=AssertionError("get_state walks the UI tree"))

@@ -49,3 +49,16 @@ def test_start_menu_shortcut_fallback_is_preserved_when_appsfolder_is_unavailabl
     monkeypatch.setattr(desktop, "_get_apps_from_shortcuts", lambda: shortcut_apps)
 
     assert desktop.get_apps_from_start_menu() == shortcut_apps
+
+
+def test_exact_catalog_hit_avoids_secondary_query(monkeypatch):
+    desktop = Desktop.__new__(Desktop)
+    commands = []
+    def query(cmd):
+        commands.append(cmd)
+        return '"Name","AppID"\n"Example","DefaultApp"\n', 0
+    monkeypatch.setattr(PowerShellExecutor,"execute_command",staticmethod(query))
+    assert desktop._launch_catalog("EXAMPLE") == {"example": "DefaultApp"}
+    assert len(commands) == 1
+    desktop._launch_catalog("Unknown")
+    assert len(commands) == 3

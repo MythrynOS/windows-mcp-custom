@@ -334,7 +334,9 @@ def run_input_monitor(owner: Any) -> None:
             # locks here: a sender may hold them while Windows calls our hooks.
             recovery.sample(owner, time.monotonic(), lambda vk: _user32.GetAsyncKeyState(vk))
             if owner._rotate or time.monotonic() - last_rotate >= _ROTATE_SECONDS:
-                owner._rotating = True  # Pause AI without letting physical down leak.
+                # A fresh event cannot acknowledge a later replacement by mistake.
+                done = owner._rotation_done = threading.Event()
+                owner._rotating = True
                 try:
                     # Clear before installation so a new fault can request another.
                     owner._rotate = False
@@ -343,8 +345,14 @@ def run_input_monitor(owner: Any) -> None:
                     last_rotate = time.monotonic()
                     owner._rehook_completed = fault
                     owner._release_requested.set()
+                except Exception:
+                    # Revoke before the rotation flag is cleared and the outer handler runs.
+                    owner._suppress = False
+                    owner.input_ledger.block_new()
+                    raise
                 finally:
                     owner._rotating = False
+                    done.set()
             # Block until there is something to pump instead of sleeping past it.
             # A low-level hook is delivered on this thread, so an unconditional
             # sleep here is a fixed tax on the latency of every injected and

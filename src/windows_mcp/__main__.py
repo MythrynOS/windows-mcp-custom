@@ -79,13 +79,10 @@ _control_notifier: Any | None = None
 # tool names plus this text at session start, and cut it at 4,096 characters. Keep it
 # short, and lead with when to reach for this server.
 instructions = dedent("""
-Use Windows-MCP to see and operate the user's Windows desktop: native apps, windows,
-dialogs, and browser pages, through screenshots, the UI Automation tree, and real mouse
-and keyboard input. Prefer a shell, file, or API tool when one can do the job without the GUI.
-
-Workflow:
-- Screenshot first for fast visual context. Use Snapshot when you need element ids,
-  scrollable areas, or browser DOM text (use_dom=True); it is slower and its output is larger.
+Use Windows-MCP for desktop tasks within the user's tool and permission limits.
+- If available, start with WindowState for the exact window title. Group predictable actions in Batch (return_state=True).
+- After navigation, a new dialog or a failure, inspect the new state. Use only the current index and rev for click_idx or set_value.
+- Use Screenshot for visual details or Snapshot for element labels and browser DOM (use_dom=True). Verify results against the original inputs before reporting success.
 - Act with Click, Type, Scroll, or Move, by loc=[x, y] or label=<element id> from the last
   Snapshot; use Shortcut for key combinations. Convert image pixels to screen coordinates with the scale and origin
   printed in the capture response.
@@ -573,6 +570,8 @@ def _run_server(
     stateless_http: bool = False,
     language: str = text_language.ENGLISH,
 ) -> None:
+    from windows_mcp.tools import pipeline
+    pipeline.enabled = transport == "stdio" and os.getenv("WINDOWS_MCP_PIPELINE") == "1"
     mcp = _build_mcp()
     if _control_notifier is not None:
         # stdio has one session until process exit; stateless HTTP has no
@@ -588,6 +587,8 @@ def _run_server(
     text = text_language.text_for(language)
     if text is not None:
         asyncio.run(text_language.apply(mcp, text))
+    if pipeline.enabled:
+        asyncio.run(pipeline.describe(mcp))
     match transport:
         case Transport.STDIO.value:
             mcp.run(transport=Transport.STDIO.value, show_banner=False)

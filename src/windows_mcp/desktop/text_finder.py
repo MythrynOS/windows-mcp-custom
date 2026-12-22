@@ -1,8 +1,8 @@
 """本地通用文字定位（UIA 控件名优先 + Windows 自带离线 OCR 兜底）与零开销 Esc 急停器。
 
 设计原则（个人私有增强模块，零新依赖、零改动上游 pyproject.toml / uv.lock）：
-- Esc 急停使用 user32.GetAsyncKeyState(VK_ESCAPE)，耗时 <1μs，无需钩子或悬浮窗口。
-  Batch 自身发送包含 esc 的快捷键时会自动屏蔽 0.35s，避免自触发误中止。
+- 协作模式使用实体 Esc 钩子，未协调的调用继续用 user32.GetAsyncKeyState(VK_ESCAPE)。
+  合成 Esc 在释放时消费历史标记，实体 Esc 保持请求内急停。
 - 文字定位优先扫当前前台窗口 UIA 树（~10-50ms），找不到自动退回常驻 PowerShell WinRT
   离线中文 OCR 引擎（Windows.Media.Ocr，按需懒启动，约 50-150ms/次）。
 - 支持子串精确词盒定位：如一行同时有 "删除   取消"，定位 "删除" 时只会取对应字词中心点，
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import atexit
+from contextvars import ContextVar
 import ctypes
 import json
 import logging
@@ -28,6 +29,7 @@ from typing import Any
 from PIL import ImageGrab
 
 from windows_mcp import uia
+from windows_mcp.desktop import activity
 
 logger = logging.getLogger(__name__)
 
@@ -40,50 +42,43 @@ class EscapeAbortedError(RuntimeError):
 
 
 class EscapeGuard:
-    """零常驻开销的物理 Esc 急停检测器（批次内粘性取消，防止中途漏检或后续阶段被吞）。"""
+    """Latch a stop for this request only. UIA calls copy the request context."""
 
     def __init__(self) -> None:
         self._user32 = ctypes.windll.user32
-        self._ignore_until = 0.0
-        self._aborted = False
+        self._aborted = ContextVar("windows_mcp_esc_aborted", default=False)
 
     def reset(self) -> bool:
-        """在 Batch 开始时调用：清掉历史状态与粘性取消；若此刻正按住 Esc 则返回 True。"""
-        self._ignore_until = 0.0
-        self._aborted = False
-        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        if state & 0x8000:
-            self._aborted = True
-            return True
-        return False
+        """Start a new top-level call, never reset from inside a running batch."""
+        physical = activity.request_aborted()
+        if physical is None:
+            # The low bit may be from a previous request; held Esc still stops.
+            physical = bool(self._user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
+        self._aborted.set(physical)
+        return physical
 
     def abort(self) -> None:
-        self._aborted = True
+        self._aborted.set(True)
 
     def is_aborted(self) -> bool:
-        return self._aborted
-
-    def mark_ai_esc(self, duration: float = 0.25) -> None:
-        """AI 主动发送 Esc 快捷键时调用，避免把自身合成按键误判为用户急停。"""
-        self._ignore_until = time.monotonic() + max(0.05, duration)
+        return self._aborted.get()
 
     def flush_after_ai_esc(self) -> None:
-        """AI 发送完 Esc 快捷键后读一次清掉低位标志。"""
-        self._user32.GetAsyncKeyState(_VK_ESCAPE)
+        """Consume injected key history at key-up, without a timed blind spot."""
+        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
+        physical = activity.request_aborted()
+        if physical or (physical is None and state & 0x8000):
+            self.abort()
 
     def pressed(self) -> bool:
-        """返回本批次是否已急停或自上次检查以来检测到按下物理 Esc。"""
-        if self._aborted:
+        if self.is_aborted():
             return True
-        if time.monotonic() < self._ignore_until:
-            # 屏蔽窗内仍消耗掉低位标志，防止窗结束后误报
-            self._user32.GetAsyncKeyState(_VK_ESCAPE)
-            return False
-        state = self._user32.GetAsyncKeyState(_VK_ESCAPE)
-        if state & 0x8001:
-            self._aborted = True
-            return True
-        return False
+        physical = activity.request_aborted()
+        if physical is None:
+            physical = bool(self._user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8001)
+        if physical:
+            self.abort()
+        return physical
 
     def check(self) -> None:
         if self.pressed():
@@ -505,84 +500,37 @@ def _find_in_uia(
     ]
 
 
-def _call_pattern_no_wait(fn: Any, *args: Any) -> bool:
-    """调用 UIA Pattern 方法并显式传 waitTime=0，严格以返回值判断成败（杜绝 500ms 隐藏睡眠与假成功）。"""
-    ret = fn(*args, waitTime=0)
-    return bool(ret)
+class ActionUncertain(RuntimeError):
+    """A dispatched action must never fall through to a second invocation."""
 
 
 def _invoke_uia_pattern(ctrl: Any, action: str, value: str | None = None) -> str | None:
-    """尝试对 UIA 控件直接调用原生 Pattern 动作，成功返回实际命中的方式名，不支持或失败返回 None。"""
     act = (action or "").strip().lower()
-    if act == "invoke":
-        get_inv = getattr(ctrl, "GetInvokePattern", None)
-        if callable(get_inv):
-            try:
-                pat = get_inv()
-                if pat is not None and _call_pattern_no_wait(pat.Invoke):
-                    return "invoke"
-            except Exception:
-                pass
-        # 侧边栏 ListItem / TabItem / TreeItem 常见为 SelectionItemPattern（即使控件缺 GetInvokePattern 也会探测）
-        get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
-        if callable(get_sel):
-            try:
-                sel = get_sel()
-                if sel is not None and _call_pattern_no_wait(sel.Select):
-                    return "select"
-            except Exception:
-                pass
-        return None
-    if act == "select":
-        get_sel = getattr(ctrl, "GetSelectionItemPattern", None)
-        if callable(get_sel):
-            try:
-                sel = get_sel()
-                if sel is not None and _call_pattern_no_wait(sel.Select):
-                    return "select"
-            except Exception:
-                pass
-        return None
-    if act == "expand":
-        get_exp = getattr(ctrl, "GetExpandCollapsePattern", None)
-        if callable(get_exp):
-            try:
-                pat = get_exp()
-                if pat is not None and _call_pattern_no_wait(pat.Expand):
-                    return "expand"
-            except Exception:
-                pass
-        return None
-    if act == "collapse":
-        get_exp = getattr(ctrl, "GetExpandCollapsePattern", None)
-        if callable(get_exp):
-            try:
-                pat = get_exp()
-                if pat is not None and _call_pattern_no_wait(pat.Collapse):
-                    return "collapse"
-            except Exception:
-                pass
-        return None
-    if act == "toggle":
-        get_tog = getattr(ctrl, "GetTogglePattern", None)
-        if callable(get_tog):
-            try:
-                pat = get_tog()
-                if pat is not None and _call_pattern_no_wait(pat.Toggle):
-                    return "toggle"
-            except Exception:
-                pass
-        return None
-    if act == "set_value":
-        get_val = getattr(ctrl, "GetValuePattern", None)
-        if callable(get_val):
-            try:
-                pat = get_val()
-                if pat is not None and _call_pattern_no_wait(pat.SetValue, "" if value is None else str(value)):
-                    return "set_value"
-            except Exception:
-                pass
-        return None
+    patterns = {
+        "invoke": ("GetInvokePattern", "Invoke"),
+        "select": ("GetSelectionItemPattern", "Select"),
+        "expand": ("GetExpandCollapsePattern", "Expand"),
+        "collapse": ("GetExpandCollapsePattern", "Collapse"),
+        "toggle": ("GetTogglePattern", "Toggle"),
+        "set_value": ("GetValuePattern", "SetValue"),
+    }
+    for kind in (("invoke", "select") if act == "invoke" else (act,)):
+        if kind not in patterns:
+            continue
+        getter, method = patterns[kind]
+        try:
+            fn = getattr(getattr(ctrl, getter)(), method)
+        except Exception:
+            continue
+        args = ("" if value is None else str(value),) if kind == "set_value" else ()
+        escape_guard.check()
+        try:
+            ok = fn(*args, waitTime=0)
+        except Exception as exc:
+            raise ActionUncertain("控件操作结果未知，核对后继续，禁止重放。") from exc
+        if not ok:
+            raise ActionUncertain("控件未确认，先核对结果，禁止重放。")
+        return kind
     return None
 
 
@@ -599,7 +547,7 @@ def uia_action_by_text(
 ) -> dict[str, Any] | None:
     """按名称查找控件并优先执行原生 UIA Pattern 动作（waitTime=0，严格不跨同名控件重放）。
 
-    越界 index 返回 None，不静默回退到首项；找不到或执行失败返回 None，便于上层安全决定是否回落。
+    未派发时返回 None。派发后结果未知时抛出 ActionUncertain。
     """
     escape_guard.check()
     matches = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
@@ -761,6 +709,7 @@ def find_text(
     exact: bool = False,
     index: int = 0,
     timeout: float = 0.0,
+    keep_control: bool = False,
 ) -> dict[str, Any] | None:
     """查找屏幕或指定区域内的文字并返回最佳匹配中心点。
 
@@ -774,7 +723,13 @@ def find_text(
     deadline = time.monotonic() + max(0.0, float(timeout))
     while True:
         escape_guard.check()
-        hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
+        if keep_control and m != "ocr":
+            # Internal click_text only. Never serialize UIA references.
+            hits = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact)
+            if not hits and m == "auto":
+                hits = _find_in_ocr(query, region=region, exact=exact)
+        else:
+            hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
         if hits:
             if not (-len(hits) <= index < len(hits)):
                 return None

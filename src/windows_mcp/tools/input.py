@@ -299,6 +299,10 @@ def register(
         if len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
         x, y = loc[0], loc[1]
+        review = vars(mcp).get("_desktop_review")
+        if (review is not None and review.cut is not None
+                and len(text) >= getattr(desktop, "_LONG_TEXT_PASTE_THRESHOLD", 20)):
+            return "[CLIPBOARD_PENDING] 保留剪切对象。请用具名 fill 或先完成移动。"
         note = desktop.type(
             loc=loc,
             text=text,
@@ -413,7 +417,8 @@ def register(
                 f"over {effective_duration:.3f} seconds."
             )
         else:
-            desktop.move(loc)
+            if desktop.move(loc) == "AI pointer only":
+                return f"AI pointer at ({x},{y}). No mouse movement or hover event."
             return f"Moved the mouse pointer to ({x},{y})."
 
     @mcp.tool(
@@ -429,7 +434,33 @@ def register(
     )
     @with_analytics(get_analytics(), "Shortcut-Tool")
     def shortcut_tool(shortcut: str, ctx: Context = None):
-        get_desktop().shortcut(shortcut)
+        desktop = get_desktop()
+        review = vars(mcp).get("_desktop_review")
+        key = shortcut.lower().replace(" ", "").replace("control+", "ctrl+")
+        if review is not None and key in ("ctrl+x", "ctrl+c", "ctrl+v"):
+            from windows_mcp.tools.batch import _clipboard_seq
+            seq = _clipboard_seq()
+            if review.cut is not None:
+                if seq <= 0 or seq != review.cut:
+                    if seq > 0:
+                        review.cut = None
+                    return "[CLIPBOARD_CHANGED] 剪贴板变化，未操作。"
+                if key != "ctrl+v":
+                    return "[CLIPBOARD_PENDING] 保留剪切对象，先完成移动。"
+            desktop.shortcut(shortcut)
+            if key == "ctrl+v":
+                review.cut = None
+            elif key == "ctrl+x":
+                for _ in range(8):
+                    current = _clipboard_seq()
+                    if current > 0 and current != seq:
+                        review.cut = current
+                        break
+                    time.sleep(.015)
+                else:
+                    return "[ACTION_UNCERTAIN] 剪切已派发，未确认剪贴板结果，勿重放。"
+        else:
+            desktop.shortcut(shortcut)
         return f"Pressed {shortcut}."
 
     @mcp.tool(

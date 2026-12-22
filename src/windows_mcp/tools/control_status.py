@@ -21,7 +21,15 @@ def register(mcp, *, get_desktop, get_analytics):
     def control_status_tool(release: bool = False) -> dict:
         controller = get_controller()
         status = controller.release() if release else controller.status()
+        from windows_mcp.desktop import activity
         worker = uia_worker_status()
+        if counts := activity.metrics(release=release):
+            status = {**status, "activity": counts}
+        audit = vars(mcp).get("_desktop_review")
+        if audit and (note := audit.note()):
+            if release and (unfinished := audit.finish(releasing=True)):
+                note += " " + unfinished
+            status = {**status, "review": note}
         return {
             **status,
             "ui_busy": worker["busy"],

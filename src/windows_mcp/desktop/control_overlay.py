@@ -27,12 +27,14 @@ from windows_mcp.desktop.control_overlay_art import (
     _ripple_frames,
 )
 from windows_mcp import uia
+from windows_mcp.desktop import activity
+from windows_mcp.desktop.overlay_bitmap import premultiplied_bgra
 
 logger = logging.getLogger(__name__)
 
 _REFRESH_SECONDS = 0.05
 _ACK_TIMEOUT_SECONDS = 3.0
-_RIPPLE_SECONDS = 0.45
+_RIPPLE_SECONDS = 0.20 if activity.ENABLED else 0.45
 _SW_HIDE = 0
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
 _BLUE = (45, 145, 255)
@@ -197,6 +199,19 @@ def _build_layers(
                 (left, top + border, border, height - 2 * border, "left"),
                 (right - border, top + border, border, height - 2 * border, "right"),
             )
+            # One quiet, click-through pill instead of full-screen animated strips.
+            compact = activity.ENABLED and width >= 340 and height >= 60
+            if compact:
+                if notice:
+                    img = activity.banner(min(396, width - 20), activity.view())
+                    layer = _Layer(left + (width - img.width) // 2, top + 8,
+                                   img.width, img.height, premultiplied_bgra(img, 1.0),
+                                   f"{index}_notice", breathes=False)
+                    layer.live_notice = True
+                    layers.append(layer)
+                if beat is not None:
+                    beat()
+                continue
             for x, y, w, h, side in strips:
                 if w and h:
                     layers.append(
@@ -237,7 +252,9 @@ def _build_layers(
                 if beat is not None:
                     beat()
         point = wintypes.POINT()
-        if not _user32.GetCursorPos(ctypes.byref(point)):
+        if activity.ENABLED:
+            point.x = point.y = -32000
+        elif not _user32.GetCursorPos(ctypes.byref(point)):
             raise RuntimeError("cannot locate cursor for AI control indicator")
         ring = _Layer(
             point.x - _CURSOR_SIZE // 2,
@@ -435,6 +452,8 @@ class _Indicator:
         mode: tuple[bool, bool] | None = None
         visible = False
         was_shown = False
+        flight = activity.Flight()
+        last_view = None
         breath_started = 0.0
         try:
             wake = _kernel32.CreateEventW(None, False, False, None)
@@ -454,6 +473,9 @@ class _Indicator:
                     shown = active or self.consent
                     amber = pending or not active
                     ripple, self.ripple = self.ripple, None
+                if not shown and was_shown:
+                    flight = activity.Flight()
+                    last_view = None
                 if shown:
                     if not was_shown:
                         breath_started = time.monotonic()
@@ -477,21 +499,41 @@ class _Indicator:
                             ring.hide()
                             visible = False
                     else:
+                        state = activity.view() if activity.ENABLED else None
+                        if state and (state[:4] != last_view or not visible):
+                            for layer in layers:
+                                if getattr(layer, "live_notice", False):
+                                    image = activity.banner(layer.width, state)
+                                    layer.draw(premultiplied_bgra(image, 1.0), layer.x, layer.y)
+                            last_view = state[:4]
                         opacity = _breath_opacity(time.monotonic() - breath_started)
                         for layer in layers:
                             if layer.breathes:
                                 layer.set_opacity(opacity)
-                        if not amber:
+                        if not amber and not activity.ENABLED:
                             ring.set_opacity(opacity)
                         if not visible:
                             for layer in layers:
                                 layer.show()
                             if not amber:
+                                if state:
+                                    ring.move(-32000, -32000)
                                 ring.show()
                             visible = True
                         if not amber:
                             point = wintypes.POINT()
-                            if _user32.GetCursorPos(ctypes.byref(point)):
+                            if state and state[-1]:
+                                # The renderer never samples the user's cursor in cooperative mode.
+                                tx, ty = state[-1]
+                                (x, y), pulse = flight.frame(
+                                    time.monotonic(), (tx - 24, ty + 18), (tx, ty), state[-2]
+                                )
+                                ring.move(x - _CURSOR_SIZE // 2, y - _CURSOR_SIZE // 2)
+                                if pulse:
+                                    ripple = (x, y)
+                            elif state:
+                                ring.move(-32000, -32000)
+                            elif _user32.GetCursorPos(ctypes.byref(point)):
                                 ring.move(point.x - _CURSOR_SIZE // 2, point.y - _CURSOR_SIZE // 2)
                         else:
                             ring.hide()
@@ -544,7 +586,10 @@ class _Indicator:
                     self.condition.notify_all()
                 # Animate at the refresh rate only while something is on screen;
                 # otherwise park until a change, a ping, or a window message.
-                self._park(_REFRESH_SECONDS if shown or ripple_start is not None else None)
+                interval = 1 / 60 if activity.ENABLED and (
+                    time.monotonic() < flight.start + flight.duration or ripple_start is not None
+                ) else _REFRESH_SECONDS
+                self._park(interval if shown or ripple_start is not None else None)
         except BaseException as exc:
             logger.exception("AI control indicator failed")
             with self.condition:
@@ -660,6 +705,9 @@ def set_consent(consent: bool) -> bool:
 
 def ripple(x: int, y: int) -> None:
     """Mark an AI click; never waits, and does nothing unless AI control shows."""
+    if activity.ENABLED:
+        activity.update(hit={"x": x, "y": y})
+        return
     with _lock:
         indicator = _instance
     if indicator:

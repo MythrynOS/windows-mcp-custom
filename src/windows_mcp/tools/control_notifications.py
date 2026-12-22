@@ -233,6 +233,16 @@ class ControlToolGate(Middleware):
         name = context.message.name
         if name == "ControlStatus":
             return await call_next(context)
+        cancel_epoch = getattr(self.controller, "cancel_epoch", 0)
+        if getattr(self.controller, "esc_paused", False) is True:
+            from windows_mcp.desktop.control import ControlBlocked
+            args = getattr(context.message, "arguments", None)
+            if (name == "Batch" and isinstance(args, dict) and isinstance(args.get("review"), dict)
+                    and args.get("steps") and not self._call_lock.locked()):
+                self.controller.status()
+                self.controller.new_task_after_cancel(cancel_epoch, args["review"].get("items"))
+            if self.controller.esc_paused:
+                raise self._blocked(ControlBlocked("ESC_ABORT", self.controller.status()))
         if not self.controller.enabled:
             # Explicit opt-out only: a failed enabled controller still fails closed.
             # Keep shared desktop operations serialized, without creating a lease.
@@ -245,13 +255,21 @@ class ControlToolGate(Middleware):
         ):
             # Background work neither waits for the desktop lock nor creates a lease.
             # Resource-specific serialization (such as the UIA worker) still applies.
-            return await call_next(context)
+            from windows_mcp.desktop import activity
+            marker = object()
+            activity.observe(marker, name)
+            try:
+                return await call_next(context)
+            finally:
+                activity.observe(marker, None)
         # Waiting behind an already running external command must not hide a
         # user takeover. Poll ownership while waiting, then recheck under lock.
         from windows_mcp.desktop.control import ControlBlocked
 
         def reject_user_state() -> None:
             status = self.controller.status()
+            if status.get("esc_paused"):
+                raise self._blocked(ControlBlocked("ESC_ABORT", status))
             if status["state"] == "user" and self.ask_consent and self.controller.would_ask():
                 return  # Ask the person at the desk instead of refusing silently.
             if status["state"] not in ("ready", "ai"):
@@ -272,6 +290,9 @@ class ControlToolGate(Middleware):
             except asyncio.TimeoutError:
                 reject_user_state()
         try:
+            if (getattr(self.controller, "esc_paused", False) is True
+                    or getattr(self.controller, "cancel_epoch", 0) != cancel_epoch):
+                raise self._blocked(ControlBlocked("ESC_ABORT", self.controller.status()))
             await self._request_consent()
             try:
                 token = await self._begin_call(name)
@@ -294,12 +315,19 @@ class ControlToolGate(Middleware):
             # A worker may outlive this await. Revoke only this request, not the
             # shared ownership generation used by subsequent calls.
             request_closed = threading.Event()
+            from windows_mcp.desktop import activity
             request_marker = current_request_closed.set(request_closed)
+            failed = True
             try:
+                activity.begin(request_closed, name, getattr(context.message, "arguments", None))
                 # A synchronous indicator failure can invalidate the lease
                 # during begin_call's state notification.
                 self.controller.checkpoint(token)
-                return await call_next(context)
+                response = await call_next(context)
+                if getattr(self.controller, "esc_paused", False) is True:
+                    raise ControlBlocked("ESC_ABORT", self.controller.status())
+                failed = False
+                return response
             except Exception as exc:
                 from windows_mcp.desktop.control import ControlBlocked
                 from windows_mcp.desktop.control_ledger import InputUnavailable
@@ -327,9 +355,16 @@ class ControlToolGate(Middleware):
                 raise
             finally:
                 request_closed.set()
+                args = getattr(context.message, "arguments", None)
+                releasing = name == "Batch" and isinstance(args, dict) and args.get("release_after") is True
+                activity.finish(request_closed, steps=get_step_count(), release=releasing, failed=failed)
                 current_request_closed.reset(request_marker)
                 current_steps.reset(steps_token)
                 current_token.reset(context_token)
                 self.controller.end_call(token)
+                args = getattr(context.message, "arguments", None)
+                if name == "Batch" and isinstance(args, dict) and args.get("release_after") is True:
+                    # Still holding the call lock. Never terminate a subsequent call.
+                    self.controller.release()
         finally:
             self._call_lock.release()

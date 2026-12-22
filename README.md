@@ -4,6 +4,12 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
+### 1.1.0 更新
+
+Batch 新增表格写入与读回、图形对象定位及弹窗等待。依赖应用提供的 Windows 辅助功能接口，部分自绘控件不支持虚拟点击或移动。操作后请检查实际结果。
+
+安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。支持的控件可以使用虚拟指针，键盘焦点仍与用户共享。按实体 Esc 可停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
+
 ### 适合什么任务
 
 假设你要从一个窗口读取设置，在另一个窗口修改表单，再回到原窗口验证。先用 `WindowState` 找到窗口和控件，让 `Batch` 一次执行连续且确定的动作。窗口失焦或界面变化时，重新观察后再决定下一步。

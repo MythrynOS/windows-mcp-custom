@@ -71,6 +71,15 @@ def register(mcp, *, get_desktop, get_analytics):
                     return "Error: text parameter required for set mode."
                 _open_clipboard(win32clipboard)
                 try:
+                    # The same review instance is shared by all tools on this server.
+                    review = vars(mcp).get("_desktop_review")
+                    if review is not None and review.cut is not None:
+                        from windows_mcp.tools.batch import _clipboard_seq
+                        current = _clipboard_seq()
+                        if current <= 0 or current == review.cut:
+                            return "[CLIPBOARD_PENDING] 未覆盖剪切对象。用 Batch fill 或聚焦文本框的短文本 paste。"
+                        review.cut = None
+                        return "[CLIPBOARD_CHANGED] 剪贴板已变，未覆盖新内容。"
                     win32clipboard.EmptyClipboard()
                     win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
                     return f"Clipboard set to: {text[:100]}{'...' if len(text) > 100 else ''}"

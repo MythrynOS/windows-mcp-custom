@@ -14,4 +14,6 @@ if ((Get-FileHash -LiteralPath .\Windows-MCP-Custom.zip -Algorithm SHA256).Hash 
 
 在新的稳定目录解压。确认用户需要安装后，运行 `Install.cmd --no-pause`，按 README.md 合并选定客户端的配置。保留其他 MCP、用户授权开关及已有工具限制。不要将用户密钥、会话内容或本机路径写进仓库。默认配置会在连接时请求管理员权限。安装前说明影响，用户选择普通权限时使用 Install.cmd --standard --no-pause。不得替用户确认系统授权或擅自更改宿主沙盒设置。
 
+开发和回归测试使用独立的 dev 工作目录与虚拟环境。custom 是默认稳定分支，main 保留上游基线。开发时不要把日常客户端切换到测试目录。合并或发布前先完成测试并确认发布范围。
+
 连接后验证 `tools/list` 有 `WindowState` 和 `Batch`，再只读检查目标窗口。看到 `[ESC_ABORT]` 立即停手。切换窗口后重新观察。操作细节见 [SKILL.md](custom/skill/windows-desktop-fast/SKILL.md)。

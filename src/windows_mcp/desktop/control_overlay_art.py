@@ -79,6 +79,18 @@ def _edge_bitmap(width: int, height: int, side: str, color: tuple[int, int, int]
 
 def _cursor_bitmap(color: tuple[int, int, int]) -> bytes:
     """Build a broad cursor aura with no drawn ellipse or sharp contour."""
+    from windows_mcp.desktop import activity
+    if activity.ENABLED:
+        image = Image.new("RGBA", (_CURSOR_SIZE * 3, _CURSOR_SIZE * 3))
+        d = ImageDraw.Draw(image)
+        tip = _CURSOR_SIZE // 2
+        poly = [(0, 0), (1, 21), (6, 16), (10, 24), (15, 22), (10, 14), (19, 13)]
+        d.polygon([((tip+x)*3, (tip+y)*3) for x, y in poly],
+                  fill="#3277df", outline="white", width=4)
+        d.rounded_rectangle((156, 78, 225, 124), 19, fill="#2869d0")
+        d.text((190, 99), "AI", font=_load_font("seguisb.ttf", 30), anchor="mm", fill="white")
+        image = image.resize((_CURSOR_SIZE, _CURSOR_SIZE), Image.Resampling.LANCZOS)
+        return premultiplied_bgra(image, 1.0)
     half = (_CURSOR_SIZE - 1) / 2
     pixels = []
     for y in range(_CURSOR_SIZE):
@@ -118,17 +130,19 @@ def _draw_cursor_label(image: Image.Image, color: tuple[int, int, int]) -> None:
 
 def _ripple_frames(color: tuple[int, int, int]) -> list[bytes]:
     """Render an expanding, fading ring that marks where AI clicked."""
+    from windows_mcp.desktop import activity
+    quiet = activity.ENABLED
     scale = 4  # Supersample so the thin ring stays smooth after downsizing.
     size = _RIPPLE_SIZE * scale
     frames = []
     for index in range(_RIPPLE_FRAMES):
         progress = (index + 1) / _RIPPLE_FRAMES
-        radius = (6 + progress * (_RIPPLE_SIZE / 2 - 9)) * scale
+        radius = (5 + progress * 11 if quiet else 6 + progress * (_RIPPLE_SIZE / 2 - 9)) * scale
         image = Image.new("RGBA", (size, size), (*color, 0))
         ImageDraw.Draw(image).ellipse(
             (size / 2 - radius, size / 2 - radius, size / 2 + radius, size / 2 + radius),
-            outline=(*color, round(240 * (1 - progress) ** 0.7)),
-            width=3 * scale,
+            outline=(*color, round((180 if quiet else 240) * (1 - progress) ** 0.7)),
+            width=5 if quiet else 3 * scale,
         )
         image = image.resize((_RIPPLE_SIZE, _RIPPLE_SIZE), Image.Resampling.LANCZOS)
         frames.append(premultiplied_bgra(image, 1.0))

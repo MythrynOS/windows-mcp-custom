@@ -561,6 +561,14 @@ def capture(
     # Build the candidate chain: all registered backends sorted by priority, or a single one.
     if selected == "auto":
         chain = sorted(_ScreenshotBackend.registry.values(), key=lambda c: c.priority)
+        # In cooperative sessions use a synchronous region capture rather than
+        # creating a GPU duplication session for a small, sporadic observation.
+        if (os.getenv("WINDOWS_MCP_COOPERATIVE") == "1" and capture_rect is not None
+                and 0 < (capture_rect.right - capture_rect.left) * (capture_rect.bottom - capture_rect.top) <= 1_048_576
+                and not getattr(_backend_instances.get("dxcam"), "_camera_cache", None)
+                and _PillowBackend in chain):
+            chain.remove(_PillowBackend)
+            chain.insert(0, _PillowBackend)
     else:
         cls = _ScreenshotBackend.registry.get(selected)
         if cls is None:

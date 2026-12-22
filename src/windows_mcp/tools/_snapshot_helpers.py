@@ -310,6 +310,7 @@ def build_snapshot_response(
             )
         else:
             metadata_text += f"Screenshot Size: {orig.to_string()}\n"
+            metadata_text += f"Scale=1 (this image only) Screen=({origin_x},{origin_y})+Pixel. Do not reuse previous scale.\n"
             if (origin_x, origin_y) != (0, 0):
                 metadata_text += (
                     f"Screenshot Origin: {origin} — image pixel (0, 0) is screen coordinate {origin}; "

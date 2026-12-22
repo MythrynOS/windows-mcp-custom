@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes.wintypes
 import io
 import logging
@@ -23,8 +25,10 @@ from mcp.types import ToolAnnotations
 from PIL import ImageGrab
 
 from windows_mcp import uia
-from windows_mcp.desktop.text_finder import escape_guard
+from windows_mcp.desktop.text_finder import EscapeAbortedError, escape_guard
 from windows_mcp.desktop.window_access import input_warning
+from windows_mcp.desktop.window_scope import owned_by, popup_hit
+from windows_mcp.desktop.window_identity import application, matches_application
 from windows_mcp.desktop.utils import as_bool as _as_bool
 from windows_mcp.infrastructure import with_analytics
 
@@ -34,6 +38,7 @@ logger = logging.getLogger(__name__)
 _LAST_SNAPSHOTS: dict[int, dict[str, str]] = {}
 _LAST_ELEMENTS: dict[int, dict[int, dict[str, Any]]] = {}
 _LAST_REVS: dict[int, int] = {}
+_LAST_SURFACE: dict[int, int] = {}
 _LAST_HWND: int | None = None
 _REV_SEQ = 0
 
@@ -99,15 +104,31 @@ def _is_window_cloaked(hwnd: int) -> bool:
 
 def _best_matches(found, targets):
     """Do not let a chat/document mentioning the app outrank its actual title."""
+    if not found:
+        return []
+    identities = {identity for t in targets if (identity := application(t))}
+    if identities:
+        verified = [m for m in found if any(matches_application(m["hwnd"], app) for app in identities)]
+        if verified:
+            # Resolve a literal foreground title only among verified application windows.
+            exact = [m for m in verified if m["title"].lower() in targets]
+            if len(targets) == 1 and len(exact) == 1 and exact[0].get("is_fg") and not exact[0].get("iconic"):
+                return exact
+            return verified
+        targets = [t for t in targets if not application(t)]
+        found = [m for m in found if any(t in m["title"].lower() for t in targets)]
+
     def rank(item):
         title = item["title"].lower()
         if title in targets:
             return 0
         if any(title.startswith(t + "_") for t in targets):
             return 1
-        if any(title.startswith(t) for t in targets):
+        if any(title.endswith((" - " + t, " — " + t, " – " + t)) for t in targets):
             return 2
-        return 3
+        if any(title.startswith(t) for t in targets):
+            return 3
+        return 4
     if not found:
         return []
     best = min(map(rank, found))
@@ -122,6 +143,7 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
         return []
     fg = int(user32.GetForegroundWindow() or 0)
     found: list[dict[str, Any]] = []
+    apps = {identity for t in targets if (identity := application(t))}
     EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
     def cb(hwnd, _lp):
@@ -130,7 +152,7 @@ def find_matching_windows(window: str) -> list[dict[str, Any]]:
             title = _get_window_title(h)
             if title:
                 tl = title.lower()
-                if any(t in tl for t in targets):
+                if any(t in tl for t in targets) or any(matches_application(h, app) for app in apps):
                     found.append(
                         {
                             "hwnd": h,
@@ -206,11 +228,39 @@ def get_window_capture_region(window: str | None = None) -> list[int] | None:
     return [cl, ct, cr, cb_y]
 
 
+def _matches_live_target(element: dict[str, Any], x: int, y: int) -> bool:
+    """Hit-test one point, including nested labels. Never reuse an unverified coordinate."""
+    try:
+        ctrl = uia.ControlFromPoint(x, y)
+        for _ in range(5):
+            if ctrl is None:
+                break
+            if (
+                ctrl.ControlTypeName == element["type"] + "Control"
+                and (ctrl.Name or "").strip() == element["name"]
+            ):
+                key = element["key"]
+                if key.startswith("rid:"):
+                    same = _stable_element_key(ctrl, element["type"], element["name"], {}) == key
+                else:
+                    # A synthetic occurrence number is not an identity at a point.
+                    rect = ctrl.BoundingRectangle
+                    same = element["bounds"] == (rect.left, rect.top, rect.right, rect.bottom)
+                if same:
+                    return bool(ctrl.IsEnabled) and not ctrl.IsOffscreen
+            ctrl = ctrl.GetParentControl()
+    except Exception:
+        logger.debug("Cannot confirm the cached UIA target at its point", exc_info=True)
+    return False
+
+
 def get_cached_element(
     index: int,
     window: str | None = None,
     *,
     rev: int | None = None,
+    dx: int = 0,
+    dy: int = 0,
 ) -> dict[str, Any] | None:
     """获取最近一次已交付 WindowState 缓存的 [#index] 控件信息；若传了过期 rev 则拒绝返回。"""
     hwnd = _LAST_HWND
@@ -226,14 +276,279 @@ def get_cached_element(
     table = _LAST_ELEMENTS.get(hwnd)
     if not table:
         return None
-    return table.get(int(index))
+    element = table.get(int(index))
+    if not element or not element["enabled"] or hwnd != ctypes.windll.user32.GetForegroundWindow():
+        return None
+    if not _matches_live_target(element, element["x"] + dx, element["y"] + dy):
+        return None
+    # A provider call can yield while the focus or the delivered snapshot changes.
+    if hwnd != ctypes.windll.user32.GetForegroundWindow() or table is not _LAST_ELEMENTS.get(hwnd):
+        return None
+    return element
+
+
+# Keep just the last two revisions of named action identities for the
+# foreground window. Never retain field values or use a previous point.
+_ACTION_HISTORY = ()
+_CURRENT_ACTIONS = None
+
+
+def _remember_actions(hwnd, title, rev, elements, complete):
+    global _ACTION_HISTORY, _CURRENT_ACTIONS
+    _CURRENT_ACTIONS = None
+    if _LAST_SURFACE.get(hwnd) != hwnd:
+        _ACTION_HISTORY = ()
+        return
+    seen = set()
+    duplicates = set()
+    actions = {}
+    for index, item in elements.items():
+        if item["type"] != "Button" or not item["name"]:
+            continue
+        name = item["name"]
+        if name in seen:
+            duplicates.add(name)
+        seen.add(name)
+        if item["enabled"] and item["key"].startswith("rid:"):
+            actions[index] = (name, item["key"])
+    unique = {i: a for i, a in actions.items() if a[0] not in duplicates}
+    try:
+        pid = _get_window_pid(hwnd)
+    except Exception:
+        pid = 0
+    frame = (hwnd, pid, title, rev, unique)
+    # A partial scan only provides a hint. Matching across revisions
+    # requires the same runtime ID and a new, unique live lookup.
+    _CURRENT_ACTIONS = frame if pid and title else None
+    _ACTION_HISTORY = (*_ACTION_HISTORY[-1:], frame) if _CURRENT_ACTIONS else ()
+
+
+def disabled_index(hwnd, index, rev):
+    if not rev or _LAST_REVS.get(hwnd) != rev or _LAST_SURFACE.get(hwnd) != hwnd:
+        return False
+    item = _LAST_ELEMENTS.get(hwnd, {}).get(index)
+    return bool(item and item["type"] == "Button" and not item["enabled"])
+
+
+def pending_button(hwnd, title, index, rev):
+    frame = _CURRENT_ACTIONS
+    if not frame or frame[0] != hwnd or frame[2:4] != (title, rev):
+        return None
+    identity = frame[4].get(index)
+    item = _LAST_ELEMENTS.get(hwnd, {}).get(index)
+    if not identity or not item or "inv" not in item["patterns"]:
+        return None
+    name, rid = identity
+
+    def same_target(ctrl):
+        return (frame is _CURRENT_ACTIONS and _LAST_REVS.get(hwnd) == rev
+                and _LAST_SURFACE.get(hwnd) == hwnd and _get_window_pid(hwnd) == frame[1]
+                and ctypes.windll.user32.GetForegroundWindow() == hwnd
+                and _get_window_title(hwnd) == title and ctrl.ProcessId == frame[1]
+                and _stable_element_key(ctrl, "Button", name, {}) == rid)
+    return name, same_target
+
+
+def refreshed_button(hwnd, title, index, rev):
+    frames = _ACTION_HISTORY
+    if len(frames) != 2:
+        return None
+    old, new = frames
+    identity = old[4].get(index)
+    if (not identity or old[:3] != new[:3] or new[0] != hwnd or new[2] != title
+            or old[3] != rev or new[3] != _LAST_REVS.get(hwnd)
+            or identity not in new[4].values() or _get_window_pid(hwnd) != new[1]):
+        return None
+    live = named_action_target(hwnd, "Button", identity[0])
+    if live is None or frames is not _ACTION_HISTORY or _LAST_REVS.get(hwnd) != new[3]:
+        return None
+    return identity[0], live, new[3]
+
+
+def named_action_target(hwnd, role, name):
+    """A delivered index is only a hint. Recheck identity, role and bounds
+    on the live foreground surface. Never click cached coordinates."""
+    if role not in ("Button", "TabItem", "ListItem", "RadioButton"):
+        return None
+    table = _LAST_ELEMENTS.get(hwnd)
+    rev = _LAST_REVS.get(hwnd)
+    if not table or not rev or _LAST_SURFACE.get(hwnd) != hwnd:
+        return None
+    candidates = [e for e in table.values() if e["type"] == role and e["name"] == name]
+    if len(candidates) != 1:
+        return None
+    el = candidates[0]
+    if not el["enabled"] or not el["key"].startswith("rid:"):
+        return None
+    if ctypes.windll.user32.GetForegroundWindow() != hwnd:
+        return None
+    hit = uia.ControlFromPoint(el["x"], el["y"])
+    if hit and hit.ControlTypeName in ("TextControl", "ImageControl"):
+        hit = hit.GetParentControl()
+    if (not hit or hit.ControlTypeName != role + "Control" or (hit.Name or "").strip() != name
+            or not hit.IsEnabled or hit.IsOffscreen or _stable_element_key(hit, role, name, {}) != el["key"]):
+        return None
+    box = hit.BoundingRectangle
+    if (el["bounds"] != (box.left, box.top, box.right, box.bottom)
+            or _LAST_REVS.get(hwnd) != rev or table is not _LAST_ELEMENTS.get(hwnd)
+            or _LAST_SURFACE.get(hwnd) != hwnd or ctypes.windll.user32.GetForegroundWindow() != hwnd):
+        return None
+    return hit
+
+
+def numeric_target(hwnd, index, rev):
+    """Find an exact live editor even when hit-testing returns the host pane."""
+    if (_LAST_REVS.get(hwnd) != rev or _LAST_SURFACE.get(hwnd) != hwnd
+            or ctypes.windll.user32.GetForegroundWindow() != hwnd):
+        return None
+    el = _LAST_ELEMENTS.get(hwnd, {}).get(index)
+    if (not el or not el["enabled"] or el["type"] not in ("Spinner", "Edit")
+            or not el["key"].startswith("rid:")):
+        return None
+    def matches(n):
+        if not n or n.ControlTypeName != el["type"] + "Control":
+            return False
+        rect = n.BoundingRectangle
+        return (n.IsEnabled and not n.IsOffscreen and not n.IsPassword
+                and (n.Name or "").strip() == el["name"]
+                and el["bounds"] == (rect.left, rect.top, rect.right, rect.bottom)
+                and _stable_element_key(n, el["type"], el["name"], {}) == el["key"])
+
+    hit = uia.ControlFromPoint(el["x"], el["y"])
+    if matches(hit):
+        return el, hit
+    if hit is None or hit.ControlTypeName not in ("PaneControl", "GroupControl", "CustomControl"):
+        return None
+    import win32process
+    pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+    if hit.ProcessId != pid:
+        return None
+    stack = [(uia.ControlFromHandle(hwnd), 0)]
+    found = []
+    for i in range(240):
+        if not stack:
+            break
+        if not i % 12:
+            escape_guard.check()
+        node, depth = stack.pop()
+        if node.ProcessId != pid:
+            continue
+        if matches(node):
+            found.append(node)
+        elif depth < 9 and node.ControlTypeName not in ("ListControl", "DataGridControl", "TableControl"):
+            stack.extend((child, depth+1) for child in node.GetChildren()[:60])
+    if len(found) == 1 and not stack and _LAST_REVS.get(hwnd) == rev:
+        return el, found[0]
+    return None
+
+
+def popup_action(root, active, index, rev):
+    """Resolve an owned button or list item without dispatching or changing focus."""
+    if (not rev or _LAST_REVS.get(root) != rev or _LAST_SURFACE.get(root) != active
+            or root == active):
+        return None
+    element = _LAST_ELEMENTS.get(root, {}).get(index)
+    return _popup_target(root, active, element, lambda: (
+        _LAST_REVS.get(root) == rev and _LAST_SURFACE.get(root) == active
+    ))
+
+
+def popup_list_item(root, active, name):
+    """Resolve one visible exact list item on the active popup, without touching revisions."""
+    try:
+        stack = [uia.ControlFromHandle(active)]
+        match = None
+        for i in range(400):
+            if not stack:
+                break
+            if i % 16 == 0:
+                escape_guard.check()
+            node = stack.pop()
+            if node.ControlTypeName == "ListItemControl":
+                if (node.Name or "").strip() != name or node.IsOffscreen:
+                    continue
+                if match or not node.IsEnabled:
+                    return None
+                r = node.BoundingRectangle
+                if r.right <= r.left or r.bottom <= r.top:
+                    return None
+                match = dict(type="ListItem", name=name, enabled=True,
+                             x=(r.left+r.right)//2, y=(r.top+r.bottom)//2,
+                             bounds=(r.left, r.top, r.right, r.bottom),
+                             key=_stable_element_key(node, "ListItem", name, {}),
+                             patterns=_detect_patterns(node)[0])
+            else:
+                children = node.GetChildren()
+                if len(children) + len(stack) + i >= 400:
+                    return None
+                stack.extend(children)
+        if not stack and match:
+            return _popup_target(root, active, match, lambda: True)
+    except EscapeAbortedError:
+        raise
+    except Exception:
+        logger.debug("List item lookup failed", exc_info=True)
+    return None
+
+
+def _popup_target(root, active, element, current):
+    if (not element or not element["enabled"]
+            or element["type"] not in ("Button", "MenuItem", "ListItem") or not element["name"]
+            or not element["key"].startswith("rid:")):
+        return None
+    x, y = element["x"], element["y"]
+    hit = popup_hit(root, active, x, y)
+    if not hit or input_warning(hit[0]):
+        return None
+    try:
+        node = uia.ControlFromPoint(x, y)
+        for _ in range(3):
+            if not node or node.ProcessId != hit[1] or not node.IsEnabled or node.IsOffscreen:
+                return None
+            if (element["type"] == "ListItem"
+                    and node.ControlTypeName in ("GroupControl", "ListControl", "MenuControl")):
+                # Some pickers hit-test the whole group rather than an individual swatch.
+                # Descend one level only. Reject overlapping or replaced children.
+                matches = []
+                for child in node.GetChildren():
+                    rect = child.BoundingRectangle
+                    if (not child.IsOffscreen and rect.left <= x < rect.right
+                            and rect.top <= y < rect.bottom):
+                        matches.append(child)
+                if len(matches) != 1 or matches[0].ControlTypeName != "ListItemControl":
+                    return None
+                node = matches[0]
+                continue
+            if (node.ControlTypeName == element["type"] + "Control"
+                    and (node.Name or "").strip() == element["name"]
+                    and _stable_element_key(node, element["type"], element["name"], {}) == element["key"]):
+                rect = node.BoundingRectangle
+                if element["bounds"] != (rect.left, rect.top, rect.right, rect.bottom):
+                    return None
+                if "inv" in element["patterns"]:
+                    pattern = node.GetInvokePattern()
+                    method = "Invoke"
+                elif element["type"] == "ListItem" and "sel" in element["patterns"]:
+                    pattern = node.GetSelectionItemPattern()
+                    method = "Select"
+                else:
+                    return None
+                if (pattern and popup_hit(root, active, x, y) == hit and current()):
+                    return element, getattr(pattern, method), method
+                return None
+            if node.ControlTypeName not in ("ImageControl", "TextControl"):
+                return None
+            node = node.GetParentControl()
+    except Exception:
+        logger.debug("Popup target could not be verified", exc_info=True)
+    return None
 
 
 def get_last_rev(hwnd: int) -> int:
     return _LAST_REVS.get(hwnd, 0)
 
 
-def _detect_patterns(ctrl: Any) -> tuple[list[str], dict[str, Any]]:
+def _detect_patterns(ctrl: Any, *, has_value: bool | None = None) -> tuple[list[str], dict[str, Any]]:
     tags: list[str] = []
     states: dict[str, Any] = {}
     for attr, label in (
@@ -243,6 +558,10 @@ def _detect_patterns(ctrl: Any) -> tuple[list[str], dict[str, Any]]:
         ("GetExpandCollapsePattern", "exp"),
         ("GetTogglePattern", "tog"),
     ):
+        if label == "val" and has_value is not None:
+            if has_value:
+                tags.append(label)
+            continue
         fn = getattr(ctrl, attr, None)
         if not callable(fn):
             continue
@@ -300,8 +619,29 @@ _KEEP_TYPES = {
     "HyperlinkControl",
     "SplitButtonControl",
     "SliderControl",
+    "SpinnerControl",
     "TextControl",
 }
+
+
+_scan_limit = ContextVar("automatic_scan_deadline", default=None)
+
+
+@contextmanager
+def automatic_scan(seconds=.65):
+    """Bound opportunistic scans between UIA calls. Explicit reads stay unrestricted."""
+    until = time.monotonic() + seconds
+    outer = _scan_limit.get()
+    token = _scan_limit.set(min(outer, until) if outer is not None else until)
+    try:
+        yield
+    finally:
+        _scan_limit.reset(token)
+
+
+def _out_of_time():
+    until = _scan_limit.get()
+    return until is not None and time.monotonic() >= until
 
 
 def _extract_window_tree(
@@ -314,14 +654,14 @@ def _extract_window_tree(
     try:
         root = uia.ControlFromHandle(hwnd)
     except Exception:
-        return elements, sig_map, False
+        return elements, sig_map, True
 
     visited = 0
     truncated = False
     idx = 0
     stack: list[tuple[Any, int]] = [(root, 0)]
     while stack:
-        if visited >= max_nodes:
+        if visited >= max_nodes or _out_of_time():
             truncated = True
             break
         if visited % 16 == 0:
@@ -335,16 +675,26 @@ def _extract_window_tree(
             w = int(rect.right - rect.left)
             h = int(rect.bottom - rect.top)
             visible = w > 0 and h > 0
-            if visible and (ctype in _KEEP_TYPES) and (name or ctype in ("EditControl", "ComboBoxControl")):
+            if visible and (ctype in _KEEP_TYPES) and (name or ctype in ("EditControl", "ComboBoxControl", "SpinnerControl")):
                 cx = int(rect.left + rect.right) // 2
                 cy = int(rect.top + rect.bottom) // 2
                 short_type = ctype.replace("Control", "")
                 val_str = ""
-                if ctype in ("EditControl", "ComboBoxControl"):
+                value_len = 0
+                value_signature = None
+                has_value = None
+                if ctype in ("EditControl", "ComboBoxControl", "SpinnerControl"):
                     try:
-                        vp = ctrl.GetValuePattern()
+                        has_value = False
+                        vp = None if getattr(ctrl, "IsPassword", False) else ctrl.GetValuePattern()
+                        has_value = vp is not None
                         if vp is not None:
-                            val_str = (vp.Value or "").strip()[:60]
+                            value = vp.Value or ""
+                            val_str = value[:60]
+                            value_len = len(value)
+                            if value_len > len(val_str):
+                                # Local diff key only. Never retain or emit the hidden suffix.
+                                value_signature = hash(value)
                     except Exception:
                         pass
                 is_enabled = True
@@ -354,14 +704,16 @@ def _extract_window_tree(
                         is_enabled = bool(raw_en)
                 except Exception:
                     pass
-                # 身份 key 与屏幕坐标解耦，防止整体滚动/平移产生假 +50/-50 Diff
+                # 身份键不随位置变化，另把编号与中心点纳入签名，避免换页后返回“无变化”。
                 key = _stable_element_key(ctrl, short_type, name, occur_counts)
-                patterns, states = _detect_patterns(ctrl)
+                patterns, states = _detect_patterns(ctrl, has_value=has_value)
                 is_selected = bool(states.get("selected", False))
                 tog_state = states.get("toggle")
                 exp_state = states.get("expand")
                 flags: list[str] = []
-                if val_str:
+                if value_signature is not None:
+                    flags.append(f"val_preview={val_str!r} [TRUNCATED 60/{value_len}; verify full value]")
+                elif val_str:
                     flags.append(f"val={val_str!r}")
                 if is_selected:
                     flags.append("selected")
@@ -376,9 +728,11 @@ def _extract_window_tree(
                     "index": idx,
                     "type": short_type,
                     "name": name,
+                    "bounds": (rect.left, rect.top, rect.right, rect.bottom),
                     "x": cx,
                     "y": cy,
                     "value": val_str,
+                    "value_truncated": value_signature is not None,
                     "selected": is_selected,
                     "enabled": is_enabled,
                     "toggle": tog_state,
@@ -387,15 +741,19 @@ def _extract_window_tree(
                     "key": key,
                     "desc": desc,
                 }
-                sig_map[key] = f"{short_type}|{name}|{val_str}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
+                sig_map[key] = f"{idx}|{cx},{cy}|{short_type}|{name}|{val_str}|{value_signature}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
                 idx += 1
             if depth < max_depth:
+                if _out_of_time():
+                    truncated = True
+                    break
                 children = ctrl.GetChildren()
                 if len(children) > 60:
                     truncated = True
                 for child in reversed(children[:60]):
                     stack.append((child, depth + 1))
         except Exception:
+            truncated = True
             continue
     return elements, sig_map, truncated
 
@@ -461,8 +819,10 @@ def _extract_settled_tree(
         while time.monotonic() < end_sleep:
             escape_guard.check()
             time.sleep(0.025)
+        if _out_of_time():
+            break
         elements, sig_map, partial = _extract_window_tree(hwnd, max_nodes=max_nodes)
-        if sig_map == prev_sig:
+        if sig_map == prev_sig and not _out_of_time():
             status = "Empty" if not sig_map else "True"
             break
         prev_sig = sig_map
@@ -482,9 +842,33 @@ def capture_window_state_text(
     global _LAST_HWND, _REV_SEQ
     t0 = time.perf_counter()
     hwnd, title, _ = resolve_window_hwnd(window)
+    # 拦截最小化窗口，避免耗时遍历 UIA 树并吐出 (-32000,-32000) 不可点假坐标
+    try:
+        is_minimized = bool(ctypes.windll.user32.IsIconic(ctypes.c_void_p(int(hwnd))))
+    except Exception:
+        is_minimized = False
+    if is_minimized:
+        rev = _LAST_REVS.get(hwnd, 0)
+        if update_cache:
+            _REV_SEQ += 1
+            rev = _REV_SEQ
+            _LAST_HWND = hwnd
+            _LAST_SURFACE[hwnd] = 0
+            _LAST_REVS[hwnd] = rev
+            _LAST_ELEMENTS[hwnd] = {}
+            _remember_actions(hwnd, title, rev, {}, False)
+        dt_ms = (time.perf_counter() - t0) * 1000
+        return (
+            f"Window={title!r} hwnd={hwnd} rev={rev} [MINIMIZED]\n"
+            "[MINIMIZED] 窗口已最小化（坐标不可点击），请先用 Batch ensure_window 或 switch 恢复到前台后再读取。\n"
+            f"Elapsed={dt_ms:.0f}ms Region=None",
+            hwnd,
+            None,
+        )
     region = get_window_capture_region(window)
     clamped_max = max(20, min(500, int(max_nodes)))
 
+    active = ctypes.windll.user32.GetForegroundWindow() if update_cache else None
     elements, sig_map, settle_status, partial = _extract_settled_tree(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
@@ -494,24 +878,39 @@ def capture_window_state_text(
         _REV_SEQ += 1
         rev = _REV_SEQ
         _LAST_HWND = hwnd
+        _LAST_SURFACE[hwnd] = active if active == ctypes.windll.user32.GetForegroundWindow() else 0
         _LAST_REVS[hwnd] = rev
         _LAST_SNAPSHOTS[hwnd] = sig_map
         _LAST_ELEMENTS[hwnd] = elements
+        _remember_actions(hwnd, title, rev, elements, not partial)
 
     lines: list[str] = []
     partial_tag = " partial=True" if partial else ""
+    def priority(e):
+        return (not e.get("selected"), e.get("type") not in
+                ("Edit", "Spinner", "ComboBox", "TabItem", "ListItem", "MenuItem"))
+
     if diff and prev is not None:
         added = [e for e in elements.values() if e["key"] not in prev]
         changed = [
             e for e in elements.values() if e["key"] in prev and prev[e["key"]] != sig_map[e["key"]]
         ]
-        removed_keys = [k for k in prev if k not in sig_map]
-        if not added and not changed and not removed_keys:
+        # Missing from a partial tree is not evidence of removal.
+        removed_keys = [] if partial else [k for k in prev if k not in sig_map]
+        if partial and not added and not changed:
+            lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} 已扫描部分无新增或修改")
+        elif not added and not changed and not removed_keys:
             lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff=无变化 (共 {len(elements)} 项)")
         else:
             lines.append(
                 f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Diff: +{len(added)} ~{len(changed)} -{len(removed_keys)} (共 {len(elements)} 项)"
             )
+            if len(added) > 80 or len(changed) > 40 or len(removed_keys) > 25:
+                lines.append("[DIFF_TRUNCATED] 部分编号或位置变化未列出，请重新定位或用 WindowState(diff=false)。")
+            if len(added) > 80:
+                added.sort(key=priority)
+            if len(changed) > 40:
+                changed.sort(key=priority)
             for e in added[:80]:
                 lines.append(f"+ {e['desc']}")
             for e in changed[:40]:
@@ -521,9 +920,25 @@ def capture_window_state_text(
                 lines.append(f"- {label}")
     else:
         lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Full ({len(elements)} 项)")
-        for e in list(elements.values())[:120]:
+        ordered = list(elements.values())
+        if len(ordered) > 120:
+            ordered.sort(key=priority)
+            lines.append("[DIFF_TRUNCATED] 优先列出选中项和编辑控件，剩余项请用具名核对。")
+        for e in ordered[:120]:
             lines.append(e["desc"])
 
+    if partial:
+        lines.append("[PARTIAL_SCAN] 只核对已读到的项目，不能据此判定缺失或全部完成。")
+    if _out_of_time():
+        lines.append("[SCAN_BUDGET] 自动扫描到时，按需用具名 verify 或 WindowState。")
+    if update_cache:
+        front = _LAST_SURFACE[hwnd]
+        if not front:
+            lines.append("[FOCUS_CHANGED] 读取期间前台变化，重新定位后再操作。")
+        elif front != hwnd and owned_by(hwnd, front):
+            lines.append("[OWNED_POPUP] 所属弹窗在前台，核对后使用最新 click_idx(index,rev)。")
+        elif front != hwnd:
+            lines.append("[BACKGROUND] 仅观察。下一步单独用 switch(name=完整标题) 和 return_state=true，核对新 rev，勿直接按键。")
     dt_ms = (time.perf_counter() - t0) * 1000
     settle_tag = f" Settled={settle_status}" if settle_status else ""
     warning = input_warning(hwnd)
@@ -557,19 +972,24 @@ def register(mcp, *, get_desktop, get_analytics):
         ctx: Context = None,
     ):
         global _LAST_HWND
+        # Only the standalone tool starts a new request. Batch snapshot
+        # helpers must never clear a stop received during the batch.
+        if escape_guard.reset():
+            return "[ESC_ABORT] 检测到实体 Esc 急停，本次读取已停止。"
         use_diff = _as_bool(diff, "diff")
         want_text = _as_bool(include_text, "include_text")
         want_shot = _as_bool(include_screenshot, "include_screenshot")
         use_settle = _as_bool(wait_settled, "wait_settled")
 
         if want_text:
-            text_out, _hwnd, region = capture_window_state_text(
-                window,
-                diff=use_diff,
-                max_nodes=max_nodes,
-                wait_settled=use_settle,
-                settle_timeout=settle_timeout,
-            )
+            with automatic_scan(3.25):
+                text_out, _hwnd, region = capture_window_state_text(
+                    window,
+                    diff=use_diff,
+                    max_nodes=max_nodes,
+                    wait_settled=use_settle,
+                    settle_timeout=settle_timeout,
+                )
         else:
             t0 = time.perf_counter()
             hwnd, title, _ = resolve_window_hwnd(window)
@@ -597,9 +1017,16 @@ def register(mcp, *, get_desktop, get_analytics):
         )
         if len(encoded) > _DEFAULT_INLINE_MAX_BYTES:
             return f"{text_out}\nImgOmitted(编码后 {len(encoded)}B 超过硬上限 {_DEFAULT_INLINE_MAX_BYTES}B，请缩小窗口或用局部 region)"
+        low_res_warn = (
+            f"\n[LOW_RES_PREVIEW] 当前图已缩小 {scale_factor:g} 倍，仅作粗略布局参考，禁止用于文字/数字/颜色/排版验收；"
+            "验收细节请传局部 region 或用 Batch(inline_max_bytes=0) 看高清原图。"
+            if scale_factor > 2.0
+            else ""
+        )
         meta = (
             f"\nOrigin=({region[0]},{region[1]}) "
             f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded)}B) "
-            f"Scale={scale_factor}"
+            f"Scale={scale_factor} Screen=Origin+Pixel*({img.width/out_size[0]:.6g},{img.height/out_size[1]:.6g}) [this image only]"
+            + low_res_warn
         )
         return [text_out + meta, Image(data=encoded, format=out_fmt)]

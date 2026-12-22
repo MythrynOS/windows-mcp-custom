@@ -4,6 +4,7 @@ import ctypes
 import time
 from typing import Any
 
+from windows_mcp.desktop import activity
 from windows_mcp.desktop.control_win32 import (
     _CHORD,
     _KeyHookData,
@@ -31,6 +32,20 @@ _DBE_MODE_VKS = range(0xF0, 0xF7)
 _KOREAN_IME_VKS = frozenset({0x15, 0x19})
 
 
+def _yield_to_human(owner: Any) -> None:
+    # No blocking, dialogs or injected input on the low-level hook thread.
+    if not owner._fast_takeover and (owner._suppress or owner._state == "ai"):
+        if getattr(owner, "cooperative", False):
+            owner.esc_paused = True
+            owner.cancel_epoch += 1
+            owner.after_cancel_input = False
+        activity.physical_escape()
+        owner._fast_takeover = True
+        owner._suppress = False
+        owner.input_ledger.block_new()
+        owner._queue(("hotkey",))
+
+
 def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
     """Handle a physical mouse hook callback without waiting on other threads."""
     if code < 0:
@@ -47,12 +62,16 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
             return _user32.CallNextHookEx(owner._mouse_hook, code, wparam, lparam)
         valid = True
         button = _mouse_button(wparam, data.mouseData)
-        # Some wireless receivers stream WM_MOUSEMOVE at an unchanged position
-        # for as long as they are powered. Counting that as user activity keeps
-        # the coordinator in "user" forever, so only a button or real cursor
-        # displacement counts. Motion is still swallowed, but does not interrupt
-        # AI until the raw accumulator confirms a deliberate takeover.
-        active = button is not None or point != owner._last_point
+        # Cooperative clicks still need delivery tracking for safe AI button-up
+        # cleanup. They never alter the user-idle clock or revoke a control lease.
+        cooperative = getattr(owner, "cooperative", False)
+        if cooperative and ((button and button[1]) or wparam in (0x020A, 0x020E)):
+            if owner._state == "ai":
+                owner.interaction_epoch += 1
+        if (cooperative and button and button[1] and getattr(owner, "esc_paused", False)
+                and not owner._fast_takeover and not owner._active_calls and 0x1B not in owner._pressed):
+            owner.after_cancel_input = True
+        active = not cooperative and (button is not None or point != owner._last_point)
         owner._last_point = point
         if active:
             owner._last_physical_event = time.monotonic()
@@ -63,7 +82,7 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
                 owner._mouse_down.discard(button[0])
         if active:
             owner._queue(("point", data.pt.x, data.pt.y, int(wparam)))
-        if owner._suppress and not owner._emergency:
+        if not getattr(owner, "cooperative", False) and owner._suppress and not owner._emergency:
             if time.monotonic() <= owner._deadline:
                 return 1
             owner._fail_open()
@@ -88,10 +107,13 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
     mode_switch = False
     try:
         data = ctypes.cast(lparam, ctypes.POINTER(_KeyHookData)).contents
-        if data.flags & 0x10:  # LLKHF_INJECTED: AI SendInput stays usable.
+        if data.flags & 0x12:  # LLKHF_INJECTED or LLKHF_LOWER_IL_INJECTED.
             return _user32.CallNextHookEx(owner._key_hook, code, wparam, lparam)
-        owner._last_physical_event = time.monotonic()
         vk = int(data.vkCode)
+        cooperative = getattr(owner, "cooperative", False)
+        interrupt = not cooperative or vk == 0x1B
+        if interrupt:
+            owner._last_physical_event = time.monotonic()
         down = wparam in (0x100, 0x104)
         # Japanese NLS mode keys report the active input mode and the Korean Hangul/Hanja
         # keys never send an up: neither is a physical hold. Keep activity and suppression
@@ -105,13 +127,24 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
                 owner._pressed.add(vk)
             else:
                 owner._pressed.discard(vk)
+        if cooperative and down and not was_down and vk != 0x1B and owner._state == "ai":
+            owner.interaction_epoch += 1
+        # Never resume a cancelled task. Record a subsequent physical submit,
+        # without recording any text or using it to authorize an old call.
+        if (cooperative and down and not was_down and vk == 0x0D
+                and getattr(owner, "esc_paused", False) and 0x1B not in owner._pressed
+                and not owner._fast_takeover and not owner._active_calls):
+            owner.after_cancel_input = True
+        if cooperative and vk == 0x1B and down and not was_down:
+            _yield_to_human(owner)
         if vk in owner._quarantine:
             if not down:
                 owner._quarantine.discard(vk)
                 owner._queue(("key",))  # Idle starts after the last chord key is released.
             return 1
         if (
-            down
+            not cooperative
+            and down
             and vk == 0x08
             and not was_down
             and not owner._fast_takeover
@@ -124,8 +157,9 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
             owner.input_ledger.block_new()
             owner._queue(("hotkey",))
             return 1
-        owner._queue(("key",))
-        if owner._suppress and not owner._emergency:
+        if interrupt:
+            owner._queue(("key",))
+        if not cooperative and owner._suppress and not owner._emergency:
             if time.monotonic() <= owner._deadline:
                 return 1
             owner._fail_open()
@@ -143,6 +177,8 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
 
 def raw_input(owner: Any, lparam: int) -> None:
     """Queue relative mouse data from a device, independent of injected input."""
+    if getattr(owner, "cooperative", False):
+        return
     raw = _read_raw_mouse(lparam)
     if raw is None:
         return  # Null devices can be touchpads; do not infer source.

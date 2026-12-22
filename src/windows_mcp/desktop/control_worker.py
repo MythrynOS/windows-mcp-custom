@@ -17,9 +17,14 @@ def refresh_deadline(owner: Any, now: float, fault=None) -> None:
             and time.monotonic() - now < 0.25
         )
 
+    # A cooperative progress update can briefly hold this lock. The watchdog
+    # (never the hook callback) can spend a bounded slice of its health proof.
+    # Still fail open on a stuck lock and never renew an expired sample.
     if not owner._lock.acquire(blocking=False):
-        owner._fail_open()
-        return
+        if (not owner.cooperative or not current()
+                or not owner._lock.acquire(timeout=.012)):
+            owner._fail_open(reason="coordinator_busy")
+            return
     try:
         if current() and owner._state == "ai" and owner._visual_armed and not owner._fast_takeover:
             owner._deadline = now + 1.0
@@ -123,13 +128,8 @@ def run_control_worker(owner: Any, interactive_desktop: Callable[[], bool]) -> N
             finally:
                 health_done = time.monotonic()
             now = time.monotonic()
-            if (
-                not healthy
-                or not owner._thread
-                or not owner._thread.is_alive()
-                or not _pump_alive(owner, now)
-            ):
-                owner._fail_open()
+            if not healthy or not owner._thread or not owner._thread.is_alive() or not _pump_alive(owner, now):
+                owner._fail_open(reason="desktop_or_indicator_unavailable" if not healthy else "input_monitor_stalled")
                 owner._mark_unavailable()
                 continue
             if owner._emergency and can_recover:

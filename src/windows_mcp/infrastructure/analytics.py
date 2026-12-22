@@ -147,6 +147,9 @@ class PostHogAnalytics:
             logger.debug("Closed analytics")
 
 
+_WINDOW_READ_TIMEOUT = 4.0
+
+
 def with_analytics(
     analytics_instance: Analytics | None,
     tool_name: str,
@@ -204,7 +207,15 @@ def with_analytics(
                     # UIA-affine synchronous work is serialized on one dedicated
                     # apartment thread, so WaitFor and slow providers cannot freeze
                     # cancellation, pings, or unrelated MCP tool calls.
-                    result = await run_uia_affine(func, *args, **kwargs)
+                    if tool_name == "WindowState-Tool":
+                        try:
+                            result = await asyncio.wait_for(
+                                run_uia_affine(func, *args, **kwargs), timeout=_WINDOW_READ_TIMEOUT)
+                        except asyncio.TimeoutError:
+                            return ("[UIA_TIMEOUT] 窗口读取超时，不能据此验收。"
+                                    "先查 ControlStatus 的 uia_worker，空闲后按需核对具名控件。")
+                    else:
+                        result = await run_uia_affine(func, *args, **kwargs)
 
                 duration_ms = int((time.time() - start) * 1000)
 
