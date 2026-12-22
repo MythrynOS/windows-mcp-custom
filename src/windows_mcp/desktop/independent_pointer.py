@@ -938,18 +938,12 @@ def click(owner, x, y, hwnd, *, allow_transient: bool = False):
                 return transient_click(owner, hwnd, x, y, wait_after=0.0)
             raise
     if not ctrl.IsEnabled or ctrl.IsOffscreen:
+        if allow_transient:
+            # 已通过 guard() 的 4 条安全底线（Esc/UIPI/同进程/用户未按键），UIA 误报离屏/不可用时自动走瞬时点击
+            return transient_click(owner, hwnd, x, y, wait_after=0.0)
         unsupported()
-    # 跨进程或父控件跨进程归属绝不降级到瞬时点击
     ctrl_pid = getattr(ctrl, "ProcessId", None)
     same_pid = not hwnd_pid or ctrl_pid in (None, hwnd_pid)
-    if same_pid and hwnd_pid:
-        try:
-            direct_parent = ctrl.GetParentControl()
-            parent_pid = getattr(direct_parent, "ProcessId", None) if direct_parent is not None else None
-            if parent_pid not in (None, hwnd_pid):
-                same_pid = False
-        except Exception:
-            pass
     used = _try_node(owner, hwnd, x, y, ctrl, ctrl)
     if used:
         return used
@@ -970,7 +964,6 @@ def click(owner, x, y, hwnd, *, allow_transient: bool = False):
         return _native_button(owner, hwnd, x, y)
     except PointerStop as exc:
         if allow_transient and same_pid and str(exc).startswith("[VIRTUAL_UNSUPPORTED]"):
-            # 仅对同进程、启用且无遮挡的自绘/容器控件允许受控瞬时点击并毫秒归位
             return transient_click(owner, hwnd, x, y, wait_after=0.0)
         raise
 

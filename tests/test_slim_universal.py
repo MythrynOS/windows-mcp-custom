@@ -517,3 +517,28 @@ def test_same_app_popup_allowed_while_four_hard_guardrails_hold(monkeypatch):
         ptr.guard(owner, 10, 480, 535)
 
 
+def test_chords_allow_alt_sequence_and_click_falls_back_when_offscreen(monkeypatch):
+    """验证 ['alt','h','o','r'] 序列不再被拒收，且 UIA 误报 IsOffscreen 时自动瞬时点击。"""
+    assert batch._chords({"shortcut": ["alt", "h", "o", "r"]}) == ["alt", "h", "o", "r"]
+
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=0,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(ptr, "guard", Mock())
+    monkeypatch.setattr(ptr, "_hwnd_pid", lambda h: 100)
+    offscreen_btn = FakeNode("添加工作表", [70], kind="Button", pid=100, offscreen=True)
+    monkeypatch.setattr(ptr.uia, "ControlFromPoint", lambda x, y: offscreen_btn)
+    tclick = Mock(return_value="transient(leftx1)")
+    monkeypatch.setattr(ptr, "transient_click", tclick)
+    assert ptr.click(owner, 353, 1022, 10, allow_transient=True) == "transient(leftx1)"
+    tclick.assert_called_once()
+
+
+

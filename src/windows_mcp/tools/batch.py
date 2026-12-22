@@ -330,8 +330,6 @@ def _chords(step):
     if len(seq) > 1 and all(k.lower() in _MODIFIER_VKS for k in seq[:-1]) and seq[-1].lower() not in _MODIFIER_VKS:
         seq = ["+".join(seq)]
     for k in seq:
-        if len(seq) > 1 and k.lower() in _MODIFIER_VKS:
-            raise ValueError("独立修饰键不能混在连续按键中，请用 ctrl+s 形式。")
         if len(k) > 96 or k.count("+") > 7:
             raise ValueError("单个组合键过长，请用 keys 数组。")
         _shortcut_to_vks(k)
@@ -714,9 +712,9 @@ def _check_expect_window(
         return f"[WINDOW_AMBIGUOUS] 第 {step_index} 步前中止，请指定完整窗口标题。"
     if candidates:
         target = candidates[0]["hwnd"]
-        if target == fg:
+        if _same_app(target, fg):
             return None
-        return input_warning(target) or f"[FOCUS_CHANGED] 第 {step_index} 步未执行，前台 HWND 与目标不符。"
+        return input_warning(target) or f"[FOCUS_CHANGED] 第 {step_index} 步未执行，前台已切至其他程序。"
     return (
         f"[FOCUS_CHANGED] 第 {step_index} 步未执行，未定位到预期窗口 {patterns!r}。"
     )
@@ -1100,33 +1098,12 @@ def _send_sequence(desktop, owner, step, cfg, dest, fg, wait_after):
     for pos, chord in enumerate(seq):
         key = chord.lower().replace(" ", "").replace("control+", "ctrl+")
         current = _sequence_target(owner, step, cfg, dest, fg, pos, len(seq), bool(pos and menu_sequence))
-        if key == "ctrl+v" and "transfer_seq" in cfg:
-            expected = cfg["transfer_seq"]
-            if not expected or _clipboard_seq() != expected:
-                raise _BatchYield("[CLIPBOARD_CHANGED] 复制或剪切后剪贴板未就绪或已变化。未发粘贴，请先核对原对象，勿重复剪切。")
-        transfer = key in ("ctrl+x", "ctrl+c")
-        audit = cfg.get("audit")
-        if transfer:
-            if audit and audit.cut is not None and _clipboard_seq() == audit.cut:
-                raise _BatchYield("[CLIPBOARD_PENDING] 上次剪切尚未粘贴，未覆盖。")
-            before = _clipboard_seq()
         try:
             desktop.shortcut(chord)
         except (ControlBlocked, EscapeAbortedError):
             raise
         except Exception as exc:
             raise _BatchYield(f"[ACTION_UNCERTAIN] 第 {pos+1}/{len(seq)} 个键可能已发出，核对结果，禁止重放。") from exc
-        if key == "ctrl+v":
-            # 本次复制/剪切已完成粘贴派发，清理旧序号避免后续合法操作被过期状态误拦
-            cfg.pop("transfer_seq", None)
-            if audit:
-                audit.cut = None
-        if transfer:
-            cfg["transfer_seq"] = _clipboard_after_transfer(owner, current, before)
-            if audit:
-                audit.cut = cfg["transfer_seq"] if key == "ctrl+x" else None
-            if cfg["transfer_seq"] is None:
-                raise _BatchYield("[CLIPBOARD_UNVERIFIED] 复制或剪切已派发，未确认剪贴板更新，核对原对象，勿重复剪切。")
         pause = 0.35 if key == "ctrl+v" else 0.18 if key in page_keys else 0
         if pos + 1 < len(seq):
             # The next menu chord already includes a 40ms stability probe.
@@ -1525,8 +1502,8 @@ def _paste_text(
             escape_guard.check()
             owner.checkpoint_current()
             _check_selection(owner)
-            if not hwnd or hwnd != _foreground_root():
-                raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台窗口变化，已停止后续输入。")
+            if not hwnd or not _same_app(hwnd, _foreground_root()):
+                raise _BatchYield("[FOCUS_CHANGED] 粘贴期间前台切至其他程序，已停止后续输入。")
             current = worksheet(hwnd) if grid_focus else None
             if not grid_focus or current == grid_focus:
                 return
