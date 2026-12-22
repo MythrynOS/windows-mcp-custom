@@ -2793,16 +2793,19 @@ def _run_step(
         except (ControlBlocked, EscapeAbortedError, _BatchYield):
             raise
         except Exception as exc:
-            if op == "select_cell":
+            if op in ("select_cell", "paste_grid"):
                 # UIA 表格焦点暂不可用（如刚编辑完单元格或刚关闭色板）时，改用 Ctrl+G 定位不中断
                 check_grid()
-                target_addr = str(step["cell"]).strip()
+                target_addr = str(step.get("cell") or step.get("start")).strip()
                 desktop.shortcut("ctrl+g")
                 _sleep_interruptible(0.18)
                 _paste_text(desktop, owner, {"op": "paste", "text": target_addr, "clear": True, "press_enter": True}, 0.08, hwnd=fg)
                 owner.record_step_current()
-                return f"select_cell(goto:{target_addr})"
-            raise RuntimeError(f"read_cells 暂未读到单元格 ({exc})，请核对当前焦点后重试。") from exc
+                if op == "select_cell":
+                    return f"select_cell(goto:{target_addr})"
+                # paste_grid 定位完毕后继续落入下方 paste_grid 粘贴逻辑
+            else:
+                raise RuntimeError(f"read_cells 暂未读到单元格 ({exc})，请核对当前焦点后重试。") from exc
         if op == "read_cells":
             activity.update("verify_result")
             if observing:
