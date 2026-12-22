@@ -88,6 +88,23 @@ def selection_bounds(cell):
     return bottom - top, right - left
 
 
+def validate_select_target(cell):
+    """校验 select_cell 目标：支持单格(A1)、单区域(A1:H50)以及逗号分隔多区域(A1:A7,G1:G7)。"""
+    if not isinstance(cell, str) or not cell.strip():
+        raise ValueError("select_cell 需要非空单元格地址或区域，例如 A1、A1:D4 或 A1:A7,G1:G7。")
+    segments = [seg.strip() for seg in cell.split(",")]
+    if not 1 <= len(segments) <= 8 or any(not seg for seg in segments):
+        raise ValueError("多区域选区请用逗号分隔 1–8 段合法 A1 地址，例如 A1:A7,G1:G7。")
+    for seg in segments:
+        parts = seg.split(":")
+        if len(parts) > 2:
+            raise ValueError(f"单元格区域格式无效: {seg!r}。")
+        top, left = address(parts[0])
+        bottom, right = address(parts[-1])
+        if bottom < top or right < left:
+            raise ValueError("单元格区域请从左上到右下。")
+
+
 def validate_grid_step(step):
     op = step["op"]
     common = {"op", "action", "window", "wait_after", "sheet"}
@@ -111,7 +128,7 @@ def validate_grid_step(step):
                     or not isinstance(v, str) or len(v) > 512 for k, v in expected.items())):
                 raise ValueError("expected 需要已请求的大写地址和显示文本。")
     elif op == "select_cell":
-        selection_bounds(step.get("cell"))
+        validate_select_target(step.get("cell"))
         common.add("cell")
     else:
         common.update(("rows", "start"))
@@ -218,7 +235,7 @@ def _visible_anchor(focus, pid, sheet, check):
     grids = []
     for book in children(root, "ExcelGrid"):
         for pane in children(book, ""):
-            if (pane.AutomationId or "").casefold() == sheet.casefold():
+            if not sheet or (pane.AutomationId or "").casefold() == sheet.casefold():
                 grids.extend(children(pane, "XLSpreadsheetGrid"))
     if len(grids) != 1:
         raise GridUnavailable("未找到唯一的可见工作表区域。")
@@ -372,20 +389,20 @@ def grid_action(step, hwnd, check, mark, *, probe_rows=None, extend=None, leave_
         if selected_graphic(node):
             drawing = node
             node = _visible_anchor(focus, pid, expected, guard)
-        elif (step["op"] == "read_cells" and expected and probe_rows is None
+        elif (step["op"] == "read_cells" and probe_rows is None
                 and node.ClassName != "XLSpreadsheetCell"):
             node = _visible_anchor(focus, pid, expected, guard)
         return node
 
     # Poll only the read-only precondition during a page/menu change, never a sent action.
     # Also wait briefly for worksheet(hwnd) itself instead of failing at 0ms during focus recovery.
-    deadline = time.monotonic() + (0.65 if expected else 0.35)
+    deadline = time.monotonic() + (0.65 if expected else 0.45)
     while True:
         check()
         try:
             focus = worksheet(hwnd)
             passive = None
-            if not focus and step["op"] == "read_cells" and expected and probe_rows is None:
+            if not focus and step["op"] == "read_cells" and probe_rows is None:
                 passive = _visible_host(hwnd, pid)
             if not focus and not passive:
                 raise GridUnavailable("需要 Excel 工作表焦点。")

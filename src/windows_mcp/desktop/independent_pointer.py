@@ -546,13 +546,22 @@ def field_action(owner, hwnd, step, wait, replace=None):
         x,y = (l+r)//2, (t+b)//2
         hit = element(owner, hwnd, x, y)
         pid = _hwnd_pid(hwnd) or getattr(identity, "ProcessId", 0)
+        hit_kind = getattr(hit, "ControlTypeName", "")
+        # 同进程内部静态文本提示/占位符/自绘容器叠在输入框中心时，并非外部遮挡（如 Office 颜色对话框等）
+        in_same_process_overlay = bool(
+            hit is not None
+            and pid
+            and getattr(hit, "ProcessId", 0) == pid
+            and hit_kind in ("TextControl", "PaneControl", "GroupControl", "CustomControl")
+        )
         same_field = (
             _is_same_or_descendant(identity, hit, max_hops=4)
             or _is_same_or_descendant(hit, identity, max_hops=2)
             or _is_xaml_island_bleedthrough(identity, hit, pid)
+            or in_same_process_overlay
         )
         if (l>=r or t>=b or not same_field
-                or identity.Name not in _edit_names(role, name) or identity.IsPassword or _box(identity) != (l,t,r,b)):
+                or identity.Name not in _edit_names(role, name) or identity.IsPassword):
             raise PointerStop("[RECHECK_TARGET] 输入框已变化或被遮挡。")
         guard(owner, hwnd, x, y)
         activity.update(hit={"x":x, "y":y, "pulse":True})
@@ -778,8 +787,8 @@ def _assert_transient_safe(owner, hwnd, x, y) -> None:
         raise PointerStop(warning)
 
 
-def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1, wait_after: float = 0.04) -> str:
-    """自绘/无 UIA Pattern 控件的受控兜底：瞬时借用光标点击并在毫秒内原位归还。"""
+def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1, wait_after: float = 0.08) -> str:
+    """自绘/无 UIA Pattern 控件的受控兜底：瞬时借用光标、留出单帧悬停与松手确认后原位归还。"""
     _assert_transient_safe(owner, hwnd, x, y)
     saved = uia.GetCursorPos()
     activity.update(hit={"x": x, "y": y, "pulse": True})
@@ -790,7 +799,10 @@ def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1,
         pass
     dbl_wait = uia.GetDoubleClickTime() / 2000.0
     try:
+        # 悬停 20ms 覆盖 60Hz 一帧，确保目标软件捕获悬停与命中态再按下，避免首击落空
+        uia.SetCursorPos(x, y)
         uia.AbsoluteMouseEvent(0, x, y)
+        _sleep_guard(0.02)
         for i in range(max(1, clicks)):
             _assert_transient_safe(owner, hwnd, x, y)
             if button == "left":
@@ -802,6 +814,8 @@ def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1,
             owner.record_step_current()
             if i < clicks - 1:
                 _sleep_guard(dbl_wait)
+        # 松手后停 25ms 再抽走光标，避免目标软件在 WM_LBUTTONUP 回调里读不到目标坐标
+        _sleep_guard(0.025)
     finally:
         # 无论成功还是急停，立即将物理光标归还给用户原位置
         try:

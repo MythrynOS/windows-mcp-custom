@@ -89,7 +89,7 @@ _MAX_NESTED_STEPS = 30
 _MAX_TOTAL_OPS = 120
 _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
-_DEFAULT_WAIT_AFTER = 0.04
+_DEFAULT_WAIT_AFTER = 0.10
 _MAX_WAIT_SECONDS = 30.0
 # 默认 ~64KB 清晰预览图（优先 1920->960 即 Scale=2.0 整数倍率，坐标换算零误差），高清终审传 inline_max_bytes=0
 _DEFAULT_INLINE_MAX_BYTES = 65536
@@ -2255,6 +2255,16 @@ def _run_step(
             # 忽略过期 rev 直接取最新缓存坐标，由模型自行判断是否需要刷新界面
             el = get_cached_element(idx, window=bound, rev=None, dx=dx, dy=dy)
             rev_relaxed = bool(el)
+        if not el and fg:
+            # 主窗缓存未命中时，若当前前台为同进程弹窗/浮层（如“颜色”“另存为”），自动补查前台弹窗缓存
+            fg_live = _foreground_root_stable(retries=2, interval=0.02)
+            if fg_live and _same_app(fg, fg_live):
+                fg_title = surface_title(fg_live)
+                if fg_title and fg_title != bound:
+                    el = get_cached_element(idx, window=fg_title, rev=rev_val, dx=dx, dy=dy)
+                    if not el and rev_val is not None:
+                        el = get_cached_element(idx, window=fg_title, rev=None, dx=dx, dy=dy)
+                        rev_relaxed = bool(el)
         if not el:
             if optional:
                 return f"click_idx(#{idx}): skipped(not cached)"
@@ -2839,8 +2849,22 @@ def _run_step(
 
         options = {"leave_graphic": leave_graphic} if op == "select_cell" and step.get("sheet") else {}
         try:
-            if op == "select_cell" and ":" in step["cell"]:
-                count = sum(selection_bounds(step["cell"]))
+            if op == "select_cell" and ("," in step["cell"] or ":" in step["cell"]):
+                use_goto = "," in step["cell"]
+                if not use_goto:
+                    try:
+                        count = sum(selection_bounds(step["cell"]))
+                    except ValueError:
+                        use_goto = True
+                if use_goto:
+                    # 逗号分隔不连续多区域（如 A1:A7,G1:G7）或超大选区直接走 Ctrl+G 无剪贴板直输一步选中
+                    check_grid()
+                    target_addr = str(step["cell"]).strip()
+                    desktop.shortcut("ctrl+g")
+                    _sleep_interruptible(0.18)
+                    _send_text_without_clipboard(desktop, owner, target_addr, hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
+                    owner.record_step_current()
+                    return f"select_cell(goto:{target_addr})"
                 _charge_op(cfg, count)
                 remaining = count
 
@@ -3444,6 +3468,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 following = parsed_steps[idx] if idx == len(parsed_steps)-1 else {}
                 ctx_cfg["opens_dialog"] = (step["op"] == "activate" and step.get("role") == "Button"
                                            and following.get("op") == "await_window" and bool(following.get("check")))
+                fg_before_step = _foreground_root()
                 try:
                     summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
                 except _BatchYield as exc:
@@ -3458,6 +3483,12 @@ def register(mcp, *, get_desktop, get_analytics):
                         raise
                     ctx_cfg["observed_dialog"] = (parent, observed)
                     summary = "invoke unconfirmed; verifying owned dialog only (no retry)"
+                # 交互动作后若检测到同进程弹出新窗口/菜单/对话框且后续还有步骤，自动短等新界面渲染落稳（平时 0 开销）
+                if (idx < len(parsed_steps)
+                        and step["op"] in ("click", "click_idx", "click_text", "invoke_text", "expand_text", "activate", "shortcut", "paste")):
+                    fg_after_step = _foreground_root()
+                    if fg_before_step and fg_after_step and fg_after_step != fg_before_step and _same_app(fg_before_step, fg_after_step):
+                        _sleep_interruptible(0.18)
                 ctx_cfg["last_shortcut"] = step["op"] == "shortcut"
                 ctx_cfg["last_button"] = step["op"] == "activate" and step.get("role") == "Button"
                 done_summaries.append(f"{idx}. {summary}")

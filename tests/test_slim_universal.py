@@ -652,6 +652,116 @@ def test_five_real_world_fixes(monkeypatch):
     assert match_calls[0] == 3
 
 
+def test_universal_pacing_and_four_interruption_fixes(monkeypatch):
+    """覆盖通用节奏稳态（100ms 默认步间、transient_click 单帧悬停+收尾归位）与 4 类中断点修复。"""
+    from windows_mcp.tools import grid
+
+    # 1. 通用默认步间提升至 0.10s，transient_click 包含悬停 0.02s + 点击 + 收尾 0.025s 后归位
+    assert batch._DEFAULT_WAIT_AFTER == pytest.approx(0.10)
+    owner = SimpleNamespace(
+        cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+        interaction_epoch=0, checked_epoch=0,
+        checkpoint_current=Mock(), record_step_current=Mock(),
+    )
+    monkeypatch.setattr(ptr, "_assert_transient_safe", Mock())
+    monkeypatch.setattr(ptr.uia, "GetCursorPos", lambda: (10, 20))
+    monkeypatch.setattr(ptr.uia, "GetDoubleClickTime", lambda: 500)
+    events = []
+    monkeypatch.setattr(ptr.uia, "SetCursorPos", lambda x, y: events.append(("setcur", x, y)))
+    monkeypatch.setattr(ptr.uia, "AbsoluteMouseEvent", lambda f, x, y: events.append(("abs", x, y)))
+    monkeypatch.setattr(ptr.uia, "Click", lambda x, y, **k: events.append(("click", x, y)))
+    monkeypatch.setattr(ptr, "_sleep_guard", lambda s: events.append(("sleep", s)))
+    ptr.transient_click(owner, 10, 300, 400, wait_after=0.0)
+    assert events == [
+        ("setcur", 300, 400),
+        ("abs", 300, 400),
+        ("sleep", 0.02),
+        ("click", 300, 400),
+        ("sleep", 0.025),
+        ("setcur", 10, 20),
+    ]
+
+    # 2. select_cell 支持逗号多区域（A1:A7,G1:G7）与大选区（A1:H50），仍拦截非法地址
+    grid.validate_grid_step({"op": "select_cell", "cell": "A1:A7,G1:G7"})
+    grid.validate_grid_step({"op": "select_cell", "cell": "A1:H50"})
+    with pytest.raises(ValueError):
+        grid.validate_grid_step({"op": "select_cell", "cell": "B5:A1"})
+    with pytest.raises(ValueError):
+        grid.validate_grid_step({"op": "select_cell", "cell": "INVALID"})
+
+    # 3. _visible_anchor 在不传 sheet (None) 时也能无焦点直读当前唯一可见工作表网格
+    fake_grid = SimpleNamespace(ProcessId=100, ClassName="XLSpreadsheetGrid", IsOffscreen=False)
+    fake_anchor = SimpleNamespace(
+        ProcessId=100, ClassName="XLSpreadsheetCell", IsOffscreen=False, IsPassword=False,
+        GetParentControl=lambda: fake_grid,
+    )
+    fake_plane = SimpleNamespace(RowCount=10, ColumnCount=10, GetItem=lambda r, c: fake_anchor)
+    fake_grid.GetPattern = lambda pid: fake_plane
+    fake_pane = SimpleNamespace(
+        ProcessId=100, ClassName="", IsOffscreen=False, AutomationId="经营看板",
+        GetChildren=lambda: [fake_grid],
+    )
+    fake_book = SimpleNamespace(
+        ProcessId=100, ClassName="ExcelGrid", IsOffscreen=False,
+        GetChildren=lambda: [fake_pane],
+    )
+    fake_root = SimpleNamespace(
+        ProcessId=100, IsOffscreen=False, GetChildren=lambda: [fake_book],
+    )
+    monkeypatch.setattr(ptr.uia, "ControlFromHandle", lambda h: fake_root)
+    monkeypatch.setattr(ptr.uia, "ControlsAreSame", lambda a, b: a is b)
+    assert grid._visible_anchor(99, 100, None, lambda: None) is fake_anchor
+
+    # 4. field_action 放行同进程叠加 TextControl 提示层（如 Office 颜色弹窗输入框），不再误报遮挡
+    val_state = {"v": "#000000"}
+    vp = SimpleNamespace(
+        IsReadOnly=False,
+        SetValue=lambda v, waitTime=0: val_state.__setitem__("v", v),
+    )
+    ObjectVP = type("VP", (), {
+        "IsReadOnly": False,
+        "Value": property(lambda self: val_state["v"]),
+        "SetValue": lambda self, v, waitTime=0: val_state.__setitem__("v", v),
+    })()
+    edit_ctrl = FakeNode("十六进制", [80], kind="Edit", x=400, y=300, w=120, h=24, pid=100)
+    edit_ctrl._patterns[ptr.PatternId.ValuePattern] = ObjectVP
+    overlay_text = FakeNode("#", [81], kind="Text", x=402, y=302, w=116, h=20, pid=100)
+    monkeypatch.setattr(ptr, "_local_target", lambda *a, **k: (None, None, edit_ctrl))
+    monkeypatch.setattr(ptr, "element", lambda *a, **k: overlay_text)
+    monkeypatch.setattr(ptr, "_composite_edit", lambda c: False)
+    monkeypatch.setattr(ptr, "_hwnd_pid", lambda h: 100)
+    monkeypatch.setattr(ptr, "guard", Mock())
+    res = ptr.field_action(owner, 10, {"op": "fill", "text": "十六进制", "value": "#4472C4"}, lambda s: None)
+    assert res == "fill(field_verified)" and val_state["v"] == "#4472C4"
+
+    # 5. click_idx 主窗缓存未命中时，自动回查同进程前台弹窗（如“颜色”）缓存
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_foreground_root_stable", lambda **k: 20)
+    monkeypatch.setattr(batch, "_same_app", lambda a, b: {a, b} <= {10, 20})
+    monkeypatch.setattr(batch, "surface_title", lambda h: "颜色" if h == 20 else "电子产品经营分析.xlsx - Excel")
+    monkeypatch.setattr(
+        batch,
+        "get_cached_element",
+        lambda idx, window=None, rev=None, dx=0, dy=0: {"x": 510, "y": 620, "name": "确定"} if window == "颜色" and idx == 5 else None,
+    )
+    fast_click_mock = Mock(return_value="ok")
+    monkeypatch.setattr(batch, "_fast_click", fast_click_mock)
+    cfg = {"default_window": "电子产品经营分析.xlsx - Excel", "last_input_hwnd": 10}
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda step, c: ("电子产品经营分析.xlsx - Excel", 10, None))
+    monkeypatch.setattr(batch, "resolve_window_hwnd", lambda w: (10, w, None))
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 20)
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+    out_idx = batch._run_step(
+        SimpleNamespace(),
+        owner,
+        {"op": "click_idx", "index": 5, "rev": 6, "wait_after": 0},
+        ctx_cfg=cfg,
+    )
+    assert "确定" in out_idx
+    fast_click_mock.assert_called_once()
+
+
+
 
 
 
