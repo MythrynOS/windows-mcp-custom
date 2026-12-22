@@ -29,6 +29,7 @@ import ctypes
 import io
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -102,6 +103,53 @@ _SHELL_WINDOW_CLASSES = {
     "Windows.UI.Core.CoreWindow",
     "MultitaskingViewFrame",
 }
+
+
+_LAUNCH_CATALOG_CACHE: dict[str, str] = {}
+_LAUNCH_CATALOG_TS: float = 0.0
+_LAUNCH_CATALOG_TTL = 120.0
+
+
+def _fast_launch_app(desktop: Any, name: str) -> bool:
+    """利用缓存的开始菜单目录 + 原生 os.startfile 极速启动应用，避开 3 次 PowerShell 与 10s UIA 阻塞。"""
+    global _LAUNCH_CATALOG_TS
+    if not callable(getattr(type(desktop), "_launch_catalog", None)):
+        return False
+    low = name.strip().lower()
+    if not low:
+        return False
+    now = time.monotonic()
+    if (now - _LAUNCH_CATALOG_TS) > _LAUNCH_CATALOG_TTL or low not in _LAUNCH_CATALOG_CACHE:
+        try:
+            fresh = desktop._launch_catalog(name) or {}
+            if isinstance(fresh, dict) and fresh:
+                _LAUNCH_CATALOG_CACHE.update(fresh)
+                _LAUNCH_CATALOG_TS = now
+        except Exception:
+            return False
+    if not _LAUNCH_CATALOG_CACHE:
+        return False
+    appid = _LAUNCH_CATALOG_CACHE.get(low)
+    if appid is None:
+        try:
+            from rapidfuzz import process as rf_process
+            matched = rf_process.extractOne(low, _LAUNCH_CATALOG_CACHE.keys(), score_cutoff=70)
+            if matched:
+                appid = _LAUNCH_CATALOG_CACHE.get(matched[0])
+        except Exception:
+            appid = None
+    if not appid:
+        return False
+    try:
+        if os.path.exists(appid) or "\\" in appid:
+            from windows_mcp.desktop.utils import resolve_known_folder_guid_path
+            target_path = resolve_known_folder_guid_path(appid)
+            os.startfile(target_path)
+        else:
+            os.startfile(f"shell:AppsFolder\\{appid}")
+        return True
+    except Exception:
+        return False
 
 
 def _visible_top_hwnds() -> set[int]:
@@ -2038,7 +2086,8 @@ def _run_step(
         before_hwnds = _visible_top_hwnds()
         if before_fg:
             before_hwnds.add(before_fg)
-        desktop.app(mode="launch", name=name)
+        if not _fast_launch_app(desktop, name):
+            desktop.app(mode="launch", name=name)
         deadline = time.monotonic() + max(0.5, timeout)
         while time.monotonic() < deadline:
             escape_guard.check()

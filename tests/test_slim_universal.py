@@ -417,3 +417,40 @@ def test_transient_click_drag_and_large_scroll_restore_cursor(monkeypatch):
     assert scroll_calls[0][1] == ptr.uia.ScrollAmount.LargeIncrement
     assert scroll_calls[1][1] == ptr.uia.ScrollAmount.LargeIncrement
     assert scroll_calls[2][1] == ptr.uia.ScrollAmount.SmallIncrement
+
+
+def test_xaml_island_bleedthrough_allows_doc_canvas_but_blocks_occluding_button(monkeypatch):
+    """验证 Win11 XAML Island 穿透到底层 DocumentControl 放行，但真正被其他按钮遮挡仍严格拦截。"""
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=0,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(ptr.escape_guard, "check", Mock())
+    monkeypatch.setattr(ptr, "guard", Mock())
+    monkeypatch.setattr(ptr.activity, "update", Mock())
+    monkeypatch.setattr(ptr.uia, "ControlsAreSame", lambda a, b: a is b)
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda h: (1, 100))
+    monkeypatch.setattr(ptr, "_dialog_button", lambda *a: None)
+
+    btn = FakeNode("全部替换", [60], kind="Button", x=500, y=400, w=120, h=40, pid=100)
+    invoke_fn = Mock(return_value=True)
+    btn._patterns[ptr.PatternId.InvokePattern] = SimpleNamespace(Invoke=invoke_fn)
+
+    # 场景 1：底层同进程大 DocumentControl（XAML Island 穿透）-> 放行
+    doc = FakeNode("文本编辑器", [61], kind="Document", x=0, y=100, w=1920, h=900, pid=100)
+    monkeypatch.setattr(ptr, "_local_target", lambda *a, **k: (btn, None, btn))
+    monkeypatch.setattr(ptr, "element", lambda *a, **k: doc)
+    assert ptr.activate(owner, 99, "Button", "全部替换", Mock()) == "invoked"
+    invoke_fn.assert_called_once_with(waitTime=0)
+
+    # 场景 2：被同进程前景按钮遮挡 -> 必须严格报 RECHECK_TARGET
+    cover_btn = FakeNode("遮挡按钮", [62], kind="Button", x=480, y=380, w=200, h=80, pid=100)
+    monkeypatch.setattr(ptr, "element", lambda *a, **k: cover_btn)
+    with pytest.raises(ptr.PointerStop, match="RECHECK_TARGET"):
+        ptr.activate(owner, 99, "Button", "全部替换", Mock())

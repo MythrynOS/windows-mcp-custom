@@ -169,6 +169,34 @@ def _sleep_guard(seconds: float) -> None:
         time.sleep(min(0.02, rem))
 
 
+def _is_xaml_island_bleedthrough(target, hit, pid: int) -> bool:
+    """识别 WinUI3 / XAML Island 浮层控件被 ControlFromPoint 穿透至同进程底层大画布的场景。
+
+    仅在同时满足以下严格条件时放行：
+    1. hit 与 target 同进程（且此前 guard() 已证实坐标归属前台根窗口，无外部弹窗遮挡）；
+    2. hit 为底层容器/文档画布类控件（绝非按钮/菜单项/可点击覆盖物）；
+    3. hit 的屏幕矩形完全包裹 target 且面积显著更大（说明 hit 是背后的底层画布而非前景遮挡物）。
+    """
+    if target is None or hit is None:
+        return False
+    if getattr(hit, "ProcessId", None) != pid or getattr(target, "ProcessId", None) != pid:
+        return False
+    if getattr(hit, "ControlTypeName", "") not in (
+        "DocumentControl", "PaneControl", "WindowControl", "GroupControl", "CustomControl"
+    ):
+        return False
+    try:
+        tl, tt, tr, tb = _box(target)
+        hl, ht, hr, hb = _box(hit)
+    except Exception:
+        return False
+    if tl >= tr or tt >= tb or hl >= hr or ht >= hb:
+        return False
+    t_area = (tr - tl) * (tb - tt)
+    h_area = (hr - hl) * (hb - ht)
+    return hl <= tl and ht <= tt and hr >= tr and hb >= tb and h_area > t_area * 1.5
+
+
 def dispatch(owner, hwnd, x, y, ctrl, action, *, pulse=True, parent=None):
     # Hit-testing again matters even when a popup shares the original HWND.
     current = element(owner, hwnd, x, y)
@@ -527,9 +555,11 @@ def field_action(owner, hwnd, step, wait, replace=None):
         l,t,r,b = _box(identity)
         x,y = (l+r)//2, (t+b)//2
         hit = element(owner, hwnd, x, y)
+        pid = _hwnd_pid(hwnd) or getattr(identity, "ProcessId", 0)
         same_field = (
             _is_same_or_descendant(identity, hit, max_hops=4)
             or _is_same_or_descendant(hit, identity, max_hops=2)
+            or _is_xaml_island_bleedthrough(identity, hit, pid)
         )
         if (l>=r or t>=b or not same_field
                 or identity.Name not in _edit_names(role, name) or identity.IsPassword or _box(identity) != (l,t,r,b)):
@@ -611,11 +641,15 @@ def activate(owner, hwnd, role, name, wait, *, expected=None, identity=None):
         parent = None
         if not uia.ControlsAreSame(ctrl, hit):
             decor_types = ("TextControl", "ImageControl", "PaneControl", "GroupControl", "CustomControl")
-            if (hit.ControlTypeName not in decor_types
-                    or hit.ProcessId != pid
-                    or not _is_same_or_descendant(ctrl, hit, max_hops=4)):
+            if (hit.ControlTypeName in decor_types
+                    and hit.ProcessId == pid
+                    and _is_same_or_descendant(ctrl, hit, max_hops=4)):
+                parent = ctrl
+            elif _is_xaml_island_bleedthrough(ctrl, hit, pid):
+                # WinUI3/XAML Island 浮层按钮被 ControlFromPoint 穿透到底层画布，走原生 Pattern 直调
+                parent = None
+            else:
                 raise PointerStop("[RECHECK_TARGET] 目标中心被遮挡。")
-            parent = ctrl
         pattern = ctrl.GetPattern(action_id)
         if not pattern:
             raise PointerStop("[ITEM_UNRESOLVED] 控件不支持指定操作。")
