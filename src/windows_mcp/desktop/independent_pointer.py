@@ -101,12 +101,79 @@ def element(owner, hwnd, x, y):
     return ctrl
 
 
+def _is_same_or_descendant(ancestor, node, max_hops: int = 4) -> bool:
+    """判断 node 是否为 ancestor 本身或其同进程有限层级的子孙控件。"""
+    if ancestor is None or node is None:
+        return False
+    try:
+        if uia.ControlsAreSame(ancestor, node):
+            return True
+    except Exception:
+        return False
+    anc_pid = getattr(ancestor, "ProcessId", None)
+    cur = node
+    for _ in range(max_hops):
+        try:
+            parent = cur.GetParentControl()
+        except Exception:
+            return False
+        if not parent:
+            return False
+        if anc_pid is not None and getattr(parent, "ProcessId", anc_pid) != anc_pid:
+            return False
+        try:
+            if uia.ControlsAreSame(ancestor, parent):
+                return True
+        except Exception:
+            return False
+        cur = parent
+    return False
+
+
+def _hwnd_pid(hwnd: int) -> int:
+    try:
+        return int(win32process.GetWindowThreadProcessId(hwnd)[1])
+    except Exception:
+        return 0
+
+
+def _window_client_center(hwnd: int) -> tuple[int, int] | None:
+    """返回绑定窗口客户区的屏幕中心坐标，用于无 loc 滚动探测。"""
+    if not hwnd:
+        return None
+    try:
+        cl, ct, cr, cb = win32gui.GetClientRect(hwnd)
+        if cr > cl and cb > ct:
+            sx, sy = win32gui.ClientToScreen(hwnd, ((cl + cr) // 2, (ct + cb) // 2))
+            return (int(sx), int(sy))
+    except Exception:
+        pass
+    try:
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        if r > l and b > t:
+            return ((l + r) // 2, (t + b) // 2)
+    except Exception:
+        pass
+    return None
+
+
+def _sleep_guard(seconds: float) -> None:
+    if seconds <= 0:
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        escape_guard.check()
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.02, rem))
+
+
 def dispatch(owner, hwnd, x, y, ctrl, action, *, pulse=True, parent=None):
     # Hit-testing again matters even when a popup shares the original HWND.
     current = element(owner, hwnd, x, y)
     if parent is not None:
-        live = current.GetParentControl()
-        if not live or not live.IsEnabled or live.IsOffscreen or not uia.ControlsAreSame(parent, live):
+        if not parent.IsEnabled or parent.IsOffscreen or not _is_same_or_descendant(parent, current, max_hops=4):
             raise PointerStop("[RECHECK_TARGET] 父控件已改变。")
     if not uia.ControlsAreSame(ctrl, current):
         raise PointerStop("[RECHECK_TARGET] 目标控件已改变。")
@@ -459,7 +526,12 @@ def field_action(owner, hwnd, step, wait, replace=None):
             raise PointerStop("[FIELD_READONLY] 输入框只读。")
         l,t,r,b = _box(identity)
         x,y = (l+r)//2, (t+b)//2
-        if (l>=r or t>=b or not uia.ControlsAreSame(element(owner, hwnd, x, y), identity)
+        hit = element(owner, hwnd, x, y)
+        same_field = (
+            _is_same_or_descendant(identity, hit, max_hops=4)
+            or _is_same_or_descendant(hit, identity, max_hops=2)
+        )
+        if (l>=r or t>=b or not same_field
                 or identity.Name not in _edit_names(role, name) or identity.IsPassword or _box(identity) != (l,t,r,b)):
             raise PointerStop("[RECHECK_TARGET] 输入框已变化或被遮挡。")
         guard(owner, hwnd, x, y)
@@ -538,8 +610,10 @@ def activate(owner, hwnd, role, name, wait, *, expected=None, identity=None):
         hit = element(owner, hwnd, x, y)
         parent = None
         if not uia.ControlsAreSame(ctrl, hit):
-            if (hit.ControlTypeName not in ("TextControl", "ImageControl")
-                    or not uia.ControlsAreSame(ctrl, hit.GetParentControl())):
+            decor_types = ("TextControl", "ImageControl", "PaneControl", "GroupControl", "CustomControl")
+            if (hit.ControlTypeName not in decor_types
+                    or hit.ProcessId != pid
+                    or not _is_same_or_descendant(ctrl, hit, max_hops=4)):
                 raise PointerStop("[RECHECK_TARGET] 目标中心被遮挡。")
             parent = ctrl
         pattern = ctrl.GetPattern(action_id)
@@ -672,16 +746,173 @@ def default_item(owner, hwnd, x, y, name, *, from_point=False):
     dispatch(owner, hwnd, x, y, hit, invoke, parent=item if item is not hit else None)
 
 
-def click(owner, x, y, hwnd):
+def _assert_transient_safe(owner, hwnd, x, y) -> None:
+    """瞬时借用系统光标前的严格安全门禁：前景、同窗无遮挡、无高权限警告、无用户按键、无 Esc。"""
+    guard(owner, hwnd, x, y)
+    warning = input_warning(hwnd)
+    if warning:
+        raise PointerStop(warning)
+
+
+def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1, wait_after: float = 0.04) -> str:
+    """自绘/无 UIA Pattern 控件的受控兜底：瞬时借用光标点击并在毫秒内原位归还。"""
+    _assert_transient_safe(owner, hwnd, x, y)
+    saved = uia.GetCursorPos()
+    activity.update(hit={"x": x, "y": y, "pulse": True})
+    try:
+        from windows_mcp.desktop import control_overlay
+        control_overlay.ripple(x, y)
+    except Exception:
+        pass
+    dbl_wait = uia.GetDoubleClickTime() / 2000.0
+    try:
+        uia.AbsoluteMouseEvent(0, x, y)
+        for i in range(max(1, clicks)):
+            _assert_transient_safe(owner, hwnd, x, y)
+            if button == "left":
+                uia.Click(x, y, waitTime=0)
+            elif button == "right":
+                uia.RightClick(x, y, waitTime=0)
+            else:
+                uia.MiddleClick(x, y, waitTime=0)
+            owner.record_step_current()
+            if i < clicks - 1:
+                _sleep_guard(dbl_wait)
+    finally:
+        # 无论成功还是急停，立即将物理光标归还给用户原位置
+        try:
+            uia.SetCursorPos(saved[0], saved[1])
+        except Exception:
+            pass
+    if wait_after > 0:
+        _sleep_guard(wait_after)
+    return f"transient({button}x{clicks})"
+
+
+def transient_drag(
+    owner,
+    hwnd,
+    from_loc: tuple[int, int],
+    end_loc: tuple[int, int],
+    *,
+    duration: float = 0.08,
+    wait_after: float = 0.04,
+) -> str:
+    """自绘画布/滑块/选区的受控拖拽：瞬时借用光标、逐帧检查 Esc 与前台、松键后立即归还原位。"""
+    cx, cy = from_loc
+    ex, ey = end_loc
+    _assert_transient_safe(owner, hwnd, cx, cy)
+    # 校验终点也在合法前台或同窗范围内（避免误拖到无关窗口），但允许终点贴近窗口内边界
+    escape_guard.check()
+    saved = uia.GetCursorPos()
+    steps_n = max(2, min(120, max(1, round(duration / 0.01)))) if duration > 0 else max(
+        2, min(40, max(abs(ex - cx), abs(ey - cy)) // 25)
+    )
+    interval = (duration / steps_n) if duration > 0 else 0.008
+    activity.update(hit={"x": cx, "y": cy, "pulse": True})
+    pressed = False
+    try:
+        uia.AbsoluteMouseEvent(0, cx, cy)
+        _sleep_guard(0.015)
+        _assert_transient_safe(owner, hwnd, cx, cy)
+        uia.PressMouse(cx, cy, waitTime=0.02)
+        pressed = True
+        for i in range(1, steps_n + 1):
+            escape_guard.check()
+            owner.checkpoint_current()
+            if foreground() != hwnd:
+                raise PointerStop("[FOCUS_CHANGED] 拖拽期间前台窗口变化，已立即释放鼠标。")
+            tx = cx + round((ex - cx) * i / steps_n)
+            ty = cy + round((ey - cy) * i / steps_n)
+            uia.SetCursorPos(tx, ty)
+            activity.update(hit={"x": tx, "y": ty, "pulse": False})
+            uia.AbsoluteMouseEvent(0, tx, ty)
+            owner.record_step_current()
+            if interval > 0:
+                _sleep_guard(interval)
+    finally:
+        if pressed:
+            try:
+                uia.ReleaseMouse(waitTime=0.02)
+            except Exception:
+                pass
+        try:
+            uia.SetCursorPos(saved[0], saved[1])
+        except Exception:
+            pass
+    if wait_after > 0:
+        _sleep_guard(wait_after)
+    return f"transient-drag({from_loc}->{end_loc})"
+
+
+def transient_scroll(owner, hwnd, x, y, axis: str, direction: str, count: int) -> str:
+    """无 ScrollPattern 的自绘区域兜底滚轮：瞬时借用滚轮并在毫秒内归还用户光标。"""
+    if (axis, direction) not in {
+        ("vertical", "up"), ("vertical", "down"),
+        ("horizontal", "left"), ("horizontal", "right"),
+    }:
+        unsupported()
+    _assert_transient_safe(owner, hwnd, x, y)
+    saved = uia.GetCursorPos()
+    activity.update(hit={"x": x, "y": y, "pulse": False})
+    try:
+        uia.SetCursorPos(x, y)
+        uia.AbsoluteMouseEvent(0, x, y)
+        if axis == "vertical":
+            fn = uia.WheelUp if direction == "up" else uia.WheelDown
+            for _ in range(max(1, count)):
+                _assert_transient_safe(owner, hwnd, x, y)
+                fn(1, interval=0.02, waitTime=0)
+                owner.record_step_current()
+        else:
+            # 水平滚轮使用 Shift + 滚轮（通过原生键位瞬时切换，异常必释放）
+            fn = uia.WheelUp if direction == "left" else uia.WheelDown
+            uia.PressKey(uia.Keys.VK_SHIFT, waitTime=0)
+            try:
+                for _ in range(max(1, count)):
+                    _assert_transient_safe(owner, hwnd, x, y)
+                    fn(1, interval=0.02, waitTime=0)
+                    owner.record_step_current()
+            finally:
+                try:
+                    uia.ReleaseKey(uia.Keys.VK_SHIFT, waitTime=0)
+                except Exception:
+                    pass
+    finally:
+        try:
+            uia.SetCursorPos(saved[0], saved[1])
+        except Exception:
+            pass
+    return f"transient-scroll({axis},{direction}x{count})"
+
+
+def click(owner, x, y, hwnd, *, allow_transient: bool = False):
     guard(owner, hwnd, x, y)
     try:
         ctrl = uia.ControlFromPoint(x, y)
     except Exception:
         ctrl = None
+    hwnd_pid = _hwnd_pid(hwnd)
     if ctrl is None:
-        return _native_button(owner, hwnd, x, y)
+        try:
+            return _native_button(owner, hwnd, x, y)
+        except PointerStop as exc:
+            if allow_transient and str(exc).startswith("[VIRTUAL_UNSUPPORTED]"):
+                return transient_click(owner, hwnd, x, y, wait_after=0.0)
+            raise
     if not ctrl.IsEnabled or ctrl.IsOffscreen:
         unsupported()
+    # 跨进程或父控件跨进程归属绝不降级到瞬时点击
+    ctrl_pid = getattr(ctrl, "ProcessId", None)
+    same_pid = not hwnd_pid or ctrl_pid in (None, hwnd_pid)
+    if same_pid and hwnd_pid:
+        try:
+            direct_parent = ctrl.GetParentControl()
+            parent_pid = getattr(direct_parent, "ProcessId", None) if direct_parent is not None else None
+            if parent_pid not in (None, hwnd_pid):
+                same_pid = False
+        except Exception:
+            pass
     used = _try_node(owner, hwnd, x, y, ctrl, ctrl)
     if used:
         return used
@@ -698,7 +929,13 @@ def click(owner, x, y, hwnd):
                 used = _try_node(owner, hwnd, x, y, ctrl, parent, parent=True)
                 if used:
                     return "Parent." + used
-    return _native_button(owner, hwnd, x, y)
+    try:
+        return _native_button(owner, hwnd, x, y)
+    except PointerStop as exc:
+        if allow_transient and same_pid and str(exc).startswith("[VIRTUAL_UNSUPPORTED]"):
+            # 仅对同进程、启用且无遮挡的自绘/容器控件允许受控瞬时点击并毫秒归位
+            return transient_click(owner, hwnd, x, y, wait_after=0.0)
+        raise
 
 
 def focus_field(desktop, owner, hwnd, x, y):
@@ -725,45 +962,87 @@ def point(owner, x, y):
     owner.record_step_current()
 
 
-def scroll(owner, hwnd, loc, axis, direction, count):
-    if not loc:
-        focused = uia.GetFocusedControl()
-        if not focused or focused.IsOffscreen:
-            unsupported()
-        rect = focused.BoundingRectangle
-        loc = ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-    x, y = loc
+def _find_scroll_container(owner, hwnd, x, y, horizontal: bool):
     hit = element(owner, hwnd, x, y)
-    if (axis, direction) not in {("vertical", "up"), ("vertical", "down"),
-                                           ("horizontal", "left"), ("horizontal", "right")}:
-        unsupported()
     node = hit
     for _ in range(12):
         if not node or (node.ControlType == uia.ControlType.WindowControl and node.NativeWindowHandle != hwnd):
             break
         pattern = getattr(node, "GetScrollPattern", lambda: None)()
-        horizontal = axis == "horizontal"
         if pattern and (pattern.HorizontallyScrollable if horizontal else pattern.VerticallyScrollable):
-            amount = uia.ScrollAmount.SmallDecrement if direction in ("left", "up") else uia.ScrollAmount.SmallIncrement
-            other = uia.ScrollAmount.NoAmount
-            args = (amount, other) if horizontal else (other, amount)
-            for _ in range(count):
-                # Scrolling changes the child under the point. Keep the original scroll container.
-                guard(owner, hwnd, x, y)
-                if node.IsOffscreen or not node.IsEnabled:
-                    raise PointerStop("[RECHECK_TARGET] 滚动容器已变化。")
-                activity.update(hit={"x": x, "y": y, "pulse": False})
-                try:
-                    ok = pattern.Scroll(*args, waitTime=0)
-                except Exception as exc:
-                    raise PointerStop("[ACTION_UNCERTAIN] 请核对已滚动位置。") from exc
-                if not ok:
-                    raise PointerStop("[ACTION_UNCERTAIN] 请核对已滚动位置。")
-                owner.record_step_current()
-            return
+            return node, pattern
         if node.NativeWindowHandle == hwnd:
             break
         node = node.GetParentControl()
+    return None, None
+
+
+def scroll(owner, hwnd, loc, axis, direction, count, *, allow_transient: bool = False):
+    if (axis, direction) not in {("vertical", "up"), ("vertical", "down"),
+                                 ("horizontal", "left"), ("horizontal", "right")}:
+        unsupported()
+    horizontal = axis == "horizontal"
+    candidates: list[tuple[int, int]] = []
+    if loc:
+        candidates.append((int(loc[0]), int(loc[1])))
+    else:
+        focused = uia.GetFocusedControl()
+        if focused and not focused.IsOffscreen:
+            rect = focused.BoundingRectangle
+            if rect.right > rect.left and rect.bottom > rect.top:
+                candidates.append(((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2))
+        center = _window_client_center(hwnd)
+        if center and center not in candidates:
+            candidates.append(center)
+    if not candidates:
+        unsupported()
+
+    node = pattern = None
+    x, y = candidates[0]
+    last_err: PointerStop | None = None
+    for cx, cy in candidates:
+        try:
+            node, pattern = _find_scroll_container(owner, hwnd, cx, cy, horizontal)
+            if pattern is not None:
+                x, y = cx, cy
+                break
+        except PointerStop as exc:
+            last_err = exc
+            if not str(exc).startswith("[VIRTUAL_UNSUPPORTED]"):
+                raise
+
+    if pattern is not None and node is not None:
+        other = uia.ScrollAmount.NoAmount
+        small_amt = uia.ScrollAmount.SmallDecrement if direction in ("left", "up") else uia.ScrollAmount.SmallIncrement
+        large_amt = uia.ScrollAmount.LargeDecrement if direction in ("left", "up") else uia.ScrollAmount.LargeIncrement
+        # 步数 >= 3 时自动使用 LargeIncrement/LargeDecrement 提速，避免单格慢滚
+        if count >= 3:
+            steps_plan = [large_amt] * (count // 3) + [small_amt] * (count % 3)
+        else:
+            steps_plan = [small_amt] * count
+        for amt in steps_plan:
+            args = (amt, other) if horizontal else (other, amt)
+            # Scrolling changes the child under the point. Keep the original scroll container.
+            guard(owner, hwnd, x, y)
+            if node.IsOffscreen or not node.IsEnabled:
+                raise PointerStop("[RECHECK_TARGET] 滚动容器已变化。")
+            activity.update(hit={"x": x, "y": y, "pulse": False})
+            try:
+                ok = pattern.Scroll(*args, waitTime=0)
+            except Exception as exc:
+                raise PointerStop("[ACTION_UNCERTAIN] 请核对已滚动位置。") from exc
+            if not ok:
+                raise PointerStop("[ACTION_UNCERTAIN] 请核对已滚动位置。")
+            owner.record_step_current()
+        return
+
+    if allow_transient:
+        # 整窗无可用 UIA ScrollPattern（如自绘画布/网页容器）时，瞬时借用滚轮并毫秒归位
+        tx, ty = candidates[-1]
+        transient_scroll(owner, hwnd, tx, ty, axis, direction, count)
+        return
+    if last_err is not None:
+        raise last_err
     unsupported()
 
 

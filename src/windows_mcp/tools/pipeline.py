@@ -17,39 +17,8 @@ TTL = 20.0
 
 
 async def describe(mcp):
-    for tool in await mcp.list_tools():
-        if tool.name == "Batch":
-            tool.description = (
-                'Repair wrong results before finishing. INCOMPLETE means unresolved, even after release. '
-                'Use review.recheck for failed labels. In Explorer with no edit active use key ctrl+l,esc then verify_path(path). read_cells accepts 64 addresses, trim_display=true ignores outer padding for expected only. '
-                'Known owned dialog: one Batch ["key ctrl+o","dialog Open | Edit Name",'
-                '{"op":"fill","text":"Name","value":"report.txt"},"key enter",'
-                '{"op":"await_window","name":"report.txt"}]. Use exact observed titles and controls. '
-                'No repeated opens. Stop before unfamiliar prompts. '
-                'Prefer short steps=["key ctrl+tab","see Button Apply"]. '
-                'For a known dialog use ["go Button Export",{"op":"await_window","name":"exact title",'
-                '"check":{"role":"Button","text":"Cancel"}}]. Never repeat uncertain input. '
-                'fill only checks the field. For submission follow with Enter and await_window '
-                'on the destination, then verify the result. Never confirm unexpected prompts. '
-                'After opening a document, append {"op":"await_window","name":"unique filename"} '
-                'as final step (foreground only, no launch). With exact destination title add '
-                'check={"role":"TabItem","text":"Home","selected":true} inside await_window to verify '
-                'a known control in the same call. Check remaining content before claiming success. '
-            ) + tool.description
-            tool.description += (
-                ' Multi-step tasks: first Batch review={"items":["layout","path","reopen"],"seconds":600}, '
-                'then review={"checked":["layout"]} only after observed proof. Add path and path_item to the initial review to require Explorer proof of a local file. Budgets are reminders. '
-                'Mix short keys with wait and graphic. For a focused selected image use place directly without a token. graphic place: fit=true, avoid=[[left,top,right,bottom]] chooses nearest clear position. '
-                'Inspect with avoid to recheck clear. Never guess rectangles. '
-                ' Short Batch accepts click_idx(index,rev), pick_item and strings with JSON. Bind a unique foreground window, exact for tickets/dialogs: '
-                '["key ctrl+tab","see Button Apply","go Button Apply"]. key alt+f,a = ordered chords. '
-                'Plan 2-5 steps around transitions, up to 8 stable actions. Check outcomes. '
-                'For two necessary calls only, end with "next Button Apply" or '
-                '{"op":"prefetch","window":"exact owned dialog","role":"Button","text":"Apply"}. '
-                'PENDING is read-only, not success. Bind next Batch to target title and start with '
-                '"resume TICKET" (20s). Pipeline supports shortcut/activate/fill/verify only, '
-                'no screenshots, recipes or step.window except prefetch. Never replay uncertain actions.'
-            )
+    """保持 Batch 描述精简无中英混杂注入；旧 pipeline 能力仍按需兼容，不再污染工具 Schema。"""
+    return None
 
 
 @dataclass(frozen=True)

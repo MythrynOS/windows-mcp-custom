@@ -91,7 +91,75 @@ _MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.04
 _MAX_WAIT_SECONDS = 10.0
 # 按保守值 8000B 严格卡死硬上限（低于实测可内联样本 8552B），防止超限图被宿主落盘 offload
-_DEFAULT_INLINE_MAX_BYTES = 196608
+_DEFAULT_INLINE_MAX_BYTES = 8000
+_EDITABLE_CONTROL_TYPES = ("EditControl", "ComboBoxControl", "DocumentControl", "SpinnerControl")
+_DECOR_READ_TOKENS = {"复制", "已复制", "已复制 ✓", "copy", "copied", "copied ✓"}
+_SHELL_WINDOW_CLASSES = {
+    "Shell_TrayWnd",
+    "Progman",
+    "WorkerW",
+    "NotifyIconOverflowWindow",
+    "Windows.UI.Core.CoreWindow",
+    "MultitaskingViewFrame",
+}
+
+
+def _visible_top_hwnds() -> set[int]:
+    """快照当前所有可见顶层窗口句柄，用于 ensure_window(launch=True) 快速识别新启动窗口。"""
+    result: set[int] = set()
+    try:
+        gw = pointer_ops.win32gui
+        def _cb(hwnd, _):
+            try:
+                if gw.IsWindowVisible(hwnd) and gw.GetWindowText(hwnd):
+                    result.add(int(hwnd))
+            except Exception:
+                pass
+            return True
+        gw.EnumWindows(_cb, None)
+    except Exception:
+        pass
+    return result
+
+
+def _is_shell_window(hwnd: int) -> bool:
+    try:
+        cls = pointer_ops.win32gui.GetClassName(hwnd)
+        return cls in _SHELL_WINDOW_CLASSES
+    except Exception:
+        return False
+
+
+def _is_icon_only_line(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    has_char = False
+    for ch in stripped:
+        if ch.isspace():
+            continue
+        has_char = True
+        if not (0xE000 <= ord(ch) <= 0xF8FF):
+            return False
+    return has_char
+
+
+def _has_meaningful_section_content(lines: list[str], section: str | None) -> bool:
+    """判断章节提取结果是否包含实质内容（排除纯标题、图标字形与复制按钮等噪声）。"""
+    if not lines:
+        return False
+    if not section:
+        return any(not _is_icon_only_line(ln) for ln in lines)
+    sec_norm = section.strip().lower()
+    for ln in lines:
+        s = ln.strip()
+        if not s or _is_icon_only_line(s):
+            continue
+        low = s.lower()
+        if low == sec_norm or low in _DECOR_READ_TOKENS:
+            continue
+        return True
+    return False
 
 
 _BatchYield = pointer_ops.PointerStop
@@ -771,10 +839,10 @@ def _step_guard(cfg, step, idx, owner):
         if active and surface_title(active) == root:
             prior = active
     if not matches and prior and not child and _foreground_root() == prior:
-        # Repaint can briefly remove the title from enumeration. Do not switch
-        # windows, acknowledge a new epoch, or retry the preceding input.
+        # Repaint can briefly remove the title from enumeration, or the same HWND
+        # may legitimately rename its title (e.g. new tab, dirty '*', Save As).
         activity.update("recover")
-        for delay in (.02, .04, .08, .12, .18):
+        for delay in (.02, .04, .08, .12):
             owner.checkpoint_current()
             _check_selection(owner)
             _sleep_interruptible(delay)
@@ -788,6 +856,19 @@ def _step_guard(cfg, step, idx, owner):
                 _check_selection(owner)
                 activity.result("recovered")
                 break
+        if (not matches and not cfg.get("explicit_expect")
+                and not cfg.get("bound_dialog") and not cfg.get("opening_hwnd")
+                and not cfg.get("pipeline_hwnd")
+                and _settled_front(owner) == prior and not input_warning(prior)):
+            live_title = surface_title(prior)
+            if live_title and live_title != root:
+                live_matches = find_matching_windows(live_title)
+                if (len(live_matches) == 1 and live_matches[0]["hwnd"] == prior
+                        and _foreground_root() == prior):
+                    _check_selection(owner)
+                    cfg["default_window"] = cfg["expect_window"] = live_title
+                    matches = live_matches
+                    activity.result("recovered")
     if not matches:
         return f"[FOCUS_CHANGED] 第 {idx} 步原窗口暂不可见，重新读取窗口状态。"
     if len(matches) != 1:
@@ -1131,7 +1212,7 @@ def _recovery_report(owner, target, idx, total, reason, prior, *, dispatched):
                             raise RuntimeError("Dialog changed")
                         target = dialog
                 with automatic_scan():
-                    text, hwnd, _ = capture_window_state_text(target, diff=False, max_nodes=90)
+                    text, hwnd, _ = capture_window_state_text(target, diff=False, max_nodes=180)
                 if hwnd == expected and (expected == matches[0]["hwnd"] or (
                         expected == _foreground_root() and owned_by(matches[0]["hwnd"], expected))):
                     summary += "\n---\n" + text
@@ -1205,12 +1286,40 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         raise ValueError(f"clicks 必须在 0~3 之间: {clicks}")
     desktop._validate_screen_point(x, y)
     pointer = step.get("pointer", "auto")
+    if pointer == "transient":
+        bound_hwnd = step.get("_bound_hwnd") or pointer_ops.checked_window()
+        used = pointer_ops.transient_click(
+            owner, bound_hwnd, x, y, button=button, clicks=clicks, wait_after=wait_after
+        )
+        return f"click({x},{y},{used})"
     if pointer == "virtual" or (pointer == "auto" and _cooperating(owner)):
+        allow_transient = pointer != "virtual"
+        bound_hwnd = step.get("_bound_hwnd") or pointer_ops.checked_window()
         if button == "left" and clicks == 2 and step.get("op") == "click":
-            pointer_ops.default_item(owner, step.get("_bound_hwnd"), x, y, None, from_point=True)
-            used = "default=Invoke, verify result; may only select, check before continuing"
+            try:
+                pointer_ops.default_item(owner, bound_hwnd, x, y, None, from_point=True)
+                used = "default=Invoke, verify result; may only select, check before continuing"
+            except pointer_ops.PointerStop as exc:
+                if allow_transient and str(exc).startswith("[VIRTUAL_UNSUPPORTED]"):
+                    # 避免对普通 Button 或可写 Edit 静默降级物理双击；画布/自绘区域仍自动支持
+                    try:
+                        hit_ctrl = uia.ControlFromPoint(x, y)
+                        hit_kind = getattr(hit_ctrl, "ControlTypeName", "") if hit_ctrl else ""
+                    except Exception:
+                        hit_kind = ""
+                    if hit_kind not in ("ButtonControl", "EditControl"):
+                        used = pointer_ops.transient_click(
+                            owner, bound_hwnd, x, y, button="left", clicks=2, wait_after=wait_after
+                        )
+                        return f"click({x},{y},{used})"
+                raise
         elif button == "left" and clicks == 1:
-            used = _virtual_click(owner, x, y, step.get("_bound_hwnd"))
+            used = _virtual_click(owner, x, y, bound_hwnd, allow_transient=allow_transient)
+        elif allow_transient and clicks >= 1:
+            used = pointer_ops.transient_click(
+                owner, bound_hwnd, x, y, button=button, clicks=clicks, wait_after=wait_after
+            )
+            return f"click({x},{y},{used})"
         else:
             pointer_ops.unsupported()
         if not used:
@@ -1268,7 +1377,16 @@ def _fast_scroll(
     dr = (direction or "down").strip().lower()
     n = max(1, min(30, int(wheel_times)))
     if pointer == "virtual" or (_cooperating(owner) and pointer != "system"):
-        pointer_ops.scroll(owner, hwnd or pointer_ops.checked_window(), loc, st, dr, n)
+        allow_transient = pointer != "virtual"
+        pointer_ops.scroll(
+            owner,
+            hwnd or pointer_ops.checked_window(),
+            loc,
+            st,
+            dr,
+            n,
+            allow_transient=allow_transient,
+        )
         return f"virtual-scroll({dr},{n})"
     _shared(owner)
     if loc is not None:
@@ -1607,10 +1725,10 @@ def _sleep_interruptible(seconds: float) -> None:
 
 
 def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
-    """支持物理 Esc 急停的拖拽实现（补发真实 MOUSEEVENTF_MOVE，兼容 Win11 画图/WinUI）。"""
-    if step.get("pointer") == "virtual" or (_cooperating(owner) and step.get("pointer") != "system"):
+    """支持物理 Esc 急停的拖拽实现（补发真实 MOUSEEVENTF_MOVE，协作模式支持瞬时借用并归位光标）。"""
+    pointer = step.get("pointer", "auto")
+    if pointer == "virtual":
         pointer_ops.unsupported()
-    _shared(owner)
     end_loc = _parse_point(step.get("loc"), "loc")
     from_raw = step.get("from_loc")
     from_loc = _parse_point(from_raw, "from_loc") if from_raw is not None else uia.GetCursorPos()
@@ -1618,6 +1736,12 @@ def _fast_drag(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float
     desktop._validate_screen_point(*end_loc)
     duration = float(step.get("duration", 0.08))
     duration = max(0.0, min(10.0, duration))
+    if pointer == "transient" or (_cooperating(owner) and pointer != "system"):
+        bound_hwnd = step.get("_bound_hwnd") or pointer_ops.checked_window()
+        return pointer_ops.transient_drag(
+            owner, bound_hwnd, from_loc, end_loc, duration=duration, wait_after=wait_after
+        )
+    _shared(owner)
 
     cx, cy = from_loc
     ex, ey = end_loc
@@ -1897,9 +2021,10 @@ def _run_step(
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
             _activate_document(desktop, owner, target_hwnd, name, cfg, min(1.0, timeout))
             owner.record_step_current()
-            cfg["default_window"] = cfg.get("default_window") or name
-            if cfg.get("expect_window") is None:
-                cfg["expect_window"] = name
+            cfg["default_window"] = target_title
+            if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
+                cfg["expect_window"] = target_title
+            cfg["last_input_hwnd"] = target_hwnd
             return f"ensure_window(switch:{target_title!r})"
         if allow_launch and "launch" not in step and _document_title(name):
             title = _await_window(owner, name, timeout)
@@ -1909,6 +2034,10 @@ def _run_step(
         if not allow_launch:
             raise RuntimeError(f"ensure_window 未找到窗口 {name!r} (launch=False)。")
         owner.checkpoint_current()
+        before_fg = _foreground_root()
+        before_hwnds = _visible_top_hwnds()
+        if before_fg:
+            before_hwnds.add(before_fg)
         desktop.app(mode="launch", name=name)
         deadline = time.monotonic() + max(0.5, timeout)
         while time.monotonic() < deadline:
@@ -1923,12 +2052,32 @@ def _run_step(
                 if _foreground_root() != found[0]["hwnd"]:
                     _sleep_interruptible(0.08)
                     continue
-                cfg["default_window"] = cfg.get("default_window") or name
-                if cfg.get("expect_window") is None:
-                    cfg["expect_window"] = name
+                actual_title = found[0]["title"] or name
+                cfg["default_window"] = actual_title
+                if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
+                    cfg["expect_window"] = actual_title
+                cfg["last_input_hwnd"] = found[0]["hwnd"]
                 owner.record_step_current()
-                return f"ensure_window(launch:{found[0]['title']!r})"
-            time.sleep(0.08)
+                return f"ensure_window(launch:{actual_title!r})"
+            # 若输入名与实际窗口标题语言不同（如 "记事本" -> "无标题 - Notepad"），
+            # 检测到启动后新出现并稳定在前台的普通顶层窗口即直接绑定其真实标题。
+            fg_now = _foreground_root()
+            if fg_now and fg_now not in before_hwnds and not _is_shell_window(fg_now):
+                actual_title = surface_title(fg_now)
+                if actual_title:
+                    warning = input_warning(fg_now)
+                    if warning:
+                        raise _BatchYield(warning)
+                    _sleep_interruptible(0.06)
+                    if _foreground_root() == fg_now:
+                        actual_title = surface_title(fg_now) or actual_title
+                        cfg["default_window"] = actual_title
+                        if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
+                            cfg["expect_window"] = actual_title
+                        cfg["last_input_hwnd"] = fg_now
+                        owner.record_step_current()
+                        return f"ensure_window(launch:{actual_title!r})"
+            _sleep_interruptible(0.06)
         raise RuntimeError(f"ensure_window 启动 {name!r} 后在 {timeout:.1f}s 内未检测到窗口。")
 
     if op == "expect":
@@ -2006,9 +2155,11 @@ def _run_step(
                 if tmp_lines:
                     lines = tmp_lines
                     source = "ocr"
-            if lines or not scroll_if_missing or attempt >= max_scrolls:
+            if _has_meaningful_section_content(lines, str(section) if section else None):
                 break
-            _fast_scroll(desktop, owner, direction="down", wheel_times=4, interval=0.04)
+            if not scroll_if_missing or attempt >= max_scrolls:
+                break
+            _fast_scroll(desktop, owner, direction="down", wheel_times=4, interval=0.04, hwnd=eff_hwnd)
             _sleep_interruptible(0.06)
 
         collected = cfg.setdefault("collected", {})
@@ -2298,14 +2449,16 @@ def _run_step(
                     _sleep_interruptible(wait_after)
                 return f"set_value({target_text!r},uia,len={len(val)}{',enter' if press_enter else ''})"
             if fallback_paste:
+                # 仅允许回落到可编辑控件类型，严禁点中同名按钮后 Ctrl+A 覆盖正文
                 fhit = find_text(
                     target_text,
                     hwnd=eff_hwnd,
                     region=eff_region,
-                    mode=mode,
+                    mode="uia" if mode == "auto" else mode,
                     exact=exact,
                     index=text_idx,
                     timeout=timeout,
+                    control_types=_EDITABLE_CONTROL_TYPES,
                 )
                 if fhit:
                     _paste_text(
@@ -2752,7 +2905,7 @@ def _run_step(
         return _paste_text(desktop, owner, step, wait_after, hwnd=fg)
 
     if op == "drag":
-        return _fast_drag(desktop, owner, step, wait_after)
+        return _fast_drag(desktop, owner, dict(step, _bound_hwnd=fg), wait_after)
 
     if op == "move":
         if step.get("pointer") == "virtual" or (_cooperating(owner) and step.get("pointer") != "system"):
@@ -2949,7 +3102,19 @@ def register(mcp, *, get_desktop, get_analytics):
 
     @mcp.tool(
         name="Batch",
-        description='Run ordered desktop steps in one call. After one shortcut, await_window with owned=true and check can continue in a verified owned dialog with named controls, final enter or esc, then optional await_window. Set release_after=true on the final Batch to hand back control before image analysis. read_cells accepts expected={address: exact displayed string} to stop on mismatch. For menus ending Enter, close_menu=true dismisses one stable owned menu. For named list items click(loc,clicks=2) or click_idx(index,rev,clicks=2) invokes the default action once in cooperative mode. Verify the resulting window. region=[left,top,right,bottom]. Bind the title, check state changes, and stop immediately on [ESC_ABORT]. Elevated pointer requests require explicit human approval. window, steps=[{"op":"click","loc":[x,y]}], return_state=True, wait_settled=True, WindowState, click_idx, click_text, wait_text, type(loc,text), paste(text,clear=True), click_idx(index,rev), shortcut, move, drag, scroll, switch, ensure_window, expect, read, yield, invoke_text, expand_text, set_value, if_text, while_not_text, save_recipe, recipe, recipe_vars, recipe_action. Esc. reviewed_pointer, pointer_begin(hwnd), pointer_send(hwnd,points), pointer_end. paste uses focus without loc. press_enter requires the exact final text to be readable. For a full field prefer direct with clear=true. Use clear=True only to replace the full field. Optional progress is a public, short, non-sensitive task label. Use point(loc) for the AI cursor, click(pointer="virtual") for a native single click without moving the system mouse. For a selected Excel cell, bind window and use paste_grid(rows) once with a rectangular array. Verify totals and save location. Excel: select_cell(cell,sheet), paste_grid(rows,start,sheet), read_cells(cells,sheet). screenshot_after="auto". Use shortcut(keys=["alt+f","a"]) for up to 16 chords. Use exact step.window for an owned dialog. select_cell accepts visible ranges. Use read_cells with explicit sheet when a chart is selected. paste_grid checks two consecutive displays. Never replay ACTION_UNCERTAIN. Prefer graphic(mode=place,loc=[x,y],to=[left,top]) for an already focused selected graphic, else inspect then place with token. Inspect placement: place:arrows works even when can_move=false. Re-inspect bounds after partial movement. graphic(loc,mode=inspect|select|place|move|nudge,token,to,direction,count). Group activate(role=TabItem|ListItem|RadioButton|Button,text=exact label) steps in one Batch. Use the full window title, set_number(index,rev,value). Batch known dialog steps together. fill(text=exact Edit name,value=string) verifies twice. verify(role,text[,value or selected=true]) waits for a unique enabled target. Chain these after activate without intermediate snapshots. Never replay uncertain input. return_state follows unique owned dialogs. After opening a menu, pick_item(text) selects one exact visible ListItem within the same batch. graphic(mode=select,token,loc,part=exact_name) selects a graphic child. paste(method="direct",clear=true,text=short_text,press_enter=true) verifies a focused editor before submission.',
+        description=(
+            "Run ordered Windows desktop steps in one call with low latency and semantic verification. "
+            "Bind the full window title via window, use return_state=True and wait_settled=True for UIA diffs, "
+            "and use screenshot_after=True on demand (<=8KB inline preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
+            "Core steps=[{\"op\": ...}]:\n"
+            "- Window & wait: ensure_window(name,launch=True), switch(name), await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
+            "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
+            "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
+            "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys), type(loc,text)\n"
+            "- Read & flow: read(as,section,scroll_if_missing), if_text, while_not_text, yield; tables: select_cell/paste_grid/read_cells; graphics: graphic.\n"
+            "- Safety: elevated/UIPI windows require human approval via reviewed_pointer or pointer_begin/pointer_send/pointer_end. "
+            "Set release_after=True on the final Batch. Stop immediately on [ESC_ABORT]; verify state before retrying on [ACTION_UNCERTAIN]."
+        ),
         annotations=ToolAnnotations(
             title="Batch",
             readOnlyHint=False,
@@ -3157,6 +3322,14 @@ def register(mcp, *, get_desktop, get_analytics):
             ctx_cfg["audit"] = audit
             if audit.cut is not None:
                 ctx_cfg["transfer_seq"] = audit.cut
+        # 若批次开始时绑定窗口已唯一匹配前台窗口，提前记入 last_input_hwnd 以支持同窗动态改标题
+        if win_bind:
+            try:
+                _init_matches = find_matching_windows(win_bind)
+                if len(_init_matches) == 1 and _init_matches[0]["hwnd"] == _foreground_root():
+                    ctx_cfg["last_input_hwnd"] = _init_matches[0]["hwnd"]
+            except Exception:
+                pass
         recover = None
         for idx, step in enumerate(parsed_steps, start=1):
             try:
@@ -3386,7 +3559,7 @@ def register(mcp, *, get_desktop, get_analytics):
         if need_state_text:
             activity.update("scan" if succeeded else "blocked")
             try:
-                state_window = win_bind
+                state_window = ctx_cfg.get("default_window") or win_bind
                 if state_window is None:
                     ew = _parse_expect_windows(eff_expect_window)
                     state_window = "|".join(ew) if ew else None
@@ -3401,14 +3574,38 @@ def register(mcp, *, get_desktop, get_analytics):
                             state_window = saved[2]
                     state_window = _state_target(state_window)
                 from contextlib import nullcontext
-                with nullcontext() if want_state else automatic_scan():
-                    state_txt, _hwnd, _reg = capture_window_state_text(
-                        state_window,
-                        diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]", "[ITEM_UNRESOLVED]")),
-                        wait_settled=use_settle,
-                        settle_timeout=settle_timeout,
-                        update_cache=True,
+                try:
+                    with nullcontext() if want_state else automatic_scan():
+                        state_txt, _hwnd, _reg = capture_window_state_text(
+                            state_window,
+                            diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]", "[ITEM_UNRESOLVED]")),
+                            wait_settled=use_settle,
+                            settle_timeout=settle_timeout,
+                            update_cache=True,
+                        )
+                except Exception:
+                    # 原标题因动态改名/弹窗关闭消失时，仅当当前前台是已绑定的同一窗口或其合法父窗口时自动续抓
+                    fg_now = _foreground_root()
+                    prior_hwnd = ctx_cfg.get("last_input_hwnd")
+                    fallback_title = surface_title(fg_now) if fg_now and not input_warning(fg_now) else ""
+                    can_fallback = bool(
+                        fallback_title
+                        and fg_now
+                        and (
+                            fg_now == prior_hwnd
+                            or (prior_hwnd and pointer_ops._hwnd_pid(fg_now) == pointer_ops._hwnd_pid(prior_hwnd))
+                        )
                     )
+                    if not can_fallback:
+                        raise
+                    with nullcontext() if want_state else automatic_scan():
+                        state_txt, _hwnd, _reg = capture_window_state_text(
+                            fallback_title,
+                            diff=False,
+                            wait_settled=use_settle,
+                            settle_timeout=settle_timeout,
+                            update_cache=True,
+                        )
                 # A dialog may materialize while UIA is still scanning its owner.
                 # Re-read only a proven foreground descendant, never repeat the input.
                 if (want_state and win_bind and not aborted_reason and not yielded_reason

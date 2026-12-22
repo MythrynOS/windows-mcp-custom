@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # 按 HWND 记录上一次交付的窗口树快照、[#idx] 控件映射与版本号（防止内部探测覆盖或索引漂移）
 _LAST_SNAPSHOTS: dict[int, dict[str, str]] = {}
+_LAST_LABELS: dict[int, dict[str, str]] = {}
 _LAST_ELEMENTS: dict[int, dict[int, dict[str, Any]]] = {}
 _LAST_REVS: dict[int, int] = {}
 _LAST_SURFACE: dict[int, int] = {}
@@ -644,6 +645,14 @@ def _out_of_time():
     return until is not None and time.monotonic() >= until
 
 
+def _is_icon_glyph(text: str) -> bool:
+    """过滤 WinUI/Fluent 私有区图标字体（如 \\ue711），避免占满控件树配额与噪声。"""
+    s = (text or "").strip()
+    if not s:
+        return True
+    return all(0xE000 <= ord(ch) <= 0xF8FF or ch.isspace() for ch in s)
+
+
 def _extract_window_tree(
     hwnd: int, max_nodes: int = 260, max_depth: int = 9
 ) -> tuple[dict[int, dict[str, Any]], dict[str, str], bool]:
@@ -675,6 +684,9 @@ def _extract_window_tree(
             w = int(rect.right - rect.left)
             h = int(rect.bottom - rect.top)
             visible = w > 0 and h > 0
+            # 跳过纯私有区图标字符的静态文本（保留交互控件与有意义的标签文本）
+            if ctype == "TextControl" and _is_icon_glyph(name):
+                visible = False
             if visible and (ctype in _KEEP_TYPES) and (name or ctype in ("EditControl", "ComboBoxControl", "SpinnerControl")):
                 cx = int(rect.left + rect.right) // 2
                 cy = int(rect.top + rect.bottom) // 2
@@ -741,7 +753,8 @@ def _extract_window_tree(
                     "key": key,
                     "desc": desc,
                 }
-                sig_map[key] = f"{idx}|{cx},{cy}|{short_type}|{name}|{val_str}|{value_signature}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
+                # 仅以语义属性参与 Diff（不再把瞬态 idx 和细微像素坐标放进签名，彻底消除插入项引起的假 ~50 噪声）
+                sig_map[key] = f"{short_type}|{name}|{val_str}|{value_signature}|{1 if is_selected else 0}|{tog_state}|{exp_state}|{1 if is_enabled else 0}"
                 idx += 1
             if depth < max_depth:
                 if _out_of_time():
@@ -873,6 +886,7 @@ def capture_window_state_text(
         hwnd, max_nodes=clamped_max, wait_settled=wait_settled, settle_timeout=settle_timeout
     )
     prev = _LAST_SNAPSHOTS.get(hwnd)
+    prev_labels = _LAST_LABELS.get(hwnd, {})
     rev = _LAST_REVS.get(hwnd, 0)
     if update_cache:
         _REV_SEQ += 1
@@ -881,6 +895,7 @@ def capture_window_state_text(
         _LAST_SURFACE[hwnd] = active if active == ctypes.windll.user32.GetForegroundWindow() else 0
         _LAST_REVS[hwnd] = rev
         _LAST_SNAPSHOTS[hwnd] = sig_map
+        _LAST_LABELS[hwnd] = {e["key"]: f"{e['type']} {e['name']!r}" for e in elements.values()}
         _LAST_ELEMENTS[hwnd] = elements
         _remember_actions(hwnd, title, rev, elements, not partial)
 
@@ -916,7 +931,7 @@ def capture_window_state_text(
             for e in changed[:40]:
                 lines.append(f"~ {e['desc']}")
             for rk in removed_keys[:25]:
-                label = rk.split("#")[0].replace("|", " ")
+                label = prev_labels.get(rk) or rk.split("#")[0].replace("|", " ")
                 lines.append(f"- {label}")
     else:
         lines.append(f"Window={title!r} hwnd={hwnd} rev={rev}{partial_tag} Full ({len(elements)} 项)")

@@ -62,11 +62,14 @@ def test_diff_surfaces_reordered_and_moved_targets(scene):
     second = Element("Back", [3], x=40)
     scene.root.GetChildren = lambda: [scene.app, second]
     state.capture_window_state_text()
+    # 纯列表重排或轻微位移不再产生假 ~ 变化噪声，减少 Diff Token 污染
     scene.root.GetChildren = lambda: [second, scene.app]
     text = state.capture_window_state_text()[0]
-    assert "~ [#0] Button 'Back'" in text and "~ [#1] Button 'Save'" in text
-    scene.app.BoundingRectangle.left += 6
-    assert "~ [#1] Button 'Save' (23,30)" in state.capture_window_state_text()[0]
+    assert "Diff=无变化" in text
+    # 真正发生文字/状态变化时立即报告 ~ 变更
+    scene.app.Name = "Save As"
+    changed = state.capture_window_state_text()[0]
+    assert "~ [#1] Button 'Save As'" in changed
     assert "Diff=无变化" in state.capture_window_state_text()[0]
 
 
@@ -428,7 +431,7 @@ def test_lost_window_returns_continuation_not_foreground(scene, run_batch, monke
                        screenshot_after=True, stop_on_error=False)
     assert "[AUTO_RECOVER]" in result and "step=1/1" in result and "fresh target" in result
     assert "CONTROL_PREEMPTED" not in result
-    capture.assert_called_once_with("book", diff=False, max_nodes=90)
+    capture.assert_called_once_with("book", diff=False, max_nodes=180)
     scene.desktop.shortcut.assert_not_called()
 
 
@@ -656,7 +659,8 @@ def test_independent_click_never_falls_back(isolated_cursor, standalone, mode):
     def send():
         if standalone:
             return sc.service.click(sc.desktop, **args)
-        return batch._run_step(sc.desktop, sc.owner, dict(op="click", **args))
+        # 显式 pointer="virtual" 严格仅走纯 UIA，绝不降级物理输入
+        return batch._run_step(sc.desktop, sc.owner, dict(op="click", pointer="virtual", **args))
 
     if mode in ("invoke", "toggle"):
         assert "virtual" in send()
@@ -687,7 +691,7 @@ def test_independent_point_drag_scroll(isolated_cursor):
     with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
         sc.service.drag(sc.desktop, loc)
     with pytest.raises(batch._BatchYield, match="VIRTUAL_UNSUPPORTED"):
-        batch._run_step(sc.desktop, sc.owner, dict(op="drag", loc=loc))
+        batch._run_step(sc.desktop, sc.owner, dict(op="drag", loc=loc, pointer="virtual"))
     sc.app.GetScrollPattern = Mock(return_value=Mock(VerticallyScrollable=True))
     batch._run_step(sc.desktop, sc.owner, dict(op="scroll", loc=loc, wheel_times=2))
     assert sc.app.GetScrollPattern.return_value.Scroll.call_count == 2
@@ -2063,7 +2067,7 @@ def test_owned_dialog_recovery_targets_verified_surface(scene, monkeypatch):
     monkeypatch.setattr(batch,"capture_window_state_text",capture)
     out=batch._recovery_report(owner,"app",1,1,"所属弹窗",[],dispatched=False)
     assert "current options" in out
-    capture.assert_called_once_with("Options",diff=False,max_nodes=90)
+    capture.assert_called_once_with("Options",diff=False,max_nodes=180)
 
 
 def test_modal_ownership_rechecked_before_probe(scene, monkeypatch):

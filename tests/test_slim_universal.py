@@ -1,0 +1,419 @@
+"""针对 experiment/slim-universal 分支 12 项通用修复与分层鼠标机制的专项回归测试。"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from windows_mcp.desktop import independent_pointer as ptr
+from windows_mcp.tools import batch, pipeline, window_state as state
+
+
+class FakeRect:
+    def __init__(self, left: int, top: int, right: int, bottom: int):
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+
+    def width(self) -> int:
+        return self.right - self.left
+
+    def height(self) -> int:
+        return self.bottom - self.top
+
+
+class FakeNode:
+    def __init__(
+        self,
+        name: str,
+        rid: list[int],
+        *,
+        kind: str = "Button",
+        x: int = 10,
+        y: int = 20,
+        w: int = 60,
+        h: int = 24,
+        parent=None,
+        children=None,
+        pid: int = 100,
+        enabled: bool = True,
+        offscreen: bool = False,
+        hwnd: int = 0,
+    ):
+        self.Name = name
+        self._rid = list(rid)
+        self.ControlTypeName = f"{kind}Control"
+        self.ControlType = getattr(batch.uia.ControlType, self.ControlTypeName, 0)
+        self.BoundingRectangle = FakeRect(x, y, x + w, y + h)
+        self._parent = parent
+        self._children = list(children or [])
+        self.ProcessId = pid
+        self.IsEnabled = enabled
+        self.IsOffscreen = offscreen
+        self.IsPassword = False
+        self.NativeWindowHandle = hwnd
+        self.AutomationId = ""
+        self.ClassName = kind
+        self._patterns: dict = {}
+
+    def GetRuntimeId(self):
+        return list(self._rid)
+
+    def GetParentControl(self):
+        return self._parent
+
+    def GetChildren(self):
+        return list(self._children)
+
+    def GetFirstChildControl(self):
+        return self._children[0] if self._children else None
+
+    def GetPattern(self, pid):
+        return self._patterns.get(pid)
+
+    def GetInvokePattern(self):
+        return self._patterns.get("Invoke")
+
+    def GetSelectionItemPattern(self):
+        return self._patterns.get("Select")
+
+    def GetTogglePattern(self):
+        return self._patterns.get("Toggle")
+
+    def GetExpandCollapsePattern(self):
+        return self._patterns.get("Expand")
+
+    def GetScrollPattern(self):
+        return self._patterns.get("Scroll")
+
+    def GetLegacyIAccessiblePattern(self):
+        return None
+
+
+def test_default_inline_screenshot_budget_and_slim_schema():
+    """验证默认内联截图阈值回归 8000B，且 Batch 描述与实验版 SKILL 均大幅瘦身。"""
+    assert batch._DEFAULT_INLINE_MAX_BYTES == 8000
+
+    class DummyMCP:
+        def __init__(self):
+            self.tools = {}
+
+        def tool(self, name, description="", **kwargs):
+            def _dec(fn):
+                self.tools[name] = SimpleNamespace(description=description, fn=fn)
+                return fn
+            return _dec
+
+        async def get_tool(self, name):
+            return self.tools.get(name)
+
+    mcp = DummyMCP()
+    batch.register(mcp, get_desktop=Mock(), get_analytics=Mock(return_value=None))
+    asyncio.run(pipeline.describe(mcp))
+    desc = mcp.tools["Batch"].description
+    assert len(desc) < 1600
+    assert "Short Batch" not in desc
+    assert "prefetch" not in desc
+
+    skill_path = Path(__file__).resolve().parents[1] / "custom" / "skill" / "windows-desktop-fast" / "SKILL.md"
+    skill_bytes = skill_path.read_bytes()
+    assert len(skill_bytes) <= 4500
+
+
+def test_window_state_filters_pua_icons_and_emits_readable_removed_labels(monkeypatch):
+    """验证过滤私有区图标字形 TextControl，并输出可读的删除项名称而非裸 rid。"""
+    state._LAST_SNAPSHOTS.clear()
+    state._LAST_LABELS.clear()
+    state._LAST_ELEMENTS.clear()
+    state._LAST_REVS.clear()
+
+    icon = FakeNode("\ue711", [1], kind="Text")
+    ok_btn = FakeNode("确定", [2], kind="Button")
+    cancel_btn = FakeNode("取消", [3], kind="Button")
+    root = FakeNode("测试窗", [0], kind="Window", hwnd=88, children=[icon, ok_btn, cancel_btn])
+
+    monkeypatch.setattr(state, "resolve_window_hwnd", lambda w: (88, "测试窗", [0, 0, 800, 600]))
+    monkeypatch.setattr(state.uia, "ControlFromHandle", lambda h: root)
+    monkeypatch.setattr(state, "input_warning", lambda h: "")
+
+    first, _, _ = state.capture_window_state_text("测试窗", diff=True)
+    assert "\ue711" not in first
+    assert "Button '确定'" in first
+    assert "Button '取消'" in first
+
+    # 在头部插入新按钮并移除“取消”：原有“确定”不产生假 ~ 噪声，删除项输出可读名称
+    new_btn = FakeNode("新建", [4], kind="Button")
+    root._children = [new_btn, ok_btn]
+    second, _, _ = state.capture_window_state_text("测试窗", diff=True)
+    assert "+ [#0] Button '新建'" in second
+    assert "~ [#1] Button '确定'" not in second
+    assert "- Button '取消'" in second
+    assert "rid:" not in second
+
+
+def test_dynamic_title_same_hwnd_recovers_without_false_focus_changed(monkeypatch):
+    """验证同一 HWND 动态改标题（如记事本加 * 或切标签页）平滑更新绑定，不误报 FOCUS_CHANGED。"""
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=0,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", Mock())
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 777)
+    monkeypatch.setattr(batch, "_settled_front", lambda o: 777)
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+    monkeypatch.setattr(batch, "surface_title", lambda h: "*无标题 - Notepad" if h == 777 else "")
+
+    def fake_find(name):
+        if name == "*无标题 - Notepad":
+            return [{"hwnd": 777, "title": "*无标题 - Notepad"}]
+        return []
+
+    monkeypatch.setattr(batch, "find_matching_windows", fake_find)
+
+    cfg = {
+        "default_window": "无标题 - Notepad",
+        "expect_window": "无标题 - Notepad",
+        "explicit_expect": False,
+        "last_input_hwnd": 777,
+    }
+    err = batch._step_guard(cfg, {"op": "shortcut", "keys": "ctrl+h"}, 2, owner)
+    assert err is None
+    assert cfg["default_window"] == "*无标题 - Notepad"
+    assert cfg["expect_window"] == "*无标题 - Notepad"
+
+
+def test_set_value_fallback_never_targets_button(monkeypatch):
+    """验证 set_value 回落查找时强制限定可编辑控件类型，绝不误点同名按钮。"""
+    captured = {}
+
+    def fake_find_text(query, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "uia_action_by_text", lambda *a, **k: None)
+    monkeypatch.setattr(batch, "find_text", fake_find_text)
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 12)
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+    monkeypatch.setattr(batch, "_check_selection", Mock())
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda s, c: (None, 12, None))
+
+    owner = SimpleNamespace(cooperative=False, enabled=False, checkpoint_current=Mock(), record_step_current=Mock())
+    res = batch._run_step(
+        Mock(),
+        owner,
+        {"op": "set_value", "text": "替换", "value": "Gamma-300", "optional": True},
+        ctx_cfg={},
+    )
+    assert "skipped" in res
+    assert set(captured.get("control_types", ())) == {
+        "EditControl",
+        "ComboBoxControl",
+        "DocumentControl",
+        "SpinnerControl",
+    }
+
+
+def test_read_section_continues_scrolling_past_header_and_copy_button(monkeypatch):
+    """验证 read(section=...) 遇到仅含标题+复制按钮+图标的半截区域时继续滚动，不误判成功。"""
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", Mock())
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda s, c: (None, 55, None))
+
+    responses = [
+        ["Windows 规格", "复制", "已复制 ✓", "\ue70e"],
+        ["Windows 规格", "版本 Windows 11 专业版", "版本号 25H2"],
+    ]
+    calls = {"idx": 0}
+
+    def fake_extract(hwnd, **kwargs):
+        i = calls["idx"]
+        calls["idx"] += 1
+        return responses[min(i, len(responses) - 1)]
+
+    scroll_mock = Mock(return_value="virtual-scroll(down,4)")
+    monkeypatch.setattr(batch, "extract_window_section_text", fake_extract)
+    monkeypatch.setattr(batch, "_fast_scroll", scroll_mock)
+
+    cfg = {}
+    owner = SimpleNamespace(cooperative=True, enabled=True, checkpoint_current=Mock(), record_step_current=Mock())
+    out = batch._run_step(
+        Mock(),
+        owner,
+        {"op": "read", "as": "specs", "section": "Windows 规格", "scroll_if_missing": True, "max_scrolls": 3},
+        ctx_cfg=cfg,
+    )
+    assert "3 lines" in out
+    assert scroll_mock.call_count == 1
+    assert "版本号 25H2" in cfg["collected"]["specs"]["lines"]
+
+
+def test_ensure_window_launch_binds_new_foreground_window_across_languages(monkeypatch):
+    """验证 ensure_window(launch=True) 启动中文别名但弹出英文标题新窗时直接快速绑定真实标题。"""
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", Mock())
+    monkeypatch.setattr(batch, "find_matching_windows", lambda name: [])
+    monkeypatch.setattr(batch, "_visible_top_hwnds", lambda: {100})
+    monkeypatch.setattr(batch, "_is_shell_window", lambda h: False)
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+
+    fg_seq = iter([100, 202, 202])
+    monkeypatch.setattr(batch, "_foreground_root", lambda: next(fg_seq, 202))
+    monkeypatch.setattr(batch, "surface_title", lambda h: "无标题 - Notepad" if h == 202 else "")
+
+    desktop = Mock()
+    owner = SimpleNamespace(cooperative=True, enabled=True, checkpoint_current=Mock(), record_step_current=Mock())
+    cfg = {}
+    res = batch._run_step(
+        desktop,
+        owner,
+        {"op": "ensure_window", "name": "记事本", "launch": True, "timeout": 1.0},
+        ctx_cfg=cfg,
+    )
+    assert "无标题 - Notepad" in res
+    assert cfg["default_window"] == "无标题 - Notepad"
+    assert cfg["last_input_hwnd"] == 202
+    desktop.app.assert_called_once_with(mode="launch", name="记事本")
+
+
+def test_winui3_nested_button_activate_and_twin_edit_fill(monkeypatch):
+    """验证 WinUI3 多层装饰容器按钮 activate 与嵌套双胞胎 Edit 的 fill 均正常放行。"""
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=0,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(ptr.escape_guard, "check", Mock())
+    monkeypatch.setattr(ptr, "guard", Mock())
+    monkeypatch.setattr(ptr.activity, "update", Mock())
+    monkeypatch.setattr(ptr.uia, "ControlsAreSame", lambda a, b: a is b)
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda h: (1, 100))
+    monkeypatch.setattr(ptr, "_dialog_button", lambda *a: None)
+
+    # 1. Button -> Group -> Text (2 层子孙)
+    invoke_fn = Mock(return_value=True)
+    btn = FakeNode("全部替换", [10], kind="Button", pid=100)
+    btn._patterns[ptr.PatternId.InvokePattern] = SimpleNamespace(Invoke=invoke_fn)
+    wrapper = FakeNode("", [11], kind="Group", parent=btn, pid=100)
+    label = FakeNode("全部替换", [12], kind="Text", parent=wrapper, pid=100)
+
+    monkeypatch.setattr(ptr, "_local_target", lambda *a, **k: (btn, None, btn))
+    monkeypatch.setattr(ptr, "element", lambda *a, **k: label)
+    assert ptr.activate(owner, 99, "Button", "全部替换", Mock()) == "invoked"
+    invoke_fn.assert_called_once_with(waitTime=0)
+
+    # 2. Outer Edit -> Inner Edit (WinUI3 AutoSuggestBox 嵌套双胞胎)
+    val_holder = {"v": ""}
+    outer_edit = FakeNode("查找", [20], kind="Edit", pid=100)
+    inner_edit = FakeNode("查找", [21], kind="Edit", parent=outer_edit, pid=100)
+
+    class FakeVP:
+        IsReadOnly = False
+
+        @property
+        def Value(self):
+            return val_holder["v"]
+
+        def SetValue(self, v, waitTime=0):
+            val_holder["v"] = v
+
+    vp = FakeVP()
+    outer_edit._patterns[ptr.PatternId.ValuePattern] = vp
+    inner_edit._patterns[ptr.PatternId.ValuePattern] = vp
+    outer_edit._children = [inner_edit]
+
+    monkeypatch.setattr(ptr, "_local_target", lambda *a, **k: (outer_edit, None, outer_edit))
+    monkeypatch.setattr(ptr, "element", lambda *a, **k: outer_edit)
+    monkeypatch.setattr(ptr, "_composite_edit", lambda c: False)
+    res = ptr.field_action(owner, 99, {"op": "fill", "text": "查找", "value": "Alpha-100"}, Mock())
+    assert "field_verified" in res
+    assert val_holder["v"] == "Alpha-100"
+
+
+def test_transient_click_drag_and_large_scroll_restore_cursor(monkeypatch):
+    """验证自绘控件点击、拖拽自动毫秒借用并原位归还物理光标，以及大步长 ScrollPattern 提速。"""
+    owner = SimpleNamespace(
+        cooperative=True,
+        enabled=True,
+        _mouse_down=set(),
+        _pressed=set(),
+        interaction_epoch=0,
+        checked_epoch=0,
+        checkpoint_current=Mock(),
+        record_step_current=Mock(),
+    )
+    monkeypatch.setattr(ptr.escape_guard, "check", Mock())
+    monkeypatch.setattr(ptr, "guard", Mock())
+    monkeypatch.setattr(ptr, "input_warning", lambda h: "")
+    monkeypatch.setattr(ptr, "foreground", lambda: 55)
+    monkeypatch.setattr(ptr.activity, "update", Mock())
+    monkeypatch.setattr(ptr, "_sleep_guard", Mock())
+    monkeypatch.setattr(ptr.win32process, "GetWindowThreadProcessId", lambda h: (1, 100))
+
+    cursor_pos = [(123, 456)]
+    set_calls = []
+    monkeypatch.setattr(ptr.uia, "GetCursorPos", lambda: cursor_pos[0])
+    monkeypatch.setattr(ptr.uia, "SetCursorPos", lambda x, y: set_calls.append((x, y)))
+    monkeypatch.setattr(ptr.uia, "AbsoluteMouseEvent", Mock())
+    click_mock = Mock()
+    press_mock = Mock()
+    release_mock = Mock()
+    monkeypatch.setattr(ptr.uia, "Click", click_mock)
+    monkeypatch.setattr(ptr.uia, "PressMouse", press_mock)
+    monkeypatch.setattr(ptr.uia, "ReleaseMouse", release_mock)
+    monkeypatch.setattr(ptr.uia, "GetDoubleClickTime", lambda: 500)
+
+    # 1. 画布 Pane 无 UIA Pattern，allow_transient=True 时走瞬时借用并归还 (123, 456)
+    canvas = FakeNode("画布", [30], kind="Pane", pid=100)
+    monkeypatch.setattr(ptr.uia, "ControlFromPoint", lambda x, y: canvas)
+    monkeypatch.setattr(ptr, "_button_at", lambda *a: None)
+    used = ptr.click(owner, 400, 300, 55, allow_transient=True)
+    assert "transient" in used
+    click_mock.assert_called_once_with(400, 300, waitTime=0)
+    assert set_calls[-1] == (123, 456)
+
+    # 2. 拖拽自动瞬时借用、松开左键并归还原位
+    set_calls.clear()
+    drag_out = ptr.transient_drag(owner, 55, (300, 300), (500, 400), duration=0.04, wait_after=0.0)
+    assert "transient-drag" in drag_out
+    press_mock.assert_called_once()
+    release_mock.assert_called_once()
+    assert set_calls[-1] == (123, 456)
+
+    # 3. ScrollPattern 步数 >= 3 自动合并为 LargeIncrement + 余数 SmallIncrement
+    scroll_calls = []
+
+    class FakeScroll:
+        VerticallyScrollable = True
+        HorizontallyScrollable = False
+
+        def Scroll(self, h_amt, v_amt, waitTime=0):
+            scroll_calls.append((h_amt, v_amt))
+            return True
+
+    scroller = FakeNode("列表", [40], kind="Pane", pid=100)
+    scroller._patterns["Scroll"] = FakeScroll()
+    monkeypatch.setattr(ptr, "element", lambda *a, **k: scroller)
+    ptr.scroll(owner, 55, (400, 300), "vertical", "down", 7, allow_transient=True)
+    # 7 = 2*LargeIncrement + 1*SmallIncrement（共 3 次调用而非 7 次）
+    assert len(scroll_calls) == 3
+    assert scroll_calls[0][1] == ptr.uia.ScrollAmount.LargeIncrement
+    assert scroll_calls[1][1] == ptr.uia.ScrollAmount.LargeIncrement
+    assert scroll_calls[2][1] == ptr.uia.ScrollAmount.SmallIncrement

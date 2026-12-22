@@ -425,6 +425,7 @@ def _iter_uia_matches(
     exact: bool = False,
     max_nodes: int = 240,
     max_depth: int = 8,
+    control_types: set[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """在指定或前台窗口 UIA 树中快速搜索匹配名称的控件（内部保留 ctrl 引用供原生 Pattern 直调）。"""
     target = _normalize_text(query)
@@ -446,8 +447,10 @@ def _iter_uia_matches(
         ctrl, depth = stack.pop()
         visited += 1
         try:
+            ctype_raw = ctrl.ControlTypeName or ""
             name = (ctrl.Name or "").strip()
-            if name:
+            type_ok = (not control_types) or (ctype_raw in control_types)
+            if name and type_ok:
                 norm = _normalize_text(name)
                 hit = (norm == target) if exact else (target in norm)
                 if hit:
@@ -491,9 +494,12 @@ def _find_in_uia(
     region: list[int] | None = None,
     exact: bool = False,
     max_nodes: int = 240,
+    control_types: set[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """在前台或指定窗口 UIA 树中快速搜索匹配名称的控件（不对外暴露 COM 控件引用）。"""
-    raw = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes)
+    raw = _iter_uia_matches(
+        query, hwnd=hwnd, region=region, exact=exact, max_nodes=max_nodes, control_types=control_types
+    )
     return [
         {k: v for k, v in item.items() if k not in ("ctrl", "control_type")}
         for item in raw
@@ -649,6 +655,7 @@ def find_all_text(
     region: list[int] | None = None,
     mode: str = "auto",
     exact: bool = False,
+    control_types: set[str] | tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """返回指定范围匹配的所有候选文字（用于消歧、yield 或断言）。"""
     m = (mode or "auto").strip().lower()
@@ -657,8 +664,8 @@ def find_all_text(
     escape_guard.check()
     hits: list[dict[str, Any]] = []
     if m in ("auto", "uia"):
-        hits = _find_in_uia(query, hwnd=hwnd, region=region, exact=exact)
-    if not hits and m in ("auto", "ocr"):
+        hits = _find_in_uia(query, hwnd=hwnd, region=region, exact=exact, control_types=control_types)
+    if not hits and m in ("auto", "ocr") and not control_types:
         hits = _find_in_ocr(query, region=region, exact=exact)
     return hits
 
@@ -710,6 +717,7 @@ def find_text(
     index: int = 0,
     timeout: float = 0.0,
     keep_control: bool = False,
+    control_types: set[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     """查找屏幕或指定区域内的文字并返回最佳匹配中心点。
 
@@ -725,11 +733,15 @@ def find_text(
         escape_guard.check()
         if keep_control and m != "ocr":
             # Internal click_text only. Never serialize UIA references.
-            hits = _iter_uia_matches(query, hwnd=hwnd, region=region, exact=exact)
-            if not hits and m == "auto":
+            hits = _iter_uia_matches(
+                query, hwnd=hwnd, region=region, exact=exact, control_types=control_types
+            )
+            if not hits and m == "auto" and not control_types:
                 hits = _find_in_ocr(query, region=region, exact=exact)
         else:
-            hits = find_all_text(query, hwnd=hwnd, region=region, mode=m, exact=exact)
+            hits = find_all_text(
+                query, hwnd=hwnd, region=region, mode=m, exact=exact, control_types=control_types
+            )
         if hits:
             if not (-len(hits) <= index < len(hits)):
                 return None
