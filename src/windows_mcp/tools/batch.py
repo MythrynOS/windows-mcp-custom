@@ -2096,8 +2096,8 @@ def _run_step(
                 except Exception:
                     pass
                 _sleep_interruptible(0.12)
-            # 若窗口刚亮出仅有标题栏 3~5 个系统按钮（如 Win11 设置闪屏壳），短等其正文控件就绪
-            ready_deadline = time.monotonic() + 1.2
+            # 若窗口刚亮出仅有标题栏 3~5 个系统按钮（如 Win11 设置闪屏壳），短等其正文控件就绪（普通软件立即通过）
+            ready_deadline = time.monotonic() + 3.0
             while time.monotonic() < ready_deadline:
                 escape_guard.check()
                 try:
