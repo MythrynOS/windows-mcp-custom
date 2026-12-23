@@ -62,3 +62,58 @@ def cursor() -> dict:
         return {"x": x, "y": y}
     except ValueError:
         return {"raw": out}
+
+
+def find_window(match: str) -> dict | None:
+    """跨全部工作区按 class/title 子串找窗口（大小写不敏感）。"""
+    m = (match or "").lower()
+    if not m:
+        return None
+    try:
+        data = json.loads(_hyprctl(["clients", "-j"]))
+    except (RuntimeError, json.JSONDecodeError):
+        return None
+    for c in data:
+        if not c.get("mapped") or c.get("hidden"):
+            continue
+        if m in (c.get("class") or "").lower() or m in (c.get("title") or "").lower():
+            return c
+    return None
+
+
+def ensure_window(match: str) -> dict:
+    """把目标窗口切到前台（切工作区+聚焦），使 grim/OCR/视觉可见。
+
+    对齐上游 ensure_window：视觉工具的「目标在别的工作区」盲区由这一步消除。
+    """
+    import time
+
+    c = find_window(match)
+    if not c:
+        return {"ok": False, "error": f"全部工作区均无匹配窗口: {match!r}"}
+    ws = c.get("workspace")
+    wsid = ws.get("id") if isinstance(ws, dict) else ws
+    addr = c.get("address")
+    # Hyprland 0.56：dispatch 裸参数会被当 Lua 解析报 ')' expected，
+    # 必须用 hl.dsp.focus({ window = ... })——聚焦跨工作区窗口会一并切过去
+    _hyprctl(["dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'])
+    time.sleep(0.25)
+    try:
+        cur = json.loads(_hyprctl(["activewindow", "-j"]))
+        ok = cur.get("address") == addr
+    except Exception:
+        ok = False
+    return {
+        "ok": ok,
+        "class": c.get("class"),
+        "title": (c.get("title") or "")[:50],
+        "ws": wsid,
+        "at": c.get("at"),
+        "size": c.get("size"),
+    }
+
+
+def visible_hint() -> str:
+    """当前工作区可见窗口清单（供 found=false 时给调用方纠偏）。"""
+    s = state(max_windows=15)
+    return "; ".join(f"{w['class']}(ws{w.get('ws')})" for w in s.get("windows", [])) or "当前工作区无可见窗口"

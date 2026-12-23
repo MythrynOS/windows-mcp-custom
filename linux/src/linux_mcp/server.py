@@ -42,11 +42,24 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
 
 
 @mcp.tool
-def click_text(text: str, min_score: float = 0.55) -> dict:
-    """OCR 在屏幕上定位一段文字并点击其中心。返回命中详情与坐标。"""
+def ensure_window(match: str) -> dict:
+    """把目标窗口切到前台（跨工作区按 class/title 子串查找）。
+    grim/OCR/视觉只能看到当前工作区——操作别处窗口前先调这个。"""
+    return dstate.ensure_window(match)
+
+
+@mcp.tool
+def click_text(text: str, min_score: float = 0.55, window: str | None = None) -> dict:
+    """OCR 在屏幕上定位一段文字并点击其中心。返回命中详情与坐标。
+    window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。"""
+    if window is not None:
+        ens = dstate.ensure_window(window)
+        if not ens.get("ok"):
+            return {"ok": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
     hit = ocr.find_text(text, min_score=min_score)
     if not hit:
-        return {"ok": False, "error": f"屏幕上未找到文字: {text!r}", "screen_text": ocr.read_text()[:800]}
+        return {"ok": False, "error": f"屏幕上未找到文字: {text!r}",
+                "screen_text": ocr.read_text()[:800], "hint": dstate.visible_hint()}
     input.click(hit.x, hit.y)
     return {"ok": True, "hit": {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}}
 
@@ -65,8 +78,13 @@ def wait_text(text: str, timeout: float = 10) -> dict:
 
 
 @mcp.tool
-def read_ocr(region: str | None = None) -> dict:
-    """读屏幕文字（可指定区域 'x,y,w,h'）。返回行级文字与坐标。"""
+def read_ocr(region: str | None = None, window: str | None = None) -> dict:
+    """读屏幕文字（可指定区域 'x,y,w,h'）。返回行级文字与坐标。
+    window=窗口class/title子串：先切到该窗口所在工作区并聚焦。"""
+    if window is not None:
+        ens = dstate.ensure_window(window)
+        if not ens.get("ok"):
+            return {"ok": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
     return {"ok": True, "lines": ocr.ocr_lines(region=region)[:40]}
 
 
@@ -93,14 +111,19 @@ def window_state(diff: bool = True) -> dict:
 
 @mcp.tool
 def visual_click(target: str, region: list[int] | None = None, do_click: bool = True,
-                 verify: bool = True) -> dict:
+                 verify: bool = True, window: str | None = None) -> dict:
     """快视觉小脑：用免费识图模型在屏幕上定位自绘/无 a11y 的目标并点击其中心。
     target 用自然语言描述（如「左下角的蓝色发送按钮」）。
-    verify=True 默认双帧一致性校验：两帧独立定位相距 ≤25px 才点击，不一致拒绝点击。"""
+    verify=True 默认双帧一致性校验：两帧独立定位相距 ≤25px 才点击，不一致拒绝点击。
+    window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。"""
+    if window is not None:
+        ens = dstate.ensure_window(window)
+        if not ens.get("ok"):
+            return {"ok": False, "found": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
     hit = (vision.locate_target_verified(target, region=region) if verify
            else vision.locate_target(target, region=region))
     if not hit.get("found"):
-        return {"ok": False, **hit}
+        return {"ok": False, "hint": dstate.visible_hint(), **hit}
     if do_click:
         input.click(hit["x"], hit["y"])
         hit["clicked"] = True
@@ -108,11 +131,17 @@ def visual_click(target: str, region: list[int] | None = None, do_click: bool = 
 
 
 @mcp.tool
-def visual_drag(from_target: str, to_target: str, region: list[int] | None = None) -> dict:
-    """快视觉小脑：单次截屏同时定位拖拽起点与终点并执行拖拽。"""
+def visual_drag(from_target: str, to_target: str, region: list[int] | None = None,
+                window: str | None = None) -> dict:
+    """快视觉小脑：单次截屏同时定位拖拽起点与终点并执行拖拽。
+    window=窗口class/title子串：先切到该窗口所在工作区并聚焦。"""
+    if window is not None:
+        ens = dstate.ensure_window(window)
+        if not ens.get("ok"):
+            return {"ok": False, "found": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
     pair = vision.locate_pair(from_target, to_target, region=region)
     if not pair.get("found"):
-        return {"ok": False, **pair}
+        return {"ok": False, "hint": dstate.visible_hint(), **pair}
     fx, fy = pair["from_loc"]
     tx, ty = pair["to_loc"]
     input.move(fx, fy)
@@ -139,8 +168,14 @@ def _press_and_drag(fx: int, fy: int, tx: int, ty: int) -> None:
 
 
 @mcp.tool
-def visual_check(question: str, region: list[int] | None = None) -> dict:
-    """快视觉小脑：视觉验收/状态核对，返回 pass/fail 与画面事实描述。"""
+def visual_check(question: str, region: list[int] | None = None,
+                 window: str | None = None) -> dict:
+    """快视觉小脑：视觉验收/状态核对，返回 pass/fail 与画面事实描述。
+    window=窗口class/title子串：先切到该窗口所在工作区并聚焦。"""
+    if window is not None:
+        ens = dstate.ensure_window(window)
+        if not ens.get("ok"):
+            return {"pass": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
     return vision.check_visual(question, region=region)
 
 

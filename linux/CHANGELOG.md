@@ -106,6 +106,23 @@
   无 Esc 时 batch 不受影响
 - window_state 真机补验 PASS：首调 full 11 窗口，二调 diff added/removed/changed 全 0（静止桌面）
 
+### linux-v1.4.1 补丁（2026-12-24 01:07）—— 跨工作区盲区修复
+
+**Bug（真实使用发现）**：grim/OCR/视觉只能看到当前工作区——目标窗口在别的工作区时，
+read_ocr/visual_click/click_text 必然 found=false，且调用方得不到任何提示。
+
+**修复**（对齐上游 ensure_window 思想）：
+- 新增 `ensure_window(match)` 工具：跨全部工作区按 class/title 子串找窗 →
+  `hl.dsp.focus({ window = "address:..." })` 切工作区+聚焦（0.56 dispatch 裸参数
+  会被当 Lua 解析报 ')' expected，且 address 必须带 `address:` 前缀，两个坑已修）
+- `read_ocr / click_text / visual_click / visual_drag / visual_check` 全部新增
+  `window=` 参数：先切窗聚焦再截图定位
+- `batch` 新增 `ensure_window` 动作，visual_click 动作支持 `window` 字段
+- found=false 时回传体附 `hint`（当前可见窗口清单），调用方拿它纠偏描述
+
+**真机验证**：11 窗口散布 7 个工作区——read_ocr(window=QQ) 跨工作区取回 40 行；
+ensure_window 切回 DSH 桌面 ws8 True；未命中目标 hint 正常回传。
+
 ---
 
 ### 历史里程碑（内部代号，对应本仓提交）

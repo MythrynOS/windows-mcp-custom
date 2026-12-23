@@ -40,8 +40,15 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                         raise LookupError(f"屏幕上未找到文字: {act['text']!r}")
                     input.click(hit.x, hit.y)
                     step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}
+                elif op == "ensure_window":
+                    ens = dstate.ensure_window(act["match"])
+                    if not ens.get("ok"):
+                        raise LookupError(f"{ens.get('error')}（可见: {dstate.visible_hint()}）")
+                    step["window"] = ens
                 elif op == "visual_click":
                     from . import vision
+                    if act.get("window"):
+                        dstate.ensure_window(act["window"])
                     hit = (vision.locate_target_verified(act["target"], region=act.get("region"))
                            if act.get("verify", True)
                            else vision.locate_target(act["target"], region=act.get("region")))
