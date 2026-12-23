@@ -1,0 +1,79 @@
+# Linux-MCP Custom · 变更记录（linux/ 目录）
+
+> 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
+> 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
+
+## linux-v1.4.1 · 2026-12-23（与 Windows 1.4.1 同功能代际）
+
+### 新增
+
+- **快视觉小脑移植**（对齐上游 1.4.1 的 `vision_cerebellum.py`）：
+  `visual_click` / `visual_drag` / `visual_check` / `vision_status` 四工具 + `batch` 内
+  `visual_click` / `visual_drag` 动作。逐字保留上游韧性细节：`found=false` 防误点约束、
+  JSON 三级容错解析（代码块剥离 → 尾逗号/缺引号修复 → 正则兜底）、429/502 热备切换
+  （魔搭 Qwen 主模型 + fallback_models）、`enable_thinking` 参数引发 400 时自动剥离重试、
+  启动时自动向 MCP 全局 instructions 注入视觉优先策略。未配置 vision.toml 时
+  visual_* 返回配置指引，其余工具零改动（与上游同策略）。
+- 配置：`~/.config/linux-mcp/vision.toml`（兼容上游 `~/.windows-mcp/vision.toml` 路径），
+  或环境变量 `LINUX_MCP_VISION_BASE_URL / API_KEY / MODEL / FALLBACK_MODELS / TIMEOUT`。
+- **Batch-First 六工具面**（1.4.1 前置，2026-12-23 当日完成）：
+  `batch`（批量动作 click/click_text/move/type/key/scroll/wait_text/sleep/state + 增量状态回传）、
+  `click_text`、`wait_text`、`read_ocr`、`desktop_state`、`screenshot`。
+- **物理输入层**：ydotool 封装，坐标缩放服务端处理（`LINUX_MCP_INPUT_SCALE`，默认 0.5
+  适配 2x 缩放屏——AGENTS.md 硬事实参数化，不再每次重试）。
+- **截图层**：grim（Wayland 原生），自动探测 `WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`
+  （后述修复），缓存目录自动只留最近 12 张。
+- **OCR 层**：tesseract chi_sim+eng（tessdata_fast 数据随仓库携带），词级行聚合、
+  模糊匹配定位（difflib）。
+- **DSH 注册**：cordis.patch.yml `mcp-linux-desktop`（stdio）热生效，10 工具面即时可用。
+
+### 真机实测（2026-12-23 深夜）
+
+| 项 | 结果 |
+| --- | --- |
+| 整屏 OCR（截图+识别+行聚合） | 129 行中文 / ~1.5s |
+| 文字定位回查 | score=1.0 |
+| **真实点击闭环**（自建测试窗口：OCR 找标记文字→真点击→焦点验证） | **PASS**：焦点由 ChatGPT 窗口转移到测试窗口；命中 0.75；click_text 端到端 ~2.0s（含 MCP 服务冷启动，常驻时更低） |
+| mousemove 往返 | 精确落点，±1px（0.5 缩放取整误差） |
+| 视觉小脑 mock 端点全链路 | PASS：实拍→压缩→请求→容错解析→(500,500)→(960,540) 坐标精确 |
+
+### 修复的 bug（全部真机踩出来的，已固化进代码注释）
+
+1. **tesseract 语言加载失败时退出码仍为 0**（错误只进 stderr）→ 必须查 stderr，
+   不能只看 rc；否则 OCR 静默返回空。
+2. **本机老版 tesseract 不支持 `--tessdata-dir` CLI 参数**（被当 config 文件名报
+   read_params_file 错）→ 只用 `TESSDATA_PREFIX` 环境变量。
+3. **outputbase=stdout 时 `tsv` 配置加载失败**（`Can't open tsv`）→ 写临时文件再读。
+4. **`TESSDATA_PREFIX` 换目录后 `configs/` 也要一并合并**，否则 tsv 配置找不到。
+5. **psm 11 稀疏模式不保证输出行级记录**（初版按 level=4 解析恒得 0 行）→ 改解析
+   词级（level=5）自行按行聚合。
+6. **DSH 子进程继承不到 Wayland 会话环境**（grim 报 `XDG_RUNTIME_DIR is invalid`）→
+   screen.py 自动探测 `$XDG_RUNTIME_DIR/hypr/*/` 含 `.socket.sock` 的实例签名与
+   `wayland-*.sock`，不依赖宿主进程传环境。
+7. **测试脚本 `pkill -f` 自杀坑**（两次咬到自己）→ 清理一律 `[b]racket` 写法。
+
+### 已知行为与使用须知
+
+- OCR/screenshot 只见**当前工作区**：目标窗口在别的工作区时找不到（实测复现）。
+  先 `desktop_state` 或 `hyprctl dispatch workspace` 切过去再操作。
+- 点击目标 y 坐标超出屏幕时被合成器钳制到底边（实测 y=1074+30 → 1079）。
+- ydotool 绝对坐标 = 逻辑坐标 × 0.5，奇数坐标有 ±1px 取整误差。
+
+### 未完成（诚实清单）
+
+- **真实识图模型调用未验证**：视觉链路机制全通（mock 实测），但 ModelScope 免费
+  token 需用户填入 vision.toml 后才能验证真实识别精度与延迟——这是与上游效果
+  对齐的最后一块。
+- `type` / `key` 大段输入未做真实任务验证（与 click 同一 uinput 链路）。
+- Esc 急停 watchdog 未实现（上游 1.3.x 有）。
+
+---
+
+### 历史里程碑（内部代号，对应本仓提交）
+
+| 提交 | 内容 |
+| --- | --- |
+| e347cb7 | 初版移植：六工具面 + OCR 129 行自测 5/5（当时内部叫 0.1.0） |
+| f71e5fa | 物理输入真机验证 + DSH 注册热生效（内部 0.2.0） |
+| f3217ff | 快视觉小脑移植 + mock 链路 PASS（内部 0.3.0） |
+| 本次 | 版本号与主仓库对齐为 1.4.1，真实点击闭环 PASS，撤独立版本线 |
