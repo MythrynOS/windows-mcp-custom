@@ -4,10 +4,11 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
-### 1.3.1 更新
+### 1.4.0 更新
 
-- **修复实体 `Esc` 急停后永久锁死 Bug**：此前触发一次实体 `Esc` 后，即便用户亲自打字发出新指令并过空闲冷却，也会持续报错 `ESC_ABORT` 直到重启 MCP；现只要用户本人进行物理点击/回车发送新指令并松手就绪，下一次调用即自动优雅解锁（急停后若用户未操作，AI 任何重试仍被严格拦截）。
-- **延续 1.3.0 全部核心升级**：精简 6 工具 Batch-First 入口、`Batch` 默认 `return_state="auto"` 睁眼状态与 `Fg` 窗口名、按类型裁剪 UIA 加速、预览图每 `100px` 屏幕坐标标尺（终审保持纯净无标尺原图）、按需纯文本 `read_ocr`、`180ms` 稳态步间及全面弱模型自然别名兼容。
+- **新增可插拔「免费快视觉小脑」（可选，零侵入）**：内置 [Setup-Vision.cmd](Setup-Vision.cmd) 10 秒向导与本机共享私密配置（`%USERPROFILE%\.windows-mcp\vision.toml`，绝不入库）。开启后 `Batch` 自动透出 `[Vision=ON]`，支持零落盘 `visual_click` / `visual_drag` / `visual_check`（默认适配免费魔搭 ModelScope `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备，也兼容智谱、百炼、本地 Ollama 及任意 OpenAI 兼容视觉接口）。**不仅能大幅减少截图读图等待，更重要的是显著提升自绘控件、色盘、极小图标与视觉验收的完成质量**；对无视觉或视觉较弱的 AI 模型提升尤为明显。不配置时自动保持默认纯本地模式，零额外开销。
+- **底层提速与消除高频误拦截**：常规步间优化至 `120ms`、`auto` 扫描压缩至 `0.25s`；修复开启 pipeline 时同窗口切页改标题误报 `[FOCUS_CHANGED]`；修复 `select_cell(sheet=...)` 跨表跳转漏表名、表格单元格 `paste(clear=true)` 误全选整表、自绘黑窗/终端静态只读值触发 `[PASTE_MISMATCH]`、资源管理器文件行双击被拦截，以及多个完全同名窗口 `[WINDOW_AMBIGUOUS]` 死锁（优先锁定当前前台窗口）。
+- **延续 1.3.x 稳定底座**：精简 6 工具 Batch-First 入口、实体 `Esc` 急停与自动解锁、`read_ocr` 纯文本读屏、预览图 `100px` 屏幕坐标标尺及弱模型自然别名兼容。
 
 安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。按实体 Esc 可随时停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
 
@@ -45,13 +46,17 @@ Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](
 
 导出目录需为新目录。已安装依赖时可追加 `-SkipInstall`。只支持 HTTP/SSE 的客户端不能直接使用这些本机配置。更多选项见[客户端说明](custom/README.md)。
 
-## 可选加速：免费快视觉小脑（10 秒配置）
+## 可选增强：免费快视觉小脑（10 秒配置）
 
-不配置此项也可完整使用全部桌面自动化能力。如果你希望在自绘界面（如 eNSP、画图、复杂面板）中实现 **1–2 秒零落盘视觉点击、拖拽与验收**（大幅减少截图回传等待），可在安装后双击根目录的 **`Setup-Vision.cmd`**（或运行 `.\custom\setup-vision.ps1`）：
+不配置此项也可完整使用全部桌面自动化能力，并照常享受 1.4.0 全部底层提速与稳定性修复。
 
-1. 选择预设（推荐 `[1]` 魔搭 ModelScope，国内直连提供每日免费额度，默认 `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备；也支持智谱 `glm-4v-flash`、阿里云百炼、本地 Ollama 或任意 OpenAI 兼容视觉接口）。
-2. 粘贴访问令牌（魔搭获取页：[访问令牌](https://www.modelscope.cn/my/myaccesstoken)），脚本会自动保存到本机私密目录 `%USERPROFILE%\.windows-mcp\vision.toml` 并现场测通。
-3. **一次配置，所有 AI 客户端（Antigravity / Codex / Cursor / Claude / DSH）自动共享**，绝不写入仓库或导出配置片段。随时可再次运行 `Setup-Vision.cmd` 切换模型或关闭。
+在自绘界面（如 eNSP、画图、调色板、复杂工具栏）和排版核验场景下，开启快视觉小脑**不仅能用 1–2 秒零落盘识别替代沉重的截图回传轮次，更重要的是大幅提升任务完成质量与点击准确率**——对**纯文本、无视觉或视觉较弱的 AI 模型**效果尤为显著（对于本身读图极快、原生识图已很强的宿主客户端，可按需开启或保持默认纯本地模式）。
+
+安装完成后，双击根目录的 **`Setup-Vision.cmd`**（或运行 `.\custom\setup-vision.ps1`）：
+
+1. 选择预设（推荐 `[1]` 魔搭 ModelScope，0 元每日免费额度、国内直连，默认 `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备；也支持智谱免费 `glm-4v-flash`、阿里云百炼、本地 Ollama 或任意 OpenAI 兼容视觉接口）。
+2. 粘贴访问令牌（魔搭获取页：[访问令牌](https://www.modelscope.cn/my/myaccesstoken)，需完成邮箱验证并绑定阿里云账号），脚本会自动保存到本机私密目录 `%USERPROFILE%\.windows-mcp\vision.toml` 并现场测通。
+3. **一次配置，本机所有 AI 客户端（Antigravity / Codex / Cursor / Claude / DSH）自动共享**，绝不写入仓库或导出配置片段。重载 MCP 后返回自动带上 `[Vision=ON]`；随时可再次运行 `Setup-Vision.cmd` 切换模型或选 `0` 关闭。
 
 ## 第一次连接
 
@@ -76,8 +81,8 @@ Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](
 
 ## English
 
-[Download the latest Windows-MCP Custom ZIP](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip). This independent edition by **MythrynOS** builds on **Jeomon George’s [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)** under the [MIT license](LICENSE.md). It adds window-scoped state, batched desktop actions, local OCR and configuration export.
+[Download the latest Windows-MCP Custom ZIP](https://github.com/MythrynOS/windows-mcp-custom/releases/latest/download/Windows-MCP-Custom.zip). This independent edition by **MythrynOS** builds on **Jeomon George’s [Windows-MCP](https://github.com/CursorTouch/Windows-MCP)** under the [MIT license](LICENSE.md). It adds window-scoped state, batched desktop actions, local OCR, optional pluggable fast vision (`visual_click` / `visual_drag` / `visual_check` via `Setup-Vision.cmd`), and configuration export.
 
-Extract the archive to a stable path on Windows. Install uv and PowerShell 7, run `Install.cmd`, then merge the matching snippet from the generated folder into your local stdio client. Check that `tools/list` includes `WindowState` and `Batch`. Only connect trusted clients. Desktop input has real effects and screenshots may be sent to your model. Starting with 1.0.1, generated profiles request administrator access through gsudo when connecting. Setup downloads and verifies gsudo 2.6.1 if needed. Approve Windows prompts yourself. Use `Install.cmd --standard` to inherit client permissions instead. Regenerate and merge the entry to update older installations.
+Extract the archive to a stable path on Windows. Install uv and PowerShell 7, run `Install.cmd`, then merge the matching snippet from the generated folder into your local stdio client. Optionally run `Setup-Vision.cmd` to configure a free OpenAI-compatible vision model (stored locally in `%USERPROFILE%\.windows-mcp\vision.toml`, shared across clients, never committed) for higher click accuracy and faster visual checks on custom-drawn UIs—especially helpful for text-only or weaker-vision models. Check that `tools/list` includes `WindowState` and `Batch`. Only connect trusted clients. Desktop input has real effects and screenshots may be sent to your model. Starting with 1.0.1, generated profiles request administrator access through gsudo when connecting. Setup downloads and verifies gsudo 2.6.1 if needed. Approve Windows prompts yourself. Use `Install.cmd --standard` to inherit client permissions instead. Regenerate and merge the entry to update older installations.
 
 Drag is not supported on XAML shell surfaces such as Start menu tiles and pinned taskbar buttons. Check the result before continuing.
