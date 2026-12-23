@@ -9,10 +9,11 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 | --- | --- |
 | UIA a11y 树 / IA2 | AT-SPI（走 agent-desktop）+ Hyprland 窗口状态（hyprctl） |
 | SendInput 物理输入 | **ydotool**（uinput；坐标缩放服务端处理，默认 ÷2 适配 2x 缩放屏） |
-| dxcam 截屏 | **grim**（Wayland 原生） |
-| Windows 系统 OCR | **tesseract**（chi_sim+eng，TSV 行级定位，模糊匹配） |
+| dxcam 截屏 | **grim**（Wayland 原生，自动探测 Wayland 会话环境） |
+| Windows 系统 OCR | **tesseract**（chi_sim+eng，TSV 词级行聚合，模糊匹配） |
 | Batch 工具面 | 同构：一次调用串多动作 + 增量状态回传（`batch.py`） |
-| Esc 急停 | `batch` 支持 `key: esc`；后续加 watchdog |
+| **快视觉小脑 1.4.x** | **同构移植（`vision.py`）**：visual_click / visual_drag / visual_check |
+| Esc 急停 | `batch` 支持 `key: esc`；watchdog 规划中 |
 
 ## 环境要求
 
@@ -80,9 +81,30 @@ uv run linux-desktop-mcp     # stdio transport
 
 - [x] 0.1.0：只读链路真机自测通过（grim / OCR / 定位 / Hyprland 状态 / socket 探测）
 - [x] 0.2.0：物理输入真机验证通过（mousemove 精确落点与往返 ±1px）；grim 自动探测 Wayland 会话环境（WAYLAND_DISPLAY / XDG_RUNTIME_DIR），不依赖宿主进程环境；已注册进 DSH（mcp-client 热生效）
+- [x] 0.3.0：快视觉小脑移植（visual_click / visual_drag / visual_check / vision_status，对齐上游 1.4.1）；mock 端点全链路 PASS（grim 实拍→压缩→请求→三级容错解析→坐标换算 (500,500)→(960,540) 分毫不差）
+- [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
 - [ ] click/type/key 真实任务验证（与 move 同链路，待首个真实操作闭环）
-- [ ] 视觉小脑移植（visual_click，OpenAI 兼容接口，对齐上游 1.4.x）
 - [ ] Esc 急停 watchdog
+
+## 快视觉小脑（可选，零侵入）
+
+上游 1.4.x 同构移植：自绘界面（图标、色盘、画布、小型按钮）交给免费识图模型定位与验收，
+标准控件继续走 OCR/a11y。**未配置时 visual_* 工具返回配置指引，其余工具零改动。**
+
+配置 `~/.config/linux-mcp/vision.toml`：
+
+~~~toml
+[vision]
+base_url = "https://api-inference.modelscope.cn/v1/"   # 任意 OpenAI 兼容地址
+api_key = "ms-xxxx"                                    # 魔搭免费 token
+model = "Qwen/Qwen3.8-Flash-Next"                      # 主模型
+fallback_models = ["Qwen/Qwen4-35B-A3B"]               # 可选热备（429 自动切换）
+~~~
+
+或环境变量 `LINUX_MCP_VISION_BASE_URL / API_KEY / MODEL / FALLBACK_MODELS / TIMEOUT`。
+上游韧性细节全部保留：`found=false` 防误点约束、JSON 三级容错解析（代码块 / 尾逗号 /
+无引号键名 / 正则兜底）、429/502 热备切换、`enable_thinking` 400 自动剥离、启动时自动
+向全局 instructions 注入视觉优先策略。验证连通：调 `vision_status`（发 64x64 测试图）。
 
 ## Credits
 

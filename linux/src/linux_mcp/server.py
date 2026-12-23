@@ -7,7 +7,7 @@
 from fastmcp import FastMCP
 
 from . import batch as batch_mod
-from . import dstate, input, ocr
+from . import dstate, input, ocr, vision
 from .screen import shoot
 
 mcp = FastMCP(
@@ -19,6 +19,9 @@ mcp = FastMCP(
         "或先 read_ocr 看屏幕文字再行动。"
     ),
 )
+
+# 已配置快视觉小脑时注入视觉优先策略（对齐上游 1.4.1 describe()）
+vision.apply_vision_instructions(mcp)
 
 
 @mcp.tool
@@ -70,6 +73,70 @@ def desktop_state(max_windows: int = 12) -> dict:
 def screenshot(region: str | None = None) -> dict:
     """截屏（全屏或区域），返回文件路径。供调用方 read_image 查看后自行清理。"""
     return {"ok": True, "path": shoot(region)}
+
+
+@mcp.tool
+def visual_click(target: str, region: list[int] | None = None, do_click: bool = True) -> dict:
+    """快视觉小脑：用免费识图模型在屏幕上定位自绘/无 a11y 的目标并点击其中心。
+    target 用自然语言描述（如「左下角的蓝色发送按钮」）。未配置时返回配置指引。"""
+    hit = vision.locate_target(target, region=region)
+    if not hit.get("found"):
+        return {"ok": False, **hit}
+    if do_click:
+        input.click(hit["x"], hit["y"])
+        hit["clicked"] = True
+    return {"ok": True, **hit}
+
+
+@mcp.tool
+def visual_drag(from_target: str, to_target: str, region: list[int] | None = None) -> dict:
+    """快视觉小脑：单次截屏同时定位拖拽起点与终点并执行拖拽。"""
+    pair = vision.locate_pair(from_target, to_target, region=region)
+    if not pair.get("found"):
+        return {"ok": False, **pair}
+    fx, fy = pair["from_loc"]
+    tx, ty = pair["to_loc"]
+    input.move(fx, fy)
+    _press_and_drag(fx, fy, tx, ty)
+    return {"ok": True, "from": [fx, fy], "to": [tx, ty], "note": pair.get("note", ""), "elapsed": pair.get("elapsed")}
+
+
+def _press_and_drag(fx: int, fy: int, tx: int, ty: int) -> None:
+    """真实拖拽链：按下→分步移动→抬起（对齐上游补发 MOVE 事件的修复思路）。"""
+    import subprocess
+    from .config import YDOTOOL_SOCKET, INPUT_SCALE
+    import os as _os
+    env = dict(_os.environ, YDOTOOL_SOCKET=YDOTOOL_SOCKET)
+    def _yd(args):
+        subprocess.run(["ydotool", *args], capture_output=True, timeout=8, env=env, check=True)
+    _yd(["mousemove", "--absolute", "-a", "-x", str(round(fx * INPUT_SCALE)), "-y", str(round(fy * INPUT_SCALE))])
+    _yd(["click", "0xC0"])  # 按住不放：down
+    steps = 8
+    for i in range(1, steps + 1):
+        mx = fx + (tx - fx) * i // steps
+        my = fy + (ty - fy) * i // steps
+        _yd(["mousemove", "--absolute", "-a", "-x", str(round(mx * INPUT_SCALE)), "-y", str(round(my * INPUT_SCALE))])
+    _yd(["click", "0x80"])  # up
+
+
+@mcp.tool
+def visual_check(question: str, region: list[int] | None = None) -> dict:
+    """快视觉小脑：视觉验收/状态核对，返回 pass/fail 与画面事实描述。"""
+    return vision.check_visual(question, region=region)
+
+
+@mcp.tool
+def vision_status() -> dict:
+    """查看快视觉小脑配置状态；已配置时发送 64x64 测试图验证连通性。"""
+    cfg = vision.get_config()
+    if cfg is None:
+        return {"configured": False,
+                "hint": "在 ~/.config/linux-mcp/vision.toml 写 [vision] base_url/api_key/model（免费推荐魔搭 ModelScope Qwen/Qwen3.8-Flash-Next），或设 LINUX_MCP_VISION_* 环境变量"}
+    try:
+        t = vision.test_connection()
+        return {"configured": True, "model": cfg["model"], **t}
+    except Exception as exc:  # noqa: BLE001
+        return {"configured": True, "model": cfg["model"], "ok": False, "error": str(exc)[:200]}
 
 
 def main() -> None:

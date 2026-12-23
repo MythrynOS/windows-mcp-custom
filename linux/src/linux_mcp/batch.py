@@ -29,6 +29,24 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                     raise LookupError(f"屏幕上未找到文字: {act['text']!r}")
                 input.click(hit.x, hit.y)
                 step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}
+            elif op == "visual_click":
+                from . import vision
+                hit = vision.locate_target(act["target"], region=act.get("region"))
+                if not hit.get("found"):
+                    raise LookupError(f"视觉小脑未找到目标: {act['target']!r} ({hit.get('note', '')})")
+                input.click(hit["x"], hit["y"])
+                step["hit"] = {"x": hit["x"], "y": hit["y"], "note": hit.get("note", "")}
+            elif op == "visual_drag":
+                from . import vision
+                pair = vision.locate_pair(act["from"], act["to"], region=act.get("region"))
+                if not pair.get("found"):
+                    raise LookupError(f"视觉小脑未找到拖拽目标: {act['from']!r}→{act['to']!r}")
+                fx, fy = pair["from_loc"]
+                tx, ty = pair["to_loc"]
+                from .server import _press_and_drag
+                input.move(fx, fy)
+                _press_and_drag(fx, fy, tx, ty)
+                step["hit"] = {"from": [fx, fy], "to": [tx, ty]}
             elif op == "move":
                 input.move(act["x"], act["y"])
             elif op == "type":
