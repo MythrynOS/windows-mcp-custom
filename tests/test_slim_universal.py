@@ -1140,6 +1140,9 @@ def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch, tmp_path):
     assert vc._to_screen_point(500, 500, bbox, (1000, 500)) == (600, 450)
     assert vc._extract_point_from_dict({"bbox": [200, 200, 400, 600]}, bbox, (1000, 500)) == (400, 400)
     assert vc._to_screen_point(1200, 400, (0, 0, 1920, 1080), (1280, 720)) == (1800, 600)
+    # 容错解析：缺引号键名与尾逗号不再崩坏整批
+    assert vc._extract_json('{"found": true, "x": 450, y: 210,}') == {"found": True, "x": 450, "y": 210}
+    assert vc._extract_json('结果: {"pass": true, "answer": "已通过",}')["pass"] is True
 
     # 3. mock OpenAI 兼容端点 + 内存截屏，验证 locate_target / locate_pair / check_visual
     monkeypatch.setenv("WINDOWS_MCP_VISION_BASE_URL", "https://api-inference.modelscope.cn/v1/")

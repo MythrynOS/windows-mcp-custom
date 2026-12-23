@@ -154,7 +154,7 @@ def _capture_for_vision(
 
 
 def _extract_json(text: str) -> dict[str, Any]:
-    """容错提取视觉模型返回文本中的 JSON 对象（兼容 ```json 包裹或前后说明文字）。"""
+    """容错提取视觉模型返回文本中的 JSON 对象（兼容代码块、尾逗号、缺引号键名与正则兜底）。"""
     cleaned = (text or "").strip()
     if not cleaned:
         raise ValueError("视觉小脑返回空内容。")
@@ -167,10 +167,48 @@ def _extract_json(text: str) -> dict[str, Any]:
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             cleaned = cleaned[start : end + 1]
-    obj = json.loads(cleaned)
-    if not isinstance(obj, dict):
-        raise ValueError("视觉小脑未返回 JSON 对象。")
-    return obj
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # 二次轻量修复：去除尾逗号、补全无引号键名（如 {"found": true, "x": 123, y: 456}）
+    repaired = re.sub(r",\s*([}\]])", r"\1", cleaned)
+    repaired = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', repaired)
+    try:
+        obj = json.loads(repaired)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # 三次正则兜底提取关键字段，避免轻微标点笔误中断整批
+    fallback: dict[str, Any] = {}
+    m_found = re.search(r'"?found"?\s*:\s*(true|false)', cleaned, re.I)
+    if m_found:
+        fallback["found"] = m_found.group(1).lower() == "true"
+    m_pass = re.search(r'"?pass"?\s*:\s*(true|false)', cleaned, re.I)
+    if m_pass:
+        fallback["pass"] = m_pass.group(1).lower() == "true"
+    mx = re.search(r'"?x"?\s*:\s*(-?\d+(?:\.\d+)?)', cleaned)
+    my = re.search(r'"?y"?\s*:\s*(-?\d+(?:\.\d+)?)', cleaned)
+    if mx and my:
+        fallback["x"] = float(mx.group(1))
+        fallback["y"] = float(my.group(1))
+    m_from = re.search(r'"?(?:from|start)"?\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]', cleaned)
+    m_to = re.search(r'"?(?:to|end)"?\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]', cleaned)
+    if m_from and m_to:
+        fallback["from"] = [float(m_from.group(1)), float(m_from.group(2))]
+        fallback["to"] = [float(m_to.group(1)), float(m_to.group(2))]
+    m_ans = re.search(r'"?(?:answer|note|reason)"?\s*:\s*"([^"]*)"', cleaned)
+    if m_ans:
+        fallback["answer"] = m_ans.group(1)
+        fallback["note"] = m_ans.group(1)
+    if fallback:
+        return fallback
+    raise ValueError(f"视觉小脑返回内容无法解析为 JSON: {cleaned[:120]}")
 
 
 def _to_screen_point(
