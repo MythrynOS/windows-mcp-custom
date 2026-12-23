@@ -86,7 +86,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_BATCH_STEPS = 100
 _MAX_NESTED_STEPS = 30
-_MAX_TOTAL_OPS = 120
+_MAX_TOTAL_OPS = 200
 _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
 _DEFAULT_WAIT_AFTER = 0.10
@@ -1591,10 +1591,11 @@ def _paste_text(
     # An Enter can commit a rename or submit a form even without Ctrl+A.
     # Preserve the existing selection, but verify the actual edit before Enter.
     require_field = clear_all or press_enter
-    field = desktop._focused_control() if require_field else None
-    track_field = field is not None and desktop._is_text_field(field)
-    is_password = bool(field is not None and desktop._is_password(field))
     want_verify = _as_bool(step.get("verify", True), "verify")
+    field = desktop._focused_control() if require_field else None
+    is_password = bool(field is not None and desktop._is_password(field))
+    # 当显式 verify=false 且非密码框、非受限编辑框时，跳过瞬态焦点绑定（兼容标签重命名/自绘黑框等无持久 UIA 焦点的输入态）
+    track_field = field is not None and desktop._is_text_field(field) and (want_verify or is_password or expected_field is not None)
     verify = track_field and not is_password and (want_verify or expected_field is not None)
     if expected_field is not None and (not verify or not uia.ControlsAreSame(expected_field, field)):
         raise _BatchYield("[RECHECK_TARGET] 输入焦点不在已核对的编辑框，未粘贴。")
@@ -2888,7 +2889,7 @@ def _run_step(
                     raise _BatchYield("[RECHECK_TARGET] 只读期间发生交互。")
             else:
                 _check_selection(owner)
-            if not _same_app(fg, _foreground_root()):
+            if not _same_app(fg, _foreground_root_stable()):
                 raise _BatchYield("[FOCUS_CHANGED] 前台已切至其他程序。")
 
         def mark_cell(node):
@@ -3004,7 +3005,7 @@ def _run_step(
                 escape_guard.check()
                 owner.checkpoint_current()
                 _check_selection(owner)
-                if not _same_app(fg, _foreground_root()):
+                if not _same_app(fg, _foreground_root_stable()):
                     raise _BatchYield("[FOCUS_CHANGED] 粘贴前已切至其他程序，未发送。")
                 focus = worksheet(fg)
                 if focus or time.monotonic() >= wait_deadline:
@@ -3170,7 +3171,8 @@ def _apply_coord_ruler(
     sx = w / orig_w
     sy = h / orig_h
     max_span = max(orig_w, orig_h)
-    major = 200 if max_span >= 1100 else (100 if max_span >= 450 else 50)
+    # 主刻度每 100px 标清晰数字（小图 50px），副线每 50px（小图 25px），减少弱模型心算插值点偏
+    major = 100 if max_span >= 450 else 50
     minor = major // 2
 
     base = img.convert("RGBA")
@@ -3179,32 +3181,36 @@ def _apply_coord_ruler(
 
     # 极淡辅助细线（不遮挡界面文字）
     first_x = ((origin_x + minor - 1) // minor) * minor
+    last_label_px = -999
     for gx in range(first_x, origin_x + orig_w, minor):
         px = round((gx - origin_x) * sx)
         if px <= 0 or px >= w:
             continue
         is_major = (gx % major == 0)
-        color = (0, 145, 255, 72) if is_major else (0, 145, 255, 34)
+        color = (0, 145, 255, 70) if is_major else (0, 145, 255, 30)
         draw.line([(px, 0), (px, h)], fill=color, width=1)
-        if is_major and 18 <= px <= w - 34:
+        if is_major and 18 <= px <= w - 34 and (px - last_label_px) >= 34:
             label = str(gx)
             tw = len(label) * 6 + 4
             draw.rectangle([(px - tw // 2, 0), (px + tw // 2, 13)], fill=(15, 23, 42, 195))
             draw.text((px - tw // 2 + 2, 1), label, fill=(255, 255, 255, 240))
+            last_label_px = px
 
     first_y = ((origin_y + minor - 1) // minor) * minor
+    last_label_py = -999
     for gy in range(first_y, origin_y + orig_h, minor):
         py = round((gy - origin_y) * sy)
         if py <= 0 or py >= h:
             continue
         is_major = (gy % major == 0)
-        color = (0, 145, 255, 72) if is_major else (0, 145, 255, 34)
+        color = (0, 145, 255, 70) if is_major else (0, 145, 255, 30)
         draw.line([(0, py), (w, py)], fill=color, width=1)
-        if is_major and 16 <= py <= h - 14:
+        if is_major and 16 <= py <= h - 14 and (py - last_label_py) >= 18:
             label = str(gy)
             tw = len(label) * 6 + 4
             draw.rectangle([(0, py - 6), (tw, py + 7)], fill=(15, 23, 42, 195))
             draw.text((2, py - 5), label, fill=(255, 255, 255, 240))
+            last_label_py = py
 
     return PILImage.alpha_composite(base, overlay).convert("RGB")
 
@@ -3560,7 +3566,14 @@ def register(mcp, *, get_desktop, get_analytics):
                 _fresh_target(owner, ctx_cfg, step)
                 activity.update("prepare", idx, len(parsed_steps))
                 dialog_probe = step["op"] == "prefetch" and step.get("window")
-                if not dialog_probe and step["op"] not in ("switch", "ensure_window", "await_window"):
+                # 系统全局 Win 组合键（如 win+e / win+r）面向桌面外壳，不受刚关闭的旧窗口绑定拦截
+                raw_sc = step.get("shortcut") or step.get("keys")
+                is_win_global_shortcut = (
+                    step["op"] == "shortcut"
+                    and isinstance(raw_sc, str)
+                    and raw_sc.strip().lower().startswith("win+")
+                )
+                if not dialog_probe and not is_win_global_shortcut and step["op"] not in ("switch", "ensure_window", "await_window"):
                     try:
                         err = _step_guard(ctx_cfg, step, idx, owner)
                     except (EscapeAbortedError, ControlBlocked, _BatchYield):

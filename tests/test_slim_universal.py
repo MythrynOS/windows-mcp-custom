@@ -909,6 +909,33 @@ def test_speed_upgrades_pattern_pruning_coord_ruler_and_read_ocr(monkeypatch):
     out_coords = batch._run_step(SimpleNamespace(), owner, {"op": "read_ocr", "with_coords": True}, ctx_cfg=cfg)
     assert "@(220,150)" in out_coords
 
+    # 4. 加固项：ops 上限提至 200，paste(verify=False) 在瞬态失焦标签框不报 FOCUS_CHANGED
+    assert batch._MAX_TOTAL_OPS >= 200
+    monkeypatch.setattr(batch, "_sleep_interruptible", lambda *a, **k: None)
+    monkeypatch.setattr(batch, "_check_selection", Mock())
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 10)
+    monkeypatch.setattr(batch, "_same_app", lambda a, b: a == b == 10)
+    monkeypatch.setattr(batch, "_clipboard_seq", lambda: 9)
+    monkeypatch.setattr(batch.uia, "SetClipboardText", lambda t: True)
+    monkeypatch.setattr(batch.uia, "GetClipboardText", lambda: "销售明细")
+    focus_calls = [0]
+    first_ctrl = object()
+    def flaky_focus():
+        focus_calls[0] += 1
+        return first_ctrl if focus_calls[0] == 1 else None
+    desktop_flaky = SimpleNamespace(
+        shortcut=Mock(), _focused_control=flaky_focus,
+        _is_text_field=lambda f: True, _is_password=lambda f: False,
+        _read_value=lambda f: None,
+    )
+    out_nv = batch._paste_text(
+        desktop_flaky, owner,
+        {"op": "paste", "text": "销售明细", "clear": False, "press_enter": True, "verify": False},
+        0, hwnd=10,
+    )
+    assert "enter" in out_nv
+
+
 
 
 
