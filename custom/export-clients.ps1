@@ -42,8 +42,8 @@ foreach ($name in @('settings.json','settings.local.json')) {
     }
 }
 if ($lang -notmatch '^[A-Za-z0-9_-]+$') { throw 'Invalid language identifier' }
-$tools = @('WindowState','Batch','Snapshot','Screenshot','DisplayInventory','Click',
-    'Type','Move','Scroll','Shortcut','Wait','WaitFor') | Where-Object { $_ -notin $exclude }
+# 默认桌面模式只暴露 6 个核心精锐工具（ControlStatus 由服务自动保留），避免弱模型退化为反复单步 Click/Type/Snapshot
+$tools = @('Batch','WindowState','Screenshot','Clipboard','DisplayInventory') | Where-Object { $_ -notin $exclude }
 if (-not $tools) { throw '桌面工具已全部排除，已中止。' }
 $command = $server
 $arguments = @('serve','--transport','stdio','--language',$lang,'--tools',($tools -join ','))

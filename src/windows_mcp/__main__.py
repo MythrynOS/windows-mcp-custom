@@ -80,22 +80,12 @@ _control_notifier: Any | None = None
 # short, and lead with when to reach for this server.
 instructions = dedent("""
 Use Windows-MCP for desktop tasks within the user's tool and permission limits.
-- If available, start with WindowState for the exact window title. Group predictable actions in Batch (return_state=True).
-- After navigation, a new dialog or a failure, inspect the new state. Use only the current index and rev for click_idx or set_value.
-- Use Screenshot for visual details or Snapshot for element labels and browser DOM (use_dom=True). Verify results against the original inputs before reporting success.
-- Act with Click, Type, Scroll, or Move, by loc=[x, y] or label=<element id> from the last
-  Snapshot; use Shortcut for key combinations. Convert image pixels to screen coordinates with the scale and origin
-  printed in the capture response.
-- Use WaitFor instead of repeated Snapshots when waiting for text, a window, or an element.
-- Pass display=[i] or region=[l, t, r, b] to capture less and save tokens.
-- AI control lasts until released: call ControlStatus with release=true when the desktop
-  work is done or before waiting on the user. If the user takes back control, stop and
-  check ControlStatus; do not fight the user for the mouse or keyboard.
-  If ControlStatus reports enabled=false (state="disabled"), control coordination is off:
-  every listed tool still works and there is nothing to take or release.
-
-PowerShell, FileSystem, Registry, and Process act on the real system with no undo. Confirm
-destructive changes with the user first.
+- Always execute desktop actions through Batch (batch multiple predictable steps in one call; never split multi-step interactions into repeated single clicks or keystrokes).
+- Start with Batch(ensure_window) or WindowState to bind the exact full window title. After navigation, a new dialog, or an error, inspect the new state before continuing.
+- Use return_state=True for UIA diffs, read_ocr for plain-text terminal/dialog readout without image offload, and screenshot_after=True (with screen-coordinate ruler on previews; inline_max_bytes=0 or region=[l,t,r,b] for clean 1:1 verification) when visual layout/icons/colors matter.
+- Stop immediately on [ESC_ABORT]; never retry or switch windows after physical Esc.
+- AI control lasts until released: set release_after=True on the final Batch or call ControlStatus(release=true) when done or before waiting on the user.
+  If ControlStatus reports enabled=false (state="disabled"), control coordination is off and every listed tool still works.
 """).strip()
 
 
