@@ -67,6 +67,15 @@
 - `type` / `key` 大段输入未做真实任务验证（与 click 同一 uinput 链路）。
 - Esc 急停 watchdog 未实现（上游 1.3.x 有）。
 
+### linux-v1.4.1 真模型实测补记（2026-12-24 00:13）
+
+- **真识图闭环 PASS**：魔搭 Qwen/Qwen3.8-Flash-Next，`visual_click` 真实屏幕目标（聊天输入框蓝色圆形发送按钮，纯图标无文字）
+  found=true、真点击落地，端到端 3.2s（模型侧 2.8s，含整屏 grim 截图+JPEG 压缩+API 往返）
+- **防误点约束真机验证**：三次描述目标不在画面时（无标题栏的 Hyprland 极简窗口、不在当前工作区的 Chrome），
+  模型全部诚实返回 found=false 并说明画面实况，未发生一次乱指
+- **修复**：vision.py 的独立 grim 调用未走 screen 层 Wayland 环境自愈（宿主进程无 WAYLAND_DISPLAY 时失败）→ 统一复用 wayland_env()
+- **精度判据（诚实）**：小图标目标落点偏移 ≤30px（大目标可用）；文字目标应优先走 OCR 的 click_text（±1px）
+
 ---
 
 ### 历史里程碑（内部代号，对应本仓提交）

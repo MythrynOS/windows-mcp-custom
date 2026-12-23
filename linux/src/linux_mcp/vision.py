@@ -129,7 +129,9 @@ def _capture_for_vision(region: list[int] | tuple[int, int, int, int] | None = N
         # grim -g 用 'x,y w h' 格式
         cmd += ["-g", f"{ox},{oy} {rx - ox}x{ry - oy}"]
     cmd += [str(tmp)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    # 宿主进程（如 MCP 客户端）未必带 Wayland 会话环境 —— 统一走 screen 层的环境自愈
+    from .screen import wayland_env
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=wayland_env())
     if r.returncode != 0:
         raise RuntimeError(f"grim 失败: {(r.stderr or r.stdout).strip()[:200]}")
     img = PILImage.open(tmp)
