@@ -79,7 +79,8 @@ uv run linux-desktop-mcp     # stdio transport
 ## 状态
 
 - [x] 0.1.0：只读链路真机自测通过（grim / OCR / 定位 / Hyprland 状态 / socket 探测）
-- [ ] 物理输入真机验证（mousemove 往返 / 低风险点击）
+- [x] 0.2.0：物理输入真机验证通过（mousemove 精确落点与往返 ±1px）；grim 自动探测 Wayland 会话环境（WAYLAND_DISPLAY / XDG_RUNTIME_DIR），不依赖宿主进程环境；已注册进 DSH（mcp-client 热生效）
+- [ ] click/type/key 真实任务验证（与 move 同链路，待首个真实操作闭环）
 - [ ] 视觉小脑移植（visual_click，OpenAI 兼容接口，对齐上游 1.4.x）
 - [ ] Esc 急停 watchdog
 

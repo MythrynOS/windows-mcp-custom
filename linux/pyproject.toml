@@ -1,6 +1,6 @@
 [project]
 name = "linux-desktop-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Linux-MCP Custom · Windows-MCP Custom 的 Linux 移植：Batch-First 工具面 + OCR 文字定位 + ydotool 物理输入（Wayland/Hyprland）"
 readme = "README.md"
 requires-python = ">=3.10"
