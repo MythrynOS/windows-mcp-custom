@@ -269,7 +269,37 @@ def _charge_op(ctx_cfg: dict[str, Any], count: int = 1) -> None:
 
 def _aliases(item):
     """Normalise only unambiguous aliases. Never infer missing targets or text."""
+    op_aliases = {
+        "hotkey": "shortcut",
+        "press": "shortcut",
+        "key": "shortcut",
+        "sleep": "wait",
+    }
+    if item["op"] in op_aliases:
+        item["op"] = op_aliases[item["op"]]
+    elif item["op"] in ("double_click", "dblclick"):
+        item["op"] = "click"
+        item.setdefault("clicks", 2)
+    elif item["op"] == "right_click":
+        item["op"] = "click"
+        item.setdefault("button", "right")
     op = item["op"]
+    # 兼容 x, y 分离写法（如 {"op":"click","x":100,"y":200}）
+    if op in ("click", "move", "scroll", "type", "paste") and "loc" not in item and "x" in item and "y" in item:
+        item["loc"] = [item.pop("x"), item.pop("y")]
+    # drag 兼容常见自然写法：from/start -> from_loc，to/end/end_loc -> loc；若同时传 loc 和 to，自动视 loc 为起点
+    if op == "drag":
+        end_key = next((k for k in ("to", "end", "end_loc") if k in item), None)
+        start_key = next((k for k in ("from_loc", "from", "start", "start_loc") if k in item), None)
+        if end_key is not None:
+            if start_key is None and "loc" in item:
+                item["from_loc"] = item.pop("loc")
+            item["loc"] = item.pop(end_key)
+        if start_key is not None and start_key != "from_loc":
+            item["from_loc"] = item.pop(start_key)
+    # type 未传 loc 时平滑转为当前焦点 paste，避免弱模型频繁被“缺 loc”打回
+    if op == "type" and item.get("loc") is None and "text" in item:
+        item["op"] = op = "paste"
     names = {
         "shortcut": ("shortcut", "keys", "sequence", "key"),
         "ensure_window": ("name", "title", "app"),
@@ -832,8 +862,10 @@ def _activate_document(desktop, owner, root, name, cfg, timeout):
                 activity.result("recovered")
                 return
             owner.record_step_current()
-            cfg["default_window"] = name
-            raise _BatchYield("[OWNED_POPUP] 已定位所属弹窗，后续动作未执行。核对新状态后再用 click_idx(index,rev)。")
+            # 所属弹窗已在前台且已通过 UIPI 底线校验，直接更新绑定并放行，不再无故打断整批流程
+            cfg["default_window"] = surface_title(current) or name
+            cfg["last_input_hwnd"] = current
+            return
         if time.monotonic() >= until:
             raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口，未发送后续输入。")
         _sleep_interruptible(0.02)
@@ -3350,7 +3382,7 @@ def register(mcp, *, get_desktop, get_analytics):
         expect_window: str | list[str] | None = None,
         window: str | None = None,
         stop_on_error: bool | str = True,
-        return_state: bool | str = False,
+        return_state: bool | str = "auto",
         wait_settled: bool | str = False,
         settle_timeout: float = 1.5,
         screenshot_after: bool | str = False,
@@ -3438,7 +3470,8 @@ def register(mcp, *, get_desktop, get_analytics):
         if release_after and any(s["op"] == "prefetch" for s in parsed_steps):
             return "[PIPELINE_INVALID] 最终释放与后台预检冲突，本批未执行。"
         stop_flag = _as_bool(stop_on_error, "stop_on_error")
-        want_state = _as_bool(return_state, "return_state")
+        auto_state = isinstance(return_state, str) and return_state.strip().lower() == "auto"
+        want_state = False if auto_state else _as_bool(return_state, "return_state")
         use_settle = _as_bool(wait_settled, "wait_settled")
         auto_shot = isinstance(screenshot_after, str) and screenshot_after.strip().lower() == "auto"
         want_shot = False if auto_shot else _as_bool(screenshot_after, "screenshot_after")
@@ -3779,10 +3812,14 @@ def register(mcp, *, get_desktop, get_analytics):
         if collected:
             collected_block = "\n[Collected] " + json.dumps(collected, ensure_ascii=False)
 
-        # 配方失败或 yield 暂停时自动附带目标窗口最新 Diff，便于主模型当场接管
-        need_state_text = (want_state or (bool(yielded_reason) and not (auto_shot and want_shot))
-                           or (bool(loaded_recipe_name) and not succeeded)
-                           or (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]")))
+        # 智能默认状态回传：auto 模式下未附截图或发生失败时，自动在限时预算内附带精简前台状态 Diff，防止模型“闭眼盲猜”
+        need_state_text = (
+            want_state
+            or (auto_state and (not want_shot or not succeeded))
+            or (bool(yielded_reason) and not (auto_shot and want_shot))
+            or (bool(loaded_recipe_name) and not succeeded)
+            or (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]"))
+        )
         # New local checks don't need a full potentially sensitive form dump on failure.
         if (yielded_reason and step["op"] in ("fill", "verify") and not want_state
                 and not loaded_recipe_name):
@@ -3800,7 +3837,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 if state_window is None:
                     ew = _parse_expect_windows(eff_expect_window)
                     state_window = "|".join(ew) if ew else None
-                if want_state and not yielded_reason and not aborted_reason:
+                if (want_state or auto_state) and not yielded_reason and not aborted_reason:
                     if step["op"] in ("shortcut", "activate", "click_idx", "invoke_text") and state_window:
                         _sleep_interruptible(.075)
                     saved = ctx_cfg.get("return_owner") or ctx_cfg.get("state_parent")
@@ -3811,12 +3848,14 @@ def register(mcp, *, get_desktop, get_analytics):
                             state_window = saved[2]
                     state_window = _state_target(state_window)
                 from contextlib import nullcontext
+                eff_settle = use_settle if want_state else False
+                scan_ctx = nullcontext() if want_state else automatic_scan(0.45 if auto_state else 0.65)
                 try:
-                    with nullcontext() if want_state else automatic_scan():
+                    with scan_ctx:
                         state_txt, _hwnd, state_reg = capture_window_state_text(
                             state_window,
                             diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]", "[ITEM_UNRESOLVED]")),
-                            wait_settled=use_settle,
+                            wait_settled=eff_settle,
                             settle_timeout=settle_timeout,
                             update_cache=True,
                         )
@@ -3837,11 +3876,11 @@ def register(mcp, *, get_desktop, get_analytics):
                     )
                     if not fallback_title:
                         raise
-                    with nullcontext() if want_state else automatic_scan():
+                    with nullcontext() if want_state else automatic_scan(0.45 if auto_state else 0.65):
                         state_txt, _hwnd, state_reg = capture_window_state_text(
                             fallback_title,
                             diff=False,
-                            wait_settled=use_settle,
+                            wait_settled=eff_settle,
                             settle_timeout=settle_timeout,
                             update_cache=True,
                         )
@@ -3923,7 +3962,9 @@ def register(mcp, *, get_desktop, get_analytics):
 
         if not want_shot and not save_path:
             header = _make_header(0.0)
-            return (f"{header}\n{detail}" if detail else header) + tail
+            # 无论是否附带完整控件树，始终返回当前前台窗口标题 Fg，杜绝模型在错误窗口里盲打
+            fg_line = f"\nFg={_foreground_title()!r}" if "Window=" not in state_block else ""
+            return (f"{header}\n{detail}" if detail else header) + tail + fg_line
 
         # 若未显式传 region 但绑定了 window，优先复用状态扫描已取得的窗口矩形，避免重复枚举窗口
         shot_region = parsed_region

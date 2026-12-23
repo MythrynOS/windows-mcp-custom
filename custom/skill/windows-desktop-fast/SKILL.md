@@ -16,8 +16,8 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先语义定位与批
 - **绑定 `window`**：首次切入用 `ensure_window(name, launch=true)`；后续尽量绑定完整标题 `window` 与简短公开进度 `progress`。
 - **语义优先、按需看图**：
   - 每次截图会多一轮读图，尽量将 4–12 步确定操作合在单批，勿每点一步就截图。
-  - 常规交互用 `return_state=true, wait_settled=true`；纯读终端/日志/弹窗文字优先用 `read_ocr`（免落盘轮次），绝不拿 OCR 替代纯图标/精细坐标/颜色排版核验。
-  - 需定位图标/画布或看画面时用 `screenshot_after=true`（预览自带真实屏幕坐标标尺 `Ruler=ScreenCoords`，可直接按刻度一次点准）；终审细小文字/小数位/颜色传 `inline_max_bytes=0` 或局部 `region` 看无标尺 1:1 高清图。
+  - 常规交互用 `Batch` 默认自动返回的精简控件 Diff（或 `return_state=true`）；纯读终端/日志/弹窗文字用 `read_ocr`（免落盘），绝不拿 OCR 替代纯图标/精细坐标/颜色排版核验。
+  - 定位图标/画布用 `screenshot_after=true`（自带每 100px 屏幕坐标标尺）；画图/样式/排版任务**必须实际打开查看高清终审图（`inline_max_bytes=0`）确认画面非空且达标**后再汇报完成。
 - **禁止盲重放**：遇 `[ACTION_UNCERTAIN]` 先核实当前状态，只补缺项。
 
 ## 三、分层鼠标与高权限窗口

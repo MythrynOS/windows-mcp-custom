@@ -936,6 +936,44 @@ def test_speed_upgrades_pattern_pruning_coord_ruler_and_read_ocr(monkeypatch):
     assert "enter" in out_nv
 
 
+def test_weak_model_friendly_aliases_and_auto_state_defaults():
+    """验证面向弱模型的自然别名宽容（drag from/to/loc+to、hotkey、wait seconds、无loc的type转paste、x/y拆写）与默认睁眼策略。"""
+    import inspect
+
+    # 1. drag 的三种常见直觉写法均被准确标准化，绝不静默丢弃 to
+    p1 = batch._parse_steps([{"op": "drag", "from": [750, 550], "to": [1150, 820]}])[0]
+    assert p1["from_loc"] == [750, 550] and p1["loc"] == [1150, 820] and "to" not in p1
+
+    p2 = batch._parse_steps([{"op": "drag", "loc": [750, 550], "to": [1150, 820]}])[0]
+    assert p2["from_loc"] == [750, 550] and p2["loc"] == [1150, 820] and "to" not in p2
+
+    p3 = batch._parse_steps([{"op": "drag", "start": [10, 20], "end_loc": [30, 40]}])[0]
+    assert p3["from_loc"] == [10, 20] and p3["loc"] == [30, 40]
+
+    # 2. hotkey / sleep / double_click / right_click / x+y / 无loc的type
+    steps = batch._parse_steps([
+        {"op": "hotkey", "keys": ["win", "i"]},
+        {"op": "sleep", "seconds": 0.5},
+        {"op": "type", "text": "calc"},
+        {"op": "double_click", "x": 100, "y": 200},
+        {"op": "right_click", "loc": [50, 60]},
+    ])
+    assert steps[0]["op"] == "shortcut" and steps[0]["shortcut"] == ["win", "i"]
+    assert steps[1]["op"] == "wait" and steps[1]["duration"] == 0.5
+    assert steps[2]["op"] == "paste" and steps[2]["text"] == "calc"
+    assert steps[3] == {"op": "click", "clicks": 2, "loc": [100, 200]}
+    assert steps[4] == {"op": "click", "button": "right", "loc": [50, 60]}
+    batch._validate_input_steps(steps)
+
+    # 3. Batch 默认 return_state 为 "auto"（未传截图或失败时自动睁眼回传精简状态，不再盲盒）
+    from tests.test_language_en import FakeMCP
+    mcp = FakeMCP()
+    batch.register(mcp, get_desktop=lambda: None, get_analytics=lambda: None)
+    _, fn = mcp.tools["Batch"]
+    assert inspect.signature(fn).parameters["return_state"].default == "auto"
+
+
+
 
 
 
