@@ -80,7 +80,7 @@ _control_notifier: Any | None = None
 # short, and lead with when to reach for this server.
 instructions = dedent("""
 Use Windows-MCP for desktop tasks within the user's tool and permission limits.
-- Always execute desktop actions through Batch (batch multiple predictable steps in one call; never split multi-step interactions into repeated single clicks or keystrokes).
+- Always execute desktop actions through Batch: merge predictable same-screen steps (e.g. multiple fills, consecutive paste_grid blocks + formulas + read_cells, multi-stroke drawings) into one call whenever accuracy is assured; break naturally only across independent dialogs or app switches. Batch already paces steps automatically (~120ms), so omit redundant wait steps between normal actions. Dismiss any lingering popup/menu/palette with Escape before continuing.
 - Start with Batch(ensure_window) or WindowState to bind the exact full window title. After navigation, a new dialog, or an error, inspect the new state before continuing.
 - Use return_state=True for UIA diffs, read_ocr for plain-text terminal/dialog readout without image offload, and screenshot_after=True (with screen-coordinate ruler on previews; inline_max_bytes=0 or region=[l,t,r,b] for clean 1:1 verification) when visual layout/icons/colors matter.
 - Stop immediately on [ESC_ABORT]; never retry or switch windows after physical Esc.
