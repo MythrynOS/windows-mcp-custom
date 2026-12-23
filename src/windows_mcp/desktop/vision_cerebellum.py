@@ -1,0 +1,309 @@
+"""通用可插拔“快视觉小脑”模块（Vision Cerebellum）。
+
+设计目标：
+- 在 MCP 进程内存中直接截屏并调用轻量视觉 API（零落盘、绕过宿主强制读图轮次），
+  将“定位图标/自绘元素”与“视觉验收检查”压缩至 ~1–2 秒。
+- 完全厂商无关：标准 OpenAI 兼容 `/chat/completions` 接口，无缝支持魔搭 ModelScope
+  （Qwen3-VL / Qwen2.5-VL）、智谱 GLM-4V-Flash、阿里云百炼、Gemini OpenAI 兼容端点及本地 Ollama。
+- 零额外重依赖（直接复用项目已安装的 requests 与 Pillow）；未配置环境变量时静默关闭、零开销。
+
+环境变量配置：
+- WINDOWS_MCP_VISION_BASE_URL : OpenAI 兼容基础地址，例如 https://api-inference.modelscope.cn/v1/
+- WINDOWS_MCP_VISION_API_KEY  : 接口密钥 / Access Token（本地 Ollama 可填任意非空字符串）
+- WINDOWS_MCP_VISION_MODEL    : 视觉模型 ID，例如 Qwen/Qwen3-VL-30B-A3B-Instruct-FP8
+- WINDOWS_MCP_VISION_TIMEOUT  : 可选请求超时秒数（默认 15.0）
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import re
+import time
+from typing import Any
+
+import requests
+from PIL import Image as PILImage
+from PIL import ImageGrab
+
+from windows_mcp.desktop.text_finder import escape_guard
+
+_DEFAULT_TIMEOUT = 15.0
+_MAX_VISION_DIM = 1280
+
+
+class VisionNotConfigured(RuntimeError):
+    """未配置快视觉小脑环境变量时抛出，提示调用方优雅回退。"""
+
+
+def get_config() -> dict[str, Any] | None:
+    """读取快视觉小脑配置；三项核心环境变量任一缺失则返回 None。"""
+    base_url = (os.environ.get("WINDOWS_MCP_VISION_BASE_URL") or "").strip().rstrip("/")
+    api_key = (os.environ.get("WINDOWS_MCP_VISION_API_KEY") or "").strip()
+    model = (os.environ.get("WINDOWS_MCP_VISION_MODEL") or "").strip()
+    if not (base_url and api_key and model):
+        return None
+    try:
+        timeout = max(3.0, min(60.0, float(os.environ.get("WINDOWS_MCP_VISION_TIMEOUT") or _DEFAULT_TIMEOUT)))
+    except ValueError:
+        timeout = _DEFAULT_TIMEOUT
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    return {
+        "endpoint": endpoint,
+        "api_key": api_key,
+        "model": model,
+        "timeout": timeout,
+    }
+
+
+def is_configured() -> bool:
+    return get_config() is not None
+
+
+def _capture_for_vision(
+    region: list[int] | tuple[int, int, int, int] | None = None,
+) -> tuple[bytes, tuple[int, int, int, int], tuple[int, int]]:
+    """内存直截并压缩为适合轻量视觉模型的清晰 JPEG，返回 (jpeg_bytes, (ox, oy, orig_w, orig_h), (img_w, img_h))。"""
+    escape_guard.check()
+    if region is not None:
+        ox, oy, rx, ry = int(region[0]), int(region[1]), int(region[2]), int(region[3])
+        if rx <= ox or ry <= oy:
+            raise ValueError(f"无效视觉截取区域: {region!r}")
+        img = ImageGrab.grab(bbox=(ox, oy, rx, ry))
+        orig_w, orig_h = rx - ox, ry - oy
+    else:
+        img = ImageGrab.grab()
+        ox, oy = 0, 0
+        orig_w, orig_h = img.size
+
+    rgb = img.convert("RGB") if img.mode != "RGB" else img
+    w, h = rgb.size
+    if max(w, h) > _MAX_VISION_DIM:
+        scale = _MAX_VISION_DIM / max(w, h)
+        rgb = rgb.resize((max(1, round(w * scale)), max(1, round(h * scale))), PILImage.Resampling.LANCZOS)
+    img_w, img_h = rgb.size
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=82, optimize=True)
+    return buf.getvalue(), (ox, oy, orig_w, orig_h), (img_w, img_h)
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    """容错提取视觉模型返回文本中的 JSON 对象（兼容 ```json 包裹或前后说明文字）。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError("视觉小脑返回空内容。")
+    # 优先剥离 markdown 代码块
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fenced:
+        cleaned = fenced.group(1).strip()
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    obj = json.loads(cleaned)
+    if not isinstance(obj, dict):
+        raise ValueError("视觉小脑未返回 JSON 对象。")
+    return obj
+
+
+def _to_screen_point(
+    raw_x: Any,
+    raw_y: Any,
+    bbox: tuple[int, int, int, int],
+    img_size: tuple[int, int],
+) -> tuple[int, int]:
+    """将模型输出的坐标稳健换算为物理屏幕坐标。
+
+    默认遵循提示词约定的 [0, 1000] 归一化坐标系；
+    若模型误输出超过 1000 的真实图像像素，则自动按 img_size 比例兜底换算并裁剪至区域内。
+    """
+    ox, oy, orig_w, orig_h = bbox
+    img_w, img_h = img_size
+    fx, fy = float(raw_x), float(raw_y)
+    if 0.0 <= fx <= 1000.0 and 0.0 <= fy <= 1000.0:
+        sx = ox + round(fx * orig_w / 1000.0)
+        sy = oy + round(fy * orig_h / 1000.0)
+    else:
+        # 兼容个别模型直接输出发送图像像素坐标的情况
+        sx = ox + round(fx * orig_w / max(1, img_w))
+        sy = oy + round(fy * orig_h / max(1, img_h))
+    sx = max(ox, min(ox + orig_w - 1, int(sx)))
+    sy = max(oy, min(oy + orig_h - 1, int(sy)))
+    return sx, sy
+
+
+def _extract_point_from_dict(
+    data: dict[str, Any],
+    bbox: tuple[int, int, int, int],
+    img_size: tuple[int, int],
+) -> tuple[int, int] | None:
+    """支持 {x, y}、{point: [x, y]} 或 {bbox: [x1, y1, x2, y2]} 三种常见视觉定位格式。"""
+    if "x" in data and "y" in data and data["x"] is not None and data["y"] is not None:
+        return _to_screen_point(data["x"], data["y"], bbox, img_size)
+    pt = data.get("point") or data.get("center") or data.get("loc")
+    if isinstance(pt, (list, tuple)) and len(pt) == 2:
+        return _to_screen_point(pt[0], pt[1], bbox, img_size)
+    box = data.get("bbox") or data.get("box") or data.get("bbox_2d")
+    if isinstance(box, (list, tuple)) and len(box) == 4:
+        cx = (float(box[0]) + float(box[2])) / 2.0
+        cy = (float(box[1]) + float(box[3])) / 2.0
+        return _to_screen_point(cx, cy, bbox, img_size)
+    return None
+
+
+def _call_vision_api(prompt: str, jpeg_bytes: bytes, *, max_tokens: int = 256) -> tuple[str, float]:
+    """向配置好的 OpenAI 兼容轻量视觉 API 发起一次零落盘识图请求，返回 (reply_text, elapsed_s)。"""
+    cfg = get_config()
+    if cfg is None:
+        raise VisionNotConfigured(
+            "未配置快视觉小脑（请设置 WINDOWS_MCP_VISION_BASE_URL、WINDOWS_MCP_VISION_API_KEY、"
+            "WINDOWS_MCP_VISION_MODEL），可改用 screenshot_after=True 或 UIA 定位。"
+        )
+    escape_guard.check()
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    payload = {
+        "model": cfg["model"],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    t0 = time.perf_counter()
+    resp = requests.post(cfg["endpoint"], headers=headers, json=payload, timeout=cfg["timeout"])
+    elapsed = time.perf_counter() - t0
+    escape_guard.check()
+    if resp.status_code >= 400:
+        body = (resp.text or "")[:240]
+        raise RuntimeError(f"视觉小脑请求失败 (HTTP {resp.status_code}): {body}")
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("视觉小脑响应缺少 choices。")
+    content = choices[0].get("message", {}).get("content", "")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
+        )
+    return str(content), elapsed
+
+
+def locate_target(
+    target: str,
+    *,
+    region: list[int] | tuple[int, int, int, int] | None = None,
+) -> dict[str, Any]:
+    """在当前屏幕或指定窗口区域内，使用快视觉小脑定位单个目标的精确物理屏幕坐标。"""
+    jpeg_bytes, bbox, img_size = _capture_for_vision(region)
+    prompt = (
+        "你是高精度桌面 GUI 坐标定位助手。请在截图中找出以下目标的精确点击中心点：\n"
+        f"目标：{target}\n"
+        "严格仅输出一个 JSON 对象，不要附加任何解释或 Markdown。\n"
+        "坐标使用 0 到 1000 的归一化整数（左上角为 x=0,y=0；右下角为 x=1000,y=1000）。\n"
+        '找到时输出：{"found": true, "x": 500, "y": 300, "note": "简短确认"}\n'
+        '未找到时输出：{"found": false, "note": "原因"}'
+    )
+    raw_text, elapsed = _call_vision_api(prompt, jpeg_bytes, max_tokens=160)
+    parsed = _extract_json(raw_text)
+    found = bool(parsed.get("found", True))
+    pt = _extract_point_from_dict(parsed, bbox, img_size) if found else None
+    if not found or pt is None:
+        return {
+            "found": False,
+            "x": None,
+            "y": None,
+            "note": str(parsed.get("note") or "未在画面中找到目标"),
+            "elapsed": round(elapsed, 2),
+        }
+    return {
+        "found": True,
+        "x": pt[0],
+        "y": pt[1],
+        "note": str(parsed.get("note") or ""),
+        "elapsed": round(elapsed, 2),
+    }
+
+
+def locate_pair(
+    from_target: str,
+    to_target: str,
+    *,
+    region: list[int] | tuple[int, int, int, int] | None = None,
+) -> dict[str, Any]:
+    """单次截屏同时定位拖拽的起点与终点，节省一半视觉往返耗时。"""
+    jpeg_bytes, bbox, img_size = _capture_for_vision(region)
+    prompt = (
+        "你是高精度桌面 GUI 坐标定位助手。请在截图中同时找出拖拽操作的起点和终点中心坐标：\n"
+        f"起点目标：{from_target}\n"
+        f"终点目标：{to_target}\n"
+        "严格仅输出一个 JSON 对象，不要附加任何解释或 Markdown。\n"
+        "坐标使用 0 到 1000 的归一化整数（左上角 0,0；右下角 1000,1000）。\n"
+        '格式：{"found": true, "from": [x1, y1], "to": [x2, y2], "note": "简短确认"}\n'
+        '任一未找到时输出：{"found": false, "note": "原因"}'
+    )
+    raw_text, elapsed = _call_vision_api(prompt, jpeg_bytes, max_tokens=200)
+    parsed = _extract_json(raw_text)
+    if not bool(parsed.get("found", True)):
+        return {
+            "found": False,
+            "from_loc": None,
+            "to_loc": None,
+            "note": str(parsed.get("note") or "未找到拖拽起止目标"),
+            "elapsed": round(elapsed, 2),
+        }
+    fr_raw = parsed.get("from") or parsed.get("start")
+    to_raw = parsed.get("to") or parsed.get("end")
+    fr_pt = _extract_point_from_dict({"point": fr_raw} if isinstance(fr_raw, list) else (fr_raw or {}), bbox, img_size)
+    to_pt = _extract_point_from_dict({"point": to_raw} if isinstance(to_raw, list) else (to_raw or {}), bbox, img_size)
+    if fr_pt is None or to_pt is None:
+        return {
+            "found": False,
+            "from_loc": fr_pt,
+            "to_loc": to_pt,
+            "note": str(parsed.get("note") or "起止坐标解析失败"),
+            "elapsed": round(elapsed, 2),
+        }
+    return {
+        "found": True,
+        "from_loc": list(fr_pt),
+        "to_loc": list(to_pt),
+        "note": str(parsed.get("note") or ""),
+        "elapsed": round(elapsed, 2),
+    }
+
+
+def check_visual(
+    question: str,
+    *,
+    region: list[int] | tuple[int, int, int, int] | None = None,
+) -> dict[str, Any]:
+    """零落盘视觉验收/状态核对：让快视觉小脑回答指定画面检查问题并返回 PASS/FAIL 与简短客观描述。"""
+    jpeg_bytes, _bbox, _img_size = _capture_for_vision(region)
+    prompt = (
+        "你是客观严谨的桌面界面视觉检查员。请仅根据当前截图如实回答下方检查项，绝不臆造看不到的内容：\n"
+        f"检查项：{question}\n"
+        "严格仅输出一个 JSON 对象，不要附加任何 Markdown。\n"
+        '格式：{"pass": true/false, "answer": "用1-2句中文简明描述你实际看到的画面事实"}'
+    )
+    raw_text, elapsed = _call_vision_api(prompt, jpeg_bytes, max_tokens=240)
+    parsed = _extract_json(raw_text)
+    passed = bool(parsed.get("pass", False))
+    answer = str(parsed.get("answer") or parsed.get("reason") or raw_text).strip()
+    return {
+        "pass": passed,
+        "answer": answer,
+        "elapsed": round(elapsed, 2),
+    }

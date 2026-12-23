@@ -44,7 +44,7 @@ from windows_mcp.desktop import independent_pointer as pointer_ops
 from windows_mcp.desktop.window_scope import dialog_parent, returned_to_owner, passive_menu
 from windows_mcp.desktop.independent_pointer import _check_selection, _cooperating, click as _virtual_click
 from windows_mcp.tools.grid import GridUnavailable, grid_action, grid_text, pending_cells, selection_bounds, validate_grid_step, worksheet
-from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store
+from windows_mcp.desktop import activity, control_overlay, recipes as recipe_store, vision_cerebellum
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop.screenshot_file import save_screenshot
 from windows_mcp.desktop.window_access import input_warning, request_pointer, session_request
@@ -89,7 +89,7 @@ _MAX_NESTED_STEPS = 30
 _MAX_TOTAL_OPS = 200
 _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
-_DEFAULT_WAIT_AFTER = 0.18
+_DEFAULT_WAIT_AFTER = 0.12
 _MAX_WAIT_SECONDS = 30.0
 # 默认 ~64KB 清晰预览图（优先 1920->960 即 Scale=2.0 整数倍率，坐标换算零误差），高清终审传 inline_max_bytes=0
 _DEFAULT_INLINE_MAX_BYTES = 65536
@@ -300,6 +300,13 @@ def _aliases(item):
     # type 未传 loc 时平滑转为当前焦点 paste，避免弱模型频繁被“缺 loc”打回
     if op == "type" and item.get("loc") is None and "text" in item:
         item["op"] = op = "paste"
+    if op == "visual_click" and "target" not in item and "text" in item:
+        item["target"] = item.pop("text")
+    if op == "visual_check" and "question" not in item:
+        for alt_q in ("text", "prompt", "expect"):
+            if alt_q in item:
+                item["question"] = item.pop(alt_q)
+                break
     names = {
         "shortcut": ("shortcut", "keys", "sequence", "key"),
         "ensure_window": ("name", "title", "app"),
@@ -632,7 +639,7 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
         if op in ("point", "click", "graphic"):
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
-            op not in ("click", "click_idx", "click_text", "drag", "move", "scroll")
+            op not in ("click", "click_idx", "click_text", "visual_click", "visual_drag", "drag", "move", "scroll")
             or step["pointer"] not in ("auto", "virtual", "transient", "system")
         ):
             raise ValueError("点击可选 pointer=auto/virtual/transient/system。")
@@ -947,7 +954,7 @@ def _step_guard(cfg, step, idx, owner):
     saved = cfg.pop("return_owner", None)
     if saved and cfg.get("last_button") and (not child or child == saved[2]):
         old, target, title, _ = saved
-        safe = step["op"] in {"verify", "read_cells", "read", "read_ocr", "expect", "wait", "wait_text"}
+        safe = step["op"] in {"verify", "read_cells", "read", "read_ocr", "visual_check", "expect", "wait", "wait_text"}
         if safe or child == title:
             for delay in (0, .025, .05, .10, .18, .25):
                 if delay:
@@ -1275,17 +1282,11 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
                 used = "default=Invoke, verify result; may only select, check before continuing"
             except pointer_ops.PointerStop as exc:
                 if allow_transient and str(exc).startswith("[VIRTUAL_UNSUPPORTED]"):
-                    # 避免对普通 Button 或可写 Edit 静默降级物理双击；画布/自绘区域仍自动支持
-                    try:
-                        hit_ctrl = uia.ControlFromPoint(x, y)
-                        hit_kind = getattr(hit_ctrl, "ControlTypeName", "") if hit_ctrl else ""
-                    except Exception:
-                        hit_kind = ""
-                    if hit_kind not in ("ButtonControl", "EditControl"):
-                        used = pointer_ops.transient_click(
-                            owner, bound_hwnd, x, y, button="left", clicks=2, wait_after=wait_after
-                        )
-                        return f"click({x},{y},{used})"
+                    # 资源管理器文件名称行本身为 EditControl，统一走瞬时真实双击兜底（显式 pointer="virtual" 才拦截）
+                    used = pointer_ops.transient_click(
+                        owner, bound_hwnd, x, y, button="left", clicks=2, wait_after=wait_after
+                    )
+                    return f"click({x},{y},{used})"
                 raise
         elif button == "left" and clicks == 1:
             used = _virtual_click(owner, x, y, bound_hwnd, allow_transient=allow_transient)
@@ -1646,12 +1647,15 @@ def _paste_text(
                 check_target()
                 now = desktop._focused_control()
             try:
+                if now is not None and verify and desktop._is_password(now):
+                    raise _BatchYield("[FOCUS_CHANGED] 输入焦点切入密码框，已停止后续输入。")
                 same = now is not None and uia.ControlsAreSame(field, now)
-                if same and verify and desktop._is_password(now):
-                    same = False
+            except _BatchYield:
+                raise
             except Exception:
                 same = False
-            if not same:
+            # 仅对受限编辑框或密码框严格卡死 ControlsAreSame；普通编辑框只要同软件前台仍在，不因弹窗/补全列表短暂抖动误杀
+            if not same and (expected_field is not None or is_password):
                 raise _BatchYield("[FOCUS_CHANGED] 输入框焦点变化，已停止后续输入。")
 
     had_prev = False
@@ -2053,8 +2057,14 @@ def _run_step(
                 if matches:
                     break
         if len(matches) > 1:
-            cands = [{"hwnd": m["hwnd"], "title": m["title"]} for m in matches[:6]]
-            raise _BatchYield(f"[WINDOW_AMBIGUOUS] ensure_window({name!r}) 匹配到 {len(matches)} 个窗口存在歧义: {cands}")
+            # 若多个同名候选窗口中恰好有一个正是当前前台窗口，优先锁定前台窗口不无故暂停
+            fg_cur = _foreground_root()
+            fg_hits = [m for m in matches if m["hwnd"] == fg_cur]
+            if len(fg_hits) == 1:
+                matches = fg_hits
+            else:
+                cands = [{"hwnd": m["hwnd"], "title": m["title"]} for m in matches[:6]]
+                raise _BatchYield(f"[WINDOW_AMBIGUOUS] ensure_window({name!r}) 匹配到 {len(matches)} 个窗口存在歧义: {cands}")
         if len(matches) == 1:
             target_hwnd = matches[0]["hwnd"]
             target_title = matches[0]["title"]
@@ -2216,6 +2226,95 @@ def _run_step(
             while time.monotonic() < end_sleep:
                 escape_guard.check()
                 time.sleep(0.025)
+
+    if op == "visual_click":
+        target = str(step.get("target") or "").strip()
+        if not target:
+            raise ValueError("visual_click 操作缺少 'target' 目标描述。")
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        active_hwnd = eff_hwnd or fg or _foreground_root_stable()
+        warning = input_warning(active_hwnd) if active_hwnd else ""
+        if warning:
+            raise _BatchYield(warning)
+        res = vision_cerebellum.locate_target(target, region=eff_region)
+        if not res["found"]:
+            raise RuntimeError(f"visual_click 未在画面中找到 {target!r} ({res['note']}, {res['elapsed']}s)。")
+        click_step = {
+            "op": "click",
+            "loc": [res["x"], res["y"]],
+            "button": step.get("button", "left"),
+            "clicks": step.get("clicks", 1),
+            "pointer": step.get("pointer", "transient"),
+            "_bound_hwnd": active_hwnd,
+        }
+        out = _fast_click(desktop, owner, click_step, wait_after)
+        return f"visual_click({target!r}@{res['x']},{res['y']}, {res['elapsed']}s, {out})"
+
+    if op == "visual_drag":
+        from_target = str(step.get("from_target") or "").strip()
+        to_target = str(step.get("to_target") or "").strip()
+        from_loc_raw = step.get("from_loc") or step.get("from")
+        to_loc_raw = step.get("loc") or step.get("to")
+        if not (from_target or from_loc_raw) or not (to_target or to_loc_raw):
+            raise ValueError("visual_drag 需要起点(from_target/from_loc)与终点(to_target/loc)。")
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        active_hwnd = eff_hwnd or fg or _foreground_root_stable()
+        warning = input_warning(active_hwnd) if active_hwnd else ""
+        if warning:
+            raise _BatchYield(warning)
+        elapsed_v = 0.0
+        if from_target and to_target:
+            pair = vision_cerebellum.locate_pair(from_target, to_target, region=eff_region)
+            elapsed_v = pair["elapsed"]
+            if not pair["found"]:
+                raise RuntimeError(f"visual_drag 定位失败 ({pair['note']}, {elapsed_v}s)。")
+            src_pt, dst_pt = pair["from_loc"], pair["to_loc"]
+        else:
+            if from_target:
+                r1 = vision_cerebellum.locate_target(from_target, region=eff_region)
+                elapsed_v += r1["elapsed"]
+                if not r1["found"]:
+                    raise RuntimeError(f"visual_drag 未找到起点 {from_target!r} ({r1['note']})。")
+                src_pt = [r1["x"], r1["y"]]
+            else:
+                src_pt = list(_parse_point(from_loc_raw, "from_loc"))
+            if to_target:
+                r2 = vision_cerebellum.locate_target(to_target, region=eff_region)
+                elapsed_v += r2["elapsed"]
+                if not r2["found"]:
+                    raise RuntimeError(f"visual_drag 未找到终点 {to_target!r} ({r2['note']})。")
+                dst_pt = [r2["x"], r2["y"]]
+            else:
+                dst_pt = list(_parse_point(to_loc_raw, "loc"))
+        drag_step = {
+            "op": "drag",
+            "from_loc": src_pt,
+            "loc": dst_pt,
+            "duration": step.get("duration", 0.22),
+            "pointer": step.get("pointer", "transient"),
+            "_bound_hwnd": active_hwnd,
+        }
+        out = _fast_drag(desktop, owner, drag_step, wait_after)
+        return f"visual_drag({src_pt}->{dst_pt}, {elapsed_v:.2f}s, {out})"
+
+    if op == "visual_check":
+        question = str(step.get("question") or "").strip()
+        if not question:
+            raise ValueError("visual_check 操作缺少 'question' 检查内容。")
+        key = str(step.get("as") or step.get("name") or "").strip()
+        must_pass = _as_bool(step.get("must_pass", False), "must_pass")
+        _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
+        active_hwnd = eff_hwnd or fg or _foreground_root_stable()
+        warning = input_warning(active_hwnd) if active_hwnd else ""
+        if warning:
+            raise _BatchYield(warning)
+        res = vision_cerebellum.check_visual(question, region=eff_region)
+        verdict = "PASS" if res["pass"] else "FAIL"
+        if key:
+            cfg.setdefault("collected", {})[key] = {"pass": res["pass"], "answer": res["answer"]}
+        if must_pass and not res["pass"]:
+            raise _BatchYield(f"[VISUAL_CHECK_FAILED] {res['answer']} ({res['elapsed']}s)")
+        return f"visual_check({verdict}, {res['elapsed']}s): {res['answer']}"
 
     if op == "read_ocr":
         key = str(step.get("as") or step.get("name") or "").strip()
@@ -2906,7 +3005,21 @@ def _run_step(
 
     if op in {"select_cell", "read_cells"} or (op == "paste_grid" and "start" in step):
         if not bound:
-            raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口。")
+            # 前台本身就是 Excel 主窗时自动绑定，不再因漏传 window 而硬拦整批
+            fg_auto = _foreground_root_stable()
+            fg_cls = ""
+            if fg_auto:
+                try:
+                    fg_cls = pointer_ops.win32gui.GetClassName(fg_auto) or ""
+                except Exception:
+                    fg_cls = ""
+            if fg_auto and fg_cls == "XLMAIN" and not input_warning(fg_auto):
+                fg = fg_auto
+                bound = surface_title(fg_auto) or "Excel"
+                cfg["default_window"] = bound
+                cfg["last_input_hwnd"] = fg_auto
+            else:
+                raise _BatchYield("[GRID_FOCUS] 需要绑定 Excel 窗口。")
 
         # A read of an explicitly named sheet can establish fresh evidence even
         # after a user interaction. Never authorize a write on a stale epoch.
@@ -3364,7 +3477,7 @@ def register(mcp, *, get_desktop, get_analytics):
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
             "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
             "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys='ctrl+s' or ['alt','h','b','a']), type(loc,text)\n"
-            "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text terminal/dialog readout without image offload, if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
+            "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text readout, visual_click(target)/visual_drag(from_target,to_target)/visual_check(question) (optional vision API), if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
             "- Safety: elevated/UIPI windows require human approval via reviewed_pointer or pointer_begin/pointer_send/pointer_end. "
             "Set release_after=True on the final Batch. Stop immediately on [ESC_ABORT]; verify state before retrying on [ACTION_UNCERTAIN]."
         ),
@@ -3729,7 +3842,7 @@ def register(mcp, *, get_desktop, get_analytics):
         eff_expect_window = ctx_cfg.get("expect_window")
         # Only count provable zero-dispatch stops. An unknown result is never safe to replay.
         if succeeded:
-            observations = {"read", "read_ocr", "expect", "read_cells", "verify", "verify_path", "wait_text",
+            observations = {"read", "read_ocr", "visual_check", "expect", "read_cells", "verify", "verify_path", "wait_text",
                             "wait", "await_window", "resume"}
             reading = all(s["op"] in observations or (
                 s["op"] == "graphic" and s.get("mode", "inspect") == "inspect") for s in parsed_steps)
@@ -3849,7 +3962,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     state_window = _state_target(state_window)
                 from contextlib import nullcontext
                 eff_settle = use_settle if want_state else False
-                scan_ctx = nullcontext() if want_state else automatic_scan(0.45 if auto_state else 0.65)
+                scan_ctx = nullcontext() if want_state else automatic_scan(0.25 if auto_state else 0.55)
                 try:
                     with scan_ctx:
                         state_txt, _hwnd, state_reg = capture_window_state_text(
@@ -3876,7 +3989,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     )
                     if not fallback_title:
                         raise
-                    with nullcontext() if want_state else automatic_scan(0.45 if auto_state else 0.65):
+                    with nullcontext() if want_state else automatic_scan(0.25 if auto_state else 0.55):
                         state_txt, _hwnd, state_reg = capture_window_state_text(
                             fallback_title,
                             diff=False,

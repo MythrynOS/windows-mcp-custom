@@ -656,8 +656,8 @@ def test_universal_pacing_and_four_interruption_fixes(monkeypatch):
     """覆盖通用节奏稳态（100ms 默认步间、transient_click 单帧悬停+收尾归位）与 4 类中断点修复。"""
     from windows_mcp.tools import grid
 
-    # 1. 通用默认步间提升至 0.18s，transient_click 包含悬停 0.02s + 点击 + 收尾 0.025s 后归位
-    assert batch._DEFAULT_WAIT_AFTER == pytest.approx(0.18)
+    # 1. 通用默认步间为 0.12s，transient_click 包含悬停 0.02s + 点击 + 收尾 0.025s 后归位
+    assert batch._DEFAULT_WAIT_AFTER == pytest.approx(0.12)
     owner = SimpleNamespace(
         cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
         interaction_epoch=0, checked_epoch=0,
@@ -1005,6 +1005,157 @@ def test_esc_pause_blocks_retry_until_user_physical_input_and_idle():
     assert isinstance(gen, int)
     assert ctrl.esc_paused is False
     assert ctrl.after_cancel_input is False
+
+
+def test_route_a_four_leak_fixes(monkeypatch):
+    """覆盖路线 A 拔除的 4 处漏网拦截：双击EditControl走瞬时双击、多窗口优先锁定前台、无window直连前台Excel、步间0.12s。"""
+    owner = SimpleNamespace(
+        cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+        interaction_epoch=0, checked_epoch=0,
+        checkpoint_current=Mock(), record_step_current=Mock(),
+    )
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", lambda *a, **k: None)
+    monkeypatch.setattr(batch, "_check_selection", Mock())
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+
+    # 1. 资源管理器文件名称行（EditControl）双击遇 VIRTUAL_UNSUPPORTED 时，不再阻断，自动走瞬时真实双击
+    monkeypatch.setattr(batch, "_cooperating", lambda o: True)
+    monkeypatch.setattr(
+        batch.pointer_ops, "default_item",
+        Mock(side_effect=batch.pointer_ops.PointerStop("[VIRTUAL_UNSUPPORTED] 需真实双击")),
+    )
+    tclick = Mock(return_value="transient(leftx2)")
+    monkeypatch.setattr(batch.pointer_ops, "transient_click", tclick)
+    out_dc = batch._fast_click(
+        SimpleNamespace(_validate_screen_point=Mock()), owner,
+        {"op": "click", "loc": [420, 260], "clicks": 2, "button": "left", "_bound_hwnd": 10},
+        wait_after=0.0,
+    )
+    assert "transient(leftx2)" in out_dc
+    tclick.assert_called_once()
+
+    # 2. ensure_window 匹配到多个同类型窗口（如 2 个文件资源管理器）时，若其中一个正在前台，直接锁定不报 WINDOW_AMBIGUOUS
+    monkeypatch.setattr(
+        batch, "find_matching_windows",
+        lambda name: [
+            {"hwnd": 101, "title": "主文件夹 - 文件资源管理器", "iconic": False},
+            {"hwnd": 202, "title": "MCP经营测试 - 文件资源管理器", "iconic": False},
+        ],
+    )
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 202)
+    monkeypatch.setattr(batch, "_activate_document", Mock())
+    cfg_win = {"default_window": None, "expect_window": None, "explicit_expect": False}
+    out_ew = batch._run_step(
+        SimpleNamespace(), owner,
+        {"op": "ensure_window", "name": "文件资源管理器", "launch": False, "timeout": 0.5},
+        ctx_cfg=cfg_win,
+    )
+    assert "MCP经营测试 - 文件资源管理器" in out_ew
+    assert cfg_win["last_input_hwnd"] == 202
+
+    # 3. select_cell 未传 window 但前台正是 Excel (XLMAIN) 时自动绑定，不再报 [GRID_FOCUS]
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda step, c: (None, None, None))
+    monkeypatch.setattr(batch, "_foreground_root_stable", lambda **k: 303)
+    monkeypatch.setattr(batch.pointer_ops.win32gui, "GetClassName", lambda h: "XLMAIN" if h == 303 else "")
+    monkeypatch.setattr(batch, "surface_title", lambda h: "工作簿1 - Excel" if h == 303 else "")
+    monkeypatch.setattr(batch, "grid_action", lambda *a, **k: ("销售明细", {"A1": ""}))
+    cfg_xl = {}
+    out_xl = batch._run_step(
+        SimpleNamespace(), owner,
+        {"op": "select_cell", "cell": "A1", "wait_after": 0},
+        ctx_cfg=cfg_xl,
+    )
+    assert "A1" in out_xl
+    assert cfg_xl["default_window"] == "工作簿1 - Excel"
+    assert cfg_xl["last_input_hwnd"] == 303
+
+
+def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch):
+    """覆盖路线 B 快视觉小脑模块与 Batch 集成：未配置提示、坐标换算、visual_click/visual_drag/visual_check 闭环。"""
+    import io
+    from PIL import Image as PILImage
+    from windows_mcp.desktop import vision_cerebellum as vc
+
+    # 1. 未配置环境变量时 get_config 返回 None，调用抛出 VisionNotConfigured
+    for key in ("WINDOWS_MCP_VISION_BASE_URL", "WINDOWS_MCP_VISION_API_KEY", "WINDOWS_MCP_VISION_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    assert vc.get_config() is None
+    assert vc.is_configured() is False
+    with pytest.raises(vc.VisionNotConfigured):
+        vc._call_vision_api("hi", b"jpeg")
+
+    # 2. 坐标换算：[0, 1000] 归一化、bbox 中心点、以及超 1000 像素坐标兜底
+    bbox = (100, 200, 1000, 500)  # ox=100, oy=200, w=1000, h=500
+    assert vc._to_screen_point(500, 500, bbox, (1000, 500)) == (600, 450)
+    assert vc._extract_point_from_dict({"bbox": [200, 200, 400, 600]}, bbox, (1000, 500)) == (400, 400)
+    assert vc._to_screen_point(1200, 400, (0, 0, 1920, 1080), (1280, 720)) == (1800, 600)
+
+    # 3. mock OpenAI 兼容端点 + 内存截屏，验证 locate_target / locate_pair / check_visual
+    monkeypatch.setenv("WINDOWS_MCP_VISION_BASE_URL", "https://api-inference.modelscope.cn/v1/")
+    monkeypatch.setenv("WINDOWS_MCP_VISION_API_KEY", "test-token")
+    monkeypatch.setenv("WINDOWS_MCP_VISION_MODEL", "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8")
+    monkeypatch.setattr(vc.escape_guard, "check", Mock())
+
+    blank = PILImage.new("RGB", (1920, 1080), (240, 240, 240))
+    monkeypatch.setattr(vc.ImageGrab, "grab", lambda bbox=None: blank if bbox is None else blank.crop(bbox))
+
+    replies = iter([
+        '```json\n{"found": true, "x": 500, "y": 500, "note": "交换机图标"}\n```',
+        '{"found": true, "from": [200, 300], "to": [600, 500], "note": "拖入画布"}',
+        '{"pass": false, "answer": "柱形图遮挡了 B 列数字"}',
+    ])
+
+    class FakeResp:
+        status_code = 200
+        text = ""
+
+        def __init__(self, content):
+            self._content = content
+
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    monkeypatch.setattr(vc.requests, "post", lambda *a, **k: FakeResp(next(replies)))
+
+    # 4. 在 Batch 中串联测试 visual_click / visual_drag / visual_check(must_pass=True)
+    owner = SimpleNamespace(
+        cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+        interaction_epoch=0, checked_epoch=0,
+        checkpoint_current=Mock(), record_step_current=Mock(),
+    )
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda step, c: ("eNSP_Client", 50, None))
+    click_mock = Mock(return_value="click(960,540,transient(leftx1))")
+    drag_mock = Mock(return_value="drag([384,324]->[1152,540],transient-drag)")
+    monkeypatch.setattr(batch, "_fast_click", click_mock)
+    monkeypatch.setattr(batch, "_fast_drag", drag_mock)
+
+    parsed = batch._parse_steps([
+        {"op": "visual_click", "text": "左侧交换机图标", "wait_after": 0},
+        {"op": "visual_drag", "from_target": "S3700交换机", "to_target": "画布中央", "wait_after": 0},
+        {"op": "visual_check", "expect": "柱形图没有遮挡任何数据", "must_pass": True, "as": "chart_ok"},
+    ])
+    batch._validate_input_steps(parsed)
+    assert parsed[0]["target"] == "左侧交换机图标"
+    assert parsed[2]["question"] == "柱形图没有遮挡任何数据"
+
+    cfg = {}
+    out1 = batch._run_step(SimpleNamespace(), owner, parsed[0], ctx_cfg=cfg)
+    assert "visual_click('左侧交换机图标'@960,540" in out1
+    assert click_mock.call_args.args[2]["loc"] == [960, 540]
+
+    out2 = batch._run_step(SimpleNamespace(), owner, parsed[1], ctx_cfg=cfg)
+    assert "visual_drag" in out2
+    assert drag_mock.call_args.args[2]["from_loc"] == [384, 324]
+    assert drag_mock.call_args.args[2]["loc"] == [1152, 540]
+
+    with pytest.raises(batch._BatchYield, match="VISUAL_CHECK_FAILED"):
+        batch._run_step(SimpleNamespace(), owner, parsed[2], ctx_cfg=cfg)
+    assert cfg["collected"]["chart_ok"]["pass"] is False
+    assert "遮挡" in cfg["collected"]["chart_ok"]["answer"]
+
 
 
 
