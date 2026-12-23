@@ -31,6 +31,14 @@ pwsh.exe -NoProfile -NonInteractive -File ".\custom\setup.ps1" -ExportClients "%
 if errorlevel 1 goto :fail
 echo Config snippets are ready in "%CD%\%target%".
 echo Merge only the entry you need. No client settings were changed.
+echo.
+if exist "%USERPROFILE%\.windows-mcp\vision.toml" (
+  echo [OK] Optional Fast Vision config detected: "%USERPROFILE%\.windows-mcp\vision.toml"
+) else (
+  echo [Optional] Want faster visual click/drag/check without heavy screenshot round-trips?
+  echo            Run "Setup-Vision.cmd" ^(10s setup, supports free ModelScope Qwen4-35B-A3B^).
+  echo            Completely optional - Windows-MCP works normally without it.
+)
 popd
 if "%pauseAfter%"=="1" pause
 exit /b 0

@@ -1071,19 +1071,44 @@ def test_route_a_four_leak_fixes(monkeypatch):
     assert cfg_xl["last_input_hwnd"] == 303
 
 
-def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch):
-    """覆盖路线 B 快视觉小脑模块与 Batch 集成：未配置提示、坐标换算、visual_click/visual_drag/visual_check 闭环。"""
+def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch, tmp_path):
+    """覆盖路线 B 快视觉小脑模块与 Batch 集成：未配置提示、vision.toml 配置加载、坐标换算、visual_click/visual_drag/visual_check 闭环。"""
     import io
     from PIL import Image as PILImage
     from windows_mcp.desktop import vision_cerebellum as vc
 
-    # 1. 未配置环境变量时 get_config 返回 None，调用抛出 VisionNotConfigured
+    # 1. 未配置环境变量且无 vision.toml 时 get_config 返回 None，调用抛出 VisionNotConfigured
     for key in ("WINDOWS_MCP_VISION_BASE_URL", "WINDOWS_MCP_VISION_API_KEY", "WINDOWS_MCP_VISION_MODEL"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("WINDOWS_MCP_VISION_CONFIG", str(tmp_path / "missing.toml"))
     assert vc.get_config() is None
     assert vc.is_configured() is False
     with pytest.raises(vc.VisionNotConfigured):
         vc._call_vision_api("hi", b"jpeg")
+
+    # 1b. 本机 ~/.windows-mcp/vision.toml 读取、环境变量覆盖与 enabled=false 禁用
+    vtoml = tmp_path / "vision.toml"
+    vtoml.write_text(
+        '[vision]\nenabled = true\nbase_url = "https://api-inference.modelscope.cn/v1/"\n'
+        'api_key = "file-tok"\nmodel = "Qwen/Qwen4-35B-A3B"\ntimeout = 12.0\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WINDOWS_MCP_VISION_CONFIG", str(vtoml))
+    cfg_file = vc.get_config()
+    assert cfg_file is not None
+    assert cfg_file["endpoint"] == "https://api-inference.modelscope.cn/v1/chat/completions"
+    assert cfg_file["api_key"] == "file-tok"
+    assert cfg_file["model"] == "Qwen/Qwen4-35B-A3B"
+    assert cfg_file["timeout"] == pytest.approx(12.0)
+
+    # 环境变量单字段覆盖配置文件
+    monkeypatch.setenv("WINDOWS_MCP_VISION_MODEL", "Qwen/Qwen3.5-35B-A3B")
+    assert vc.get_config()["model"] == "Qwen/Qwen3.5-35B-A3B"
+    monkeypatch.delenv("WINDOWS_MCP_VISION_MODEL", raising=False)
+
+    # enabled=false 静默关闭
+    vtoml.write_text('[vision]\nenabled = false\nbase_url = "https://x/v1"\napi_key = "k"\nmodel = "m"\n', encoding="utf-8")
+    assert vc.get_config() is None
 
     # 2. 坐标换算：[0, 1000] 归一化、bbox 中心点、以及超 1000 像素坐标兜底
     bbox = (100, 200, 1000, 500)  # ox=100, oy=200, w=1000, h=500

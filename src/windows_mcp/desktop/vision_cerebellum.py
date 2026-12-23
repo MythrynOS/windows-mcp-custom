@@ -7,10 +7,10 @@
   （Qwen3-VL / Qwen2.5-VL）、智谱 GLM-4V-Flash、阿里云百炼、Gemini OpenAI 兼容端点及本地 Ollama。
 - 零额外重依赖（直接复用项目已安装的 requests 与 Pillow）；未配置环境变量时静默关闭、零开销。
 
-环境变量配置：
+环境变量或配置文件（优先级：环境变量 > ~/.windows-mcp/vision.toml > ~/.windows-mcp/config.toml [vision]）：
 - WINDOWS_MCP_VISION_BASE_URL : OpenAI 兼容基础地址，例如 https://api-inference.modelscope.cn/v1/
 - WINDOWS_MCP_VISION_API_KEY  : 接口密钥 / Access Token（本地 Ollama 可填任意非空字符串）
-- WINDOWS_MCP_VISION_MODEL    : 视觉模型 ID，例如 Qwen/Qwen3-VL-30B-A3B-Instruct-FP8
+- WINDOWS_MCP_VISION_MODEL    : 视觉模型 ID，例如 Qwen/Qwen4-35B-A3B
 - WINDOWS_MCP_VISION_TIMEOUT  : 可选请求超时秒数（默认 15.0）
 """
 
@@ -20,8 +20,10 @@ import base64
 import io
 import json
 import os
+from pathlib import Path
 import re
 import time
+import tomllib
 from typing import Any
 
 import requests
@@ -38,16 +40,55 @@ class VisionNotConfigured(RuntimeError):
     """未配置快视觉小脑环境变量时抛出，提示调用方优雅回退。"""
 
 
+def _default_config_paths() -> list[Path]:
+    """返回快视觉小脑本地配置文件搜索路径（按优先级排序）。"""
+    override = (os.environ.get("WINDOWS_MCP_VISION_CONFIG") or "").strip()
+    if override:
+        return [Path(override)]
+    base = Path.home() / ".windows-mcp"
+    return [base / "vision.toml", base / "config.toml"]
+
+
+def _load_file_config() -> dict[str, Any]:
+    """从本机用户私密目录读取 [vision]（或 vision.toml 顶层）配置，失败静默忽略。"""
+    for path in _default_config_paths():
+        try:
+            if not path.is_file():
+                continue
+            raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        section = raw.get("vision") if isinstance(raw.get("vision"), dict) else raw
+        if not isinstance(section, dict):
+            continue
+        if section.get("enabled") is False:
+            return {"enabled": False}
+        if any(section.get(k) for k in ("base_url", "api_key", "model")):
+            return dict(section)
+    return {}
+
+
 def get_config() -> dict[str, Any] | None:
-    """读取快视觉小脑配置；三项核心环境变量任一缺失则返回 None。"""
-    base_url = (os.environ.get("WINDOWS_MCP_VISION_BASE_URL") or "").strip().rstrip("/")
-    api_key = (os.environ.get("WINDOWS_MCP_VISION_API_KEY") or "").strip()
-    model = (os.environ.get("WINDOWS_MCP_VISION_MODEL") or "").strip()
+    """读取快视觉小脑配置（环境变量优先，其次本机 ~/.windows-mcp/vision.toml 或 config.toml）；缺失核心项返回 None。"""
+    file_cfg = _load_file_config()
+    if file_cfg.get("enabled") is False and not (
+        os.environ.get("WINDOWS_MCP_VISION_BASE_URL")
+        and os.environ.get("WINDOWS_MCP_VISION_API_KEY")
+        and os.environ.get("WINDOWS_MCP_VISION_MODEL")
+    ):
+        return None
+
+    base_url = (os.environ.get("WINDOWS_MCP_VISION_BASE_URL") or str(file_cfg.get("base_url") or "")).strip().rstrip("/")
+    api_key = (os.environ.get("WINDOWS_MCP_VISION_API_KEY") or str(file_cfg.get("api_key") or "")).strip()
+    model = (os.environ.get("WINDOWS_MCP_VISION_MODEL") or str(file_cfg.get("model") or "")).strip()
     if not (base_url and api_key and model):
         return None
+    raw_timeout = os.environ.get("WINDOWS_MCP_VISION_TIMEOUT") or file_cfg.get("timeout") or _DEFAULT_TIMEOUT
     try:
-        timeout = max(3.0, min(60.0, float(os.environ.get("WINDOWS_MCP_VISION_TIMEOUT") or _DEFAULT_TIMEOUT)))
-    except ValueError:
+        timeout = max(3.0, min(60.0, float(raw_timeout)))
+    except (TypeError, ValueError):
         timeout = _DEFAULT_TIMEOUT
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     return {
@@ -60,6 +101,20 @@ def get_config() -> dict[str, Any] | None:
 
 def is_configured() -> bool:
     return get_config() is not None
+
+
+def test_connection() -> dict[str, Any]:
+    """发送一张极小 64x64 纯色测试图验证当前视觉配置是否连通且支持多模态识图。"""
+    img = PILImage.new("RGB", (64, 64), (30, 120, 220))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    prompt = '这是一张连通性测试图。请仅回复 JSON：{"ok": true, "color": "图片主色中文名"}'
+    reply, elapsed = _call_vision_api(prompt, buf.getvalue(), max_tokens=64)
+    return {
+        "ok": True,
+        "elapsed": round(elapsed, 2),
+        "reply": reply.strip()[:120],
+    }
 
 
 def _capture_for_vision(

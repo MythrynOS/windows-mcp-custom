@@ -196,3 +196,9 @@ if ($PrintSnippets) {
 }
 
 Write-Host "`n完成！如 Antigravity 正在运行，请重启一次以加载新的配置。"
+$VisionTomlPath = Join-Path $HOME ".windows-mcp\vision.toml"
+if (Test-Path -LiteralPath $VisionTomlPath) {
+    Write-Host "[已启用] 快视觉小脑配置：$VisionTomlPath" -ForegroundColor Green
+} else {
+    Write-Host "[可选加速] 如需免费快视觉定位/验收加速（支持魔搭 Qwen4-35B-A3B，不配也可正常使用），请运行根目录 Setup-Vision.cmd 或 .\custom\setup-vision.ps1。" -ForegroundColor Cyan
+}
