@@ -8,6 +8,7 @@ from fastmcp import FastMCP
 
 from . import batch as batch_mod
 from . import dstate, input, ocr, vision
+from . import window_state as winstate
 from .screen import shoot
 
 mcp = FastMCP(
@@ -73,6 +74,13 @@ def desktop_state(max_windows: int = 12) -> dict:
 def screenshot(region: str | None = None) -> dict:
     """截屏（全屏或区域），返回文件路径。供调用方 read_image 查看后自行清理。"""
     return {"ok": True, "path": shoot(region)}
+
+
+@mcp.tool
+def window_state(diff: bool = True) -> dict:
+    """窗口状态（增量化）：首调返回全量，后续返回与上一帧的 diff
+    （added/removed/changed），大幅节省回传体量。diff=False 强制全量。"""
+    return winstate.state(diff=diff)
 
 
 @mcp.tool

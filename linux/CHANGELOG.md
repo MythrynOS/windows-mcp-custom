@@ -76,6 +76,16 @@
 - **修复**：vision.py 的独立 grim 调用未走 screen 层 Wayland 环境自愈（宿主进程无 WAYLAND_DISPLAY 时失败）→ 统一复用 wayland_env()
 - **精度判据（诚实）**：小图标目标落点偏移 ≤30px（大目标可用）；文字目标应优先走 OCR 的 click_text（±1px）
 
+### linux-v1.4.1 增补（2026-12-24 00:25）—— issue #5 两块差距补齐
+
+- **Esc 急停守望落地**（estop.py）：batch 执行期间自动布防 evdev 守望线程（非阻塞读 /dev/input/event*，
+  命中 EV_KEY code=1 按下即置位），动作间检查中止整批，回传 aborted/aborted_at/abort_reason=esc_estop；
+  平时无线程零开销。真机验证：batch 三步 sleep 中 0.4s 注入物理 Esc → 0.8s 中止（原需 1.8s），aborted_at=1；
+  无急停时正常 batch 不受影响。依赖：用户在 input 组（/dev/input/event* 可读），不可读时自动降级照跑。
+- **window_state 增量化落地**（window_state.py）：首调全量（11 窗口实测），后续返回与上一帧的
+  added/removed/changed diff，地址为主键、焦点/位置/尺寸/标题任一变化即报。工具面 11 个。
+- 修一个命名冲突：server.py 工具函数 window_state 遮蔽同名模块 → import 别名 winstate。
+
 ---
 
 ### 历史里程碑（内部代号，对应本仓提交）
