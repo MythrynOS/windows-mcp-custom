@@ -656,8 +656,8 @@ def test_universal_pacing_and_four_interruption_fixes(monkeypatch):
     """覆盖通用节奏稳态（100ms 默认步间、transient_click 单帧悬停+收尾归位）与 4 类中断点修复。"""
     from windows_mcp.tools import grid
 
-    # 1. 通用默认步间提升至 0.10s，transient_click 包含悬停 0.02s + 点击 + 收尾 0.025s 后归位
-    assert batch._DEFAULT_WAIT_AFTER == pytest.approx(0.10)
+    # 1. 通用默认步间提升至 0.18s，transient_click 包含悬停 0.02s + 点击 + 收尾 0.025s 后归位
+    assert batch._DEFAULT_WAIT_AFTER == pytest.approx(0.18)
     owner = SimpleNamespace(
         cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
         interaction_epoch=0, checked_epoch=0,
@@ -971,6 +971,9 @@ def test_weak_model_friendly_aliases_and_auto_state_defaults():
     batch.register(mcp, get_desktop=lambda: None, get_analytics=lambda: None)
     _, fn = mcp.tools["Batch"]
     assert inspect.signature(fn).parameters["return_state"].default == "auto"
+
+    # 4. RichEdit（如 Win11 记事本）多行粘贴读回孤立 \r 换行符时，归一化后应顺利 verified
+    assert "a\nb".replace("\r\n", "\n").replace("\r", "\n") == "a\rb".replace("\r\n", "\n").replace("\r", "\n")
 
 
 

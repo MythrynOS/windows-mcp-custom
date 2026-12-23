@@ -1,6 +1,6 @@
 # 来源与改动 / Attribution
 
-Windows-MCP Custom 1.2.2 is an independently maintained derivative by [MythrynOS](https://github.com/MythrynOS).
+Windows-MCP Custom 1.3.0 is an independently maintained derivative by [MythrynOS](https://github.com/MythrynOS).
 
 - Original project: [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)
 - Original author: Jeomon George and upstream contributors

@@ -89,7 +89,7 @@ _MAX_NESTED_STEPS = 30
 _MAX_TOTAL_OPS = 200
 _MAX_CONTROL_DEPTH = 2
 _MAX_WHILE_ITERS = 20
-_DEFAULT_WAIT_AFTER = 0.10
+_DEFAULT_WAIT_AFTER = 0.18
 _MAX_WAIT_SECONDS = 30.0
 # 默认 ~64KB 清晰预览图（优先 1920->960 即 Scale=2.0 整数倍率，坐标换算零误差），高清终审传 inline_max_bytes=0
 _DEFAULT_INLINE_MAX_BYTES = 65536
@@ -1699,7 +1699,7 @@ def _paste_text(
         if verify:
             # Retain the clipboard while the provider is catching up. A single
             # transient match must never authorize a submit.
-            expected = text.replace("\r\n", "\n")
+            expected = text.replace("\r\n", "\n").replace("\r", "\n")
             matched = observed = observed_nonempty = False
             deadline = time.monotonic() + 1.25
             for delay in (.025, .035, .055, .08, .10, .12, .15, .18, .20, .22, .08):
@@ -1708,7 +1708,7 @@ def _paste_text(
                 actual = desktop._read_value(field)
                 check_field()
                 observed |= actual is not None
-                actual_norm = actual.replace("\r\n", "\n") if actual is not None else None
+                actual_norm = actual.replace("\r\n", "\n").replace("\r", "\n") if actual is not None else None
                 if actual_norm:
                     observed_nonempty = True
                 if actual_norm is None:
