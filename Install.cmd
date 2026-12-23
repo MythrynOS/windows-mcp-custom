@@ -36,7 +36,7 @@ if exist "%USERPROFILE%\.windows-mcp\vision.toml" (
   echo [OK] Optional Fast Vision config detected: "%USERPROFILE%\.windows-mcp\vision.toml"
 ) else (
   echo [Optional] Want faster visual click/drag/check without heavy screenshot round-trips?
-  echo            Run "Setup-Vision.cmd" ^(10s setup, supports free ModelScope Qwen4-35B-A3B^).
+  echo            Run "Setup-Vision.cmd" ^(10s setup, supports free ModelScope Qwen3.8-Flash-Next^).
   echo            Completely optional - Windows-MCP works normally without it.
 )
 popd

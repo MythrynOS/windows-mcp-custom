@@ -50,7 +50,7 @@ if (Test-Path -LiteralPath $VisionToml) {
 
 Write-Host ""
 Write-Host "请选择视觉模型提供方（直接回车默认选 1）："
-Write-Host "  [1] 魔搭 ModelScope（推荐·每日免费额度，国内直连，默认 Qwen/Qwen4-35B-A3B）"
+Write-Host "  [1] 魔搭 ModelScope（推荐·每日免费额度，国内直连，默认 Qwen/Qwen3.8-Flash-Next + Qwen4 热备）"
 Write-Host "  [2] 智谱开放平台（免费 GLM-4V-Flash）"
 Write-Host "  [3] 阿里云百炼 DashScope（Qwen-VL 系列）"
 Write-Host "  [4] 本地 Ollama（完全离线，免 Key）"
@@ -108,17 +108,19 @@ if ($choice -eq "6") {
 
 $baseUrl = ""
 $defaultModel = ""
+$fallbackModels = @()
 $apiKey = ""
 $hintUrl = ""
 
 switch ($choice) {
     "1" {
         $baseUrl = "https://api-inference.modelscope.cn/v1/"
-        $defaultModel = "Qwen/Qwen4-35B-A3B"
+        $defaultModel = "Qwen/Qwen3.8-Flash-Next"
+        $fallbackModels = @("Qwen/Qwen4-35B-A3B")
         $hintUrl = "https://www.modelscope.cn/my/myaccesstoken"
         Write-Host ""
         Write-Host "魔搭免费访问令牌获取页：$hintUrl" -ForegroundColor Cyan
-        Write-Host "（需登录、完成邮箱验证并绑定阿里云账号；备选模型：PaddlePaddle/ERNIE-4.5-VL-28B-A3B-PT）" -ForegroundColor DarkGray
+        Write-Host "（需登录、完成邮箱验证并绑定阿里云账号；已自动配置 Qwen/Qwen4-35B-A3B 为热备模型）" -ForegroundColor DarkGray
     }
     "2" {
         $baseUrl = "https://open.bigmodel.cn/api/paas/v4/"
@@ -173,6 +175,12 @@ if (-not (Test-Path -LiteralPath $UserDir)) {
     New-Item -ItemType Directory -Path $UserDir -Force | Out-Null
 }
 
+$fbLine = ""
+if ($fallbackModels.Count -gt 0) {
+    $fbJoined = ($fallbackModels | ForEach-Object { Write-TomlString $_ }) -join ", "
+    $fbLine = "`nfallback_models = [$fbJoined]"
+}
+
 $tomlContent = @"
 # Windows-MCP Custom 本机快视觉小脑配置（仅存于当前用户目录，切勿分享或提交到 Git）
 # 环境变量 WINDOWS_MCP_VISION_* 优先级高于此文件。
@@ -181,7 +189,7 @@ $tomlContent = @"
 enabled = true
 base_url = $(Write-TomlString $baseUrl)
 api_key = $(Write-TomlString $apiKey)
-model = $(Write-TomlString $model)
+model = $(Write-TomlString $model)$fbLine
 timeout = 15.0
 "@
 

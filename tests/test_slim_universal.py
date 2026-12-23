@@ -1110,6 +1110,31 @@ def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch, tmp_path):
     vtoml.write_text('[vision]\nenabled = false\nbase_url = "https://x/v1"\napi_key = "k"\nmodel = "m"\n', encoding="utf-8")
     assert vc.get_config() is None
 
+    # 1c. 主模型遇到 429 时无缝切到 fallback_models 热备模型
+    vtoml.write_text(
+        '[vision]\nenabled = true\nbase_url = "https://api-inference.modelscope.cn/v1/"\n'
+        'api_key = "file-tok"\nmodel = "Qwen/Qwen3.8-Flash-Next"\n'
+        'fallback_models = ["Qwen/Qwen4-35B-A3B"]\n',
+        encoding="utf-8",
+    )
+    tried_models = []
+
+    def fake_post_fb(url, headers=None, json=None, timeout=15):
+        tried_models.append(json["model"])
+        if json["model"] == "Qwen/Qwen3.8-Flash-Next":
+            return SimpleNamespace(status_code=429, text="Too many requests", json=lambda: {})
+        return SimpleNamespace(
+            status_code=200,
+            text="",
+            json=lambda: {"choices": [{"message": {"content": '{"ok": true}'}}]},
+        )
+
+    monkeypatch.setattr(vc.escape_guard, "check", Mock())
+    monkeypatch.setattr(vc.requests, "post", fake_post_fb)
+    reply_fb, _ = vc._call_vision_api("ping", b"jpg")
+    assert reply_fb == '{"ok": true}'
+    assert tried_models == ["Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen4-35B-A3B"]
+
     # 2. 坐标换算：[0, 1000] 归一化、bbox 中心点、以及超 1000 像素坐标兜底
     bbox = (100, 200, 1000, 500)  # ox=100, oy=200, w=1000, h=500
     assert vc._to_screen_point(500, 500, bbox, (1000, 500)) == (600, 450)

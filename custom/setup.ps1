@@ -200,5 +200,5 @@ $VisionTomlPath = Join-Path $HOME ".windows-mcp\vision.toml"
 if (Test-Path -LiteralPath $VisionTomlPath) {
     Write-Host "[已启用] 快视觉小脑配置：$VisionTomlPath" -ForegroundColor Green
 } else {
-    Write-Host "[可选加速] 如需免费快视觉定位/验收加速（支持魔搭 Qwen4-35B-A3B，不配也可正常使用），请运行根目录 Setup-Vision.cmd 或 .\custom\setup-vision.ps1。" -ForegroundColor Cyan
+    Write-Host "[可选加速] 如需免费快视觉定位/验收加速（支持魔搭免费视觉模型，不配也可正常使用），请运行根目录 Setup-Vision.cmd 或 .\custom\setup-vision.ps1。" -ForegroundColor Cyan
 }

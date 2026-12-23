@@ -90,11 +90,20 @@ def get_config() -> dict[str, Any] | None:
         timeout = max(3.0, min(60.0, float(raw_timeout)))
     except (TypeError, ValueError):
         timeout = _DEFAULT_TIMEOUT
+    raw_fallbacks = os.environ.get("WINDOWS_MCP_VISION_FALLBACK_MODELS")
+    if raw_fallbacks is not None:
+        fallbacks = [m.strip() for m in raw_fallbacks.split(",") if m.strip() and m.strip() != model]
+    else:
+        fb_raw = file_cfg.get("fallback_models") or []
+        if isinstance(fb_raw, str):
+            fb_raw = [m.strip() for m in fb_raw.split(",")]
+        fallbacks = [str(m).strip() for m in fb_raw if str(m).strip() and str(m).strip() != model]
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     return {
         "endpoint": endpoint,
         "api_key": api_key,
         "model": model,
+        "fallback_models": fallbacks,
         "timeout": timeout,
     }
 
@@ -219,11 +228,11 @@ def _call_vision_api(prompt: str, jpeg_bytes: bytes, *, max_tokens: int = 256) -
         )
     escape_guard.check()
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    payload: dict[str, Any] = {
+    base_payload: dict[str, Any] = {
         "model": cfg["model"],
         "temperature": 0.0,
         "max_tokens": max_tokens,
-        # 对 Qwen4 等默认开启思考链的模型强制直出 JSON，避免 reasoning_content 耗尽 token 导致空回复与高延迟
+        # 对 Qwen4/Qwen3.8 等默认开启思考链的模型强制直出 JSON，避免 reasoning_content 耗尽 token 导致空回复与高延迟
         "enable_thinking": False,
         "messages": [
             {
@@ -239,23 +248,43 @@ def _call_vision_api(prompt: str, jpeg_bytes: bytes, *, max_tokens: int = 256) -
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
+    models_to_try = [cfg["model"], *cfg.get("fallback_models", [])]
     t0 = time.perf_counter()
     resp = None
-    for attempt in range(2):
-        escape_guard.check()
-        resp = requests.post(cfg["endpoint"], headers=headers, json=payload, timeout=cfg["timeout"])
-        escape_guard.check()
-        # 兼容不接受 enable_thinking 扩展字段的第三方 OpenAI 后端：首次 400 自动剥离并立即重试一次
-        if resp.status_code == 400 and "enable_thinking" in payload:
-            payload = {k: v for k, v in payload.items() if k != "enable_thinking"}
-            continue
-        # 瞬态排队限流 (429) 或网关抖动 (502/503) 短暂退避重试 1 次
-        if resp.status_code in (429, 502, 503) and attempt == 0:
-            time.sleep(0.9)
-            continue
-        break
+    last_err: Exception | None = None
+    for m_idx, current_model in enumerate(models_to_try):
+        payload = {**base_payload, "model": current_model}
+        for attempt in range(2):
+            escape_guard.check()
+            try:
+                resp = requests.post(cfg["endpoint"], headers=headers, json=payload, timeout=cfg["timeout"])
+            except requests.RequestException as exc:
+                last_err = exc
+                resp = None
+                if m_idx + 1 < len(models_to_try):
+                    break
+                if attempt == 0:
+                    time.sleep(0.8)
+                    continue
+                raise RuntimeError(f"视觉小脑网络请求失败: {exc}") from exc
+            escape_guard.check()
+            # 兼容不接受 enable_thinking 扩展字段的第三方 OpenAI 后端：首次 400 自动剥离并立即重试一次
+            if resp.status_code == 400 and "enable_thinking" in payload:
+                payload = {k: v for k, v in payload.items() if k != "enable_thinking"}
+                continue
+            # 遇到 429 限流或 502/503 抖动：若有热备模型直接无缝切换，否则短暂退避重试 1 次
+            if resp.status_code in (429, 502, 503):
+                if m_idx + 1 < len(models_to_try):
+                    break
+                if attempt == 0:
+                    time.sleep(0.9)
+                    continue
+            break
+        if resp is not None and resp.status_code < 400:
+            break
     elapsed = time.perf_counter() - t0
-    assert resp is not None
+    if resp is None:
+        raise RuntimeError(f"视觉小脑请求失败: {last_err}")
     if resp.status_code >= 400:
         body = (resp.text or "")[:240]
         raise RuntimeError(f"视觉小脑请求失败 (HTTP {resp.status_code}): {body}")
@@ -285,6 +314,7 @@ def locate_target(
     prompt = (
         "你是高精度桌面 GUI 坐标定位助手。请在截图中找出以下目标的精确点击中心点：\n"
         f"目标：{target}\n"
+        "重要规则：仅当画面中明确可见该目标时才返回 found=true；若对应菜单未展开或画面中不存在该目标，必须返回 found=false，严禁胡乱指向外观相似的其他图标。\n"
         "严格仅输出一个 JSON 对象，不要附加任何解释或 Markdown。\n"
         "坐标使用 0 到 1000 的归一化整数（左上角为 x=0,y=0；右下角为 x=1000,y=1000）。\n"
         '找到时输出：{"found": true, "x": 500, "y": 300, "note": "简短确认"}\n'

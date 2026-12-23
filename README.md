@@ -49,7 +49,7 @@ Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](
 
 不配置此项也可完整使用全部桌面自动化能力。如果你希望在自绘界面（如 eNSP、画图、复杂面板）中实现 **1–2 秒零落盘视觉点击、拖拽与验收**（大幅减少截图回传等待），可在安装后双击根目录的 **`Setup-Vision.cmd`**（或运行 `.\custom\setup-vision.ps1`）：
 
-1. 选择预设（推荐 `[1]` 魔搭 ModelScope，国内直连提供每日免费额度，内置最新原生多模态 `Qwen/Qwen4-35B-A3B`；也支持智谱 `glm-4v-flash`、阿里云百炼、本地 Ollama 或任意 OpenAI 兼容视觉接口）。
+1. 选择预设（推荐 `[1]` 魔搭 ModelScope，国内直连提供每日免费额度，默认 `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备；也支持智谱 `glm-4v-flash`、阿里云百炼、本地 Ollama 或任意 OpenAI 兼容视觉接口）。
 2. 粘贴访问令牌（魔搭获取页：[访问令牌](https://www.modelscope.cn/my/myaccesstoken)），脚本会自动保存到本机私密目录 `%USERPROFILE%\.windows-mcp\vision.toml` 并现场测通。
 3. **一次配置，所有 AI 客户端（Antigravity / Codex / Cursor / Claude / DSH）自动共享**，绝不写入仓库或导出配置片段。随时可再次运行 `Setup-Vision.cmd` 切换模型或关闭。
 
