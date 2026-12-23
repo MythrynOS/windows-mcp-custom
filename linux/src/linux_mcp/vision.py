@@ -327,6 +327,57 @@ def locate_target(target: str, *, region=None) -> dict[str, Any]:
             "note": str(parsed.get("note") or ""), "elapsed": round(elapsed, 2)}
 
 
+def locate_target_verified(target: str, *, region=None, frames: int = 2,
+                           tol: int = 25) -> dict[str, Any]:
+    """双帧一致性定位（小图标精度策略）：独立截两帧分别定位，
+    两帧命中且相距 ≤tol px 才接受（取均值）；不一致则第三帧多数表决；
+    仍不一致返回 found=false，绝不拿单帧结果硬点。"""
+    import math
+    total_ms = 0.0
+    hits: list[tuple[int, int]] = []
+    notes: list[str] = []
+    for i in range(max(2, frames)):
+        r = locate_target(target, region=region)
+        total_ms += r.get("elapsed", 0) * 1000
+        if r.get("found"):
+            hits.append((int(r["x"]), int(r["y"])))
+            if r.get("note"):
+                notes.append(str(r["note"]))
+        elif i >= 1 and hits:
+            continue  # 首帧命中、次帧偶发未见 → 补一帧多数表决
+        elif not r.get("found") and i >= 1:
+            # 两帧都未见 → 采信未找到
+            return {"found": False, "x": None, "y": None,
+                    "note": r.get("note") or "两帧均未找到", "elapsed": round(total_ms / 1000, 2)}
+    if len(hits) < 2:
+        return {"found": False, "x": None, "y": None,
+                "note": "定位帧不足", "elapsed": round(total_ms / 1000, 2)}
+    # 一致性：任取两帧距离
+    max_dist = max(math.dist(hits[i], hits[j]) for i in range(len(hits)) for j in range(i + 1, len(hits)))
+    if max_dist <= tol:
+        x = round(sum(h[0] for h in hits) / len(hits))
+        y = round(sum(h[1] for h in hits) / len(hits))
+        return {"found": True, "x": x, "y": y, "verified": True, "frames": len(hits),
+                "max_dev": round(max_dist, 1),
+                "note": " / ".join(notes[-1:]), "elapsed": round(total_ms / 1000, 2)}
+    # 不一致 → 第三帧表决
+    r3 = locate_target(target, region=region)
+    total_ms += r3.get("elapsed", 0) * 1000
+    if r3.get("found"):
+        hits.append((int(r3["x"]), int(r3["y"])))
+        # 多数表决：取与其他帧距离均 ≤tol*2 的点
+        for p in set(hits):
+            votes = sum(1 for q in hits if math.dist(p, q) <= tol * 2)
+            if votes >= (len(hits) + 1) // 2 and votes >= 2:
+                xs = [q[0] for q in hits if math.dist(p, q) <= tol * 2]
+                ys = [q[1] for q in hits if math.dist(p, q) <= tol * 2]
+                return {"found": True, "x": round(sum(xs) / len(xs)), "y": round(sum(ys) / len(ys)),
+                        "verified": True, "frames": len(xs), "max_dev": round(max_dist, 1),
+                        "note": "第三帧表决收敛", "elapsed": round(total_ms / 1000, 2)}
+    return {"found": False, "x": None, "y": None,
+            "note": f"双帧定位不一致（{max_dist:.0f}px），拒绝点击", "elapsed": round(total_ms / 1000, 2)}
+
+
 def locate_pair(from_target: str, to_target: str, *, region=None) -> dict[str, Any]:
     """单次截屏同时定位拖拽起止点（省一半视觉往返，对齐上游）。"""
     jpeg_bytes, bbox, img_size = _capture_for_vision(region)

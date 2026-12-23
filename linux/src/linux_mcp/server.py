@@ -84,10 +84,13 @@ def window_state(diff: bool = True) -> dict:
 
 
 @mcp.tool
-def visual_click(target: str, region: list[int] | None = None, do_click: bool = True) -> dict:
+def visual_click(target: str, region: list[int] | None = None, do_click: bool = True,
+                 verify: bool = True) -> dict:
     """快视觉小脑：用免费识图模型在屏幕上定位自绘/无 a11y 的目标并点击其中心。
-    target 用自然语言描述（如「左下角的蓝色发送按钮」）。未配置时返回配置指引。"""
-    hit = vision.locate_target(target, region=region)
+    target 用自然语言描述（如「左下角的蓝色发送按钮」）。
+    verify=True 默认双帧一致性校验：两帧独立定位相距 ≤25px 才点击，不一致拒绝点击。"""
+    hit = (vision.locate_target_verified(target, region=region) if verify
+           else vision.locate_target(target, region=region))
     if not hit.get("found"):
         return {"ok": False, **hit}
     if do_click:

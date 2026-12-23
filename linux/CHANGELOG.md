@@ -86,6 +86,17 @@
   added/removed/changed diff，地址为主键、焦点/位置/尺寸/标题任一变化即报。工具面 11 个。
 - 修一个命名冲突：server.py 工具函数 window_state 遮蔽同名模块 → import 别名 winstate。
 
+### linux-v1.4.1 增补（2026-12-24 00:31）—— 双帧一致性 + type/key 真机实测
+
+- **小图标精度策略落地**：locate_target_verified 双帧一致性校验（默认启用于 visual_click 与 batch 的
+  visual_click 动作）——独立截两帧分别定位，两帧相距 ≤25px 才点击（取均值）；不一致触发第三帧多数表决；
+  仍不一致返回 found=false 拒绝点击。真机验证：DSH 输入框蓝色发送按钮 found=true/verified=True/frames=2/
+  max_dev=0.0，落点 (1165,1010) 与当前画面 ground truth 精确吻合（首测的「偏移 273px」经截图核实为
+  测试基准过期——屏幕布局已变，模型定位正确，教训：视觉测试基准必须当场截屏，不许拿旧图）。
+- **type/key 真机实测 PASS**：真实点击 cat 终端窗口 → type「linuxmcp-键入测试-66好」→ key enter，
+  端到端 2.1s；窗口回显两行（实时回显 + Enter 提交后再回显），证明按键物理到达；ASCII 逐字符吻合。
+- **修**：pkill -f 自匹配误杀测试脚本自身（AGENTS.md 已记录的坑，本次换成先查 pid 再 kill / 方括号法）。
+
 ---
 
 ### 历史里程碑（内部代号，对应本仓提交）

@@ -42,7 +42,9 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                     step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}
                 elif op == "visual_click":
                     from . import vision
-                    hit = vision.locate_target(act["target"], region=act.get("region"))
+                    hit = (vision.locate_target_verified(act["target"], region=act.get("region"))
+                           if act.get("verify", True)
+                           else vision.locate_target(act["target"], region=act.get("region")))
                     if not hit.get("found"):
                         raise LookupError(f"视觉小脑未找到目标: {act['target']!r} ({hit.get('note', '')})")
                     input.click(hit["x"], hit["y"])
