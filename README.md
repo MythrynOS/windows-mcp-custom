@@ -4,14 +4,10 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
-### 1.3.0 更新
+### 1.3.1 更新
 
-- **精简 6 工具 Batch-First 入口 & 智能“睁眼”状态**：默认导出精简为 6 个核心桌面工具（`Batch`、`WindowState`、`Screenshot`、`Clipboard`、`DisplayInventory`、`ControlStatus`），防止任意强弱模型退化成反复单步点击；`Batch` 默认 `return_state="auto"`，不附图或失败时自动在限时内回传精简控件 Diff 与 `Fg` 前台窗口名，彻底告别“闭眼盲猜”。
-- **速度与精度同步跃升**：
-  - 按控件类型精准裁剪 UIA 跨进程探测（静态节点 0 次冗余 COM 调用），纯截图路径不再白扫双树；
-  - 预览图默认叠加极细每 `100px` 真实屏幕坐标标尺（`Ruler=ScreenCoords`），看 1 张图即可一次点准；高清终审（`inline_max_bytes=0` / `save_path` / `release_after=true`）保持纯净无标尺原图；
-  - 新增按需纯文本读字 `read_ocr`（专为命令行终端、日志、弹窗纯文字省掉额外读图轮次，不替代精细看图）。
-- **更从容的节奏与强兼容弱模型**：常规默认步间调整至 `180ms`（单步仍可用 `wait_after` 自由覆盖）；全面兼容 `drag(from/to/loc+to)`、`hotkey`、`sleep`/`seconds`、`double_click`、`right_click`、`x/y` 拆写及无 `loc` 的 `type`；修复 RichEdit 多行粘贴 `\r` 换行比对、放宽单批预算至 `200` 步并移除残留 `[OWNED_POPUP]` 硬暂停。
+- **修复实体 `Esc` 急停后永久锁死 Bug**：此前触发一次实体 `Esc` 后，即便用户亲自打字发出新指令并过空闲冷却，也会持续报错 `ESC_ABORT` 直到重启 MCP；现只要用户本人进行物理点击/回车发送新指令并松手就绪，下一次调用即自动优雅解锁（急停后若用户未操作，AI 任何重试仍被严格拦截）。
+- **延续 1.3.0 全部核心升级**：精简 6 工具 Batch-First 入口、`Batch` 默认 `return_state="auto"` 睁眼状态与 `Fg` 窗口名、按类型裁剪 UIA 加速、预览图每 `100px` 屏幕坐标标尺（终审保持纯净无标尺原图）、按需纯文本 `read_ocr`、`180ms` 稳态步间及全面弱模型自然别名兼容。
 
 安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。按实体 Esc 可随时停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
 
