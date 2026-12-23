@@ -4,11 +4,10 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
-### 1.4.0 更新
+### 1.4.1 更新
 
-- **新增可插拔「免费快视觉小脑」（可选，零侵入）**：内置 [Setup-Vision.cmd](Setup-Vision.cmd) 10 秒向导与本机共享私密配置（`%USERPROFILE%\.windows-mcp\vision.toml`，绝不入库）。开启后 `Batch` 自动透出 `[Vision=ON]`，支持零落盘 `visual_click` / `visual_drag` / `visual_check`（默认适配免费魔搭 ModelScope `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备，也兼容智谱、百炼、本地 Ollama 及任意 OpenAI 兼容视觉接口）。**不仅能大幅减少截图读图等待，更重要的是显著提升自绘控件、色盘、极小图标与视觉验收的完成质量**；对无视觉或视觉较弱的 AI 模型提升尤为明显。不配置时自动保持默认纯本地模式，零额外开销。
-- **底层提速与消除高频误拦截**：常规步间优化至 `120ms`、`auto` 扫描压缩至 `0.25s`；修复开启 pipeline 时同窗口切页改标题误报 `[FOCUS_CHANGED]`；修复 `select_cell(sheet=...)` 跨表跳转漏表名、表格单元格 `paste(clear=true)` 误全选整表、自绘黑窗/终端静态只读值触发 `[PASTE_MISMATCH]`、资源管理器文件行双击被拦截，以及多个完全同名窗口 `[WINDOW_AMBIGUOUS]` 死锁（优先锁定当前前台窗口）。
-- **延续 1.3.x 稳定底座**：精简 6 工具 Batch-First 入口、实体 `Esc` 急停与自动解锁、`read_ocr` 纯文本读屏、预览图 `100px` 屏幕坐标标尺及弱模型自然别名兼容。
+- **已配置视觉小脑时自动注入“视觉优先”策略**：当检测到本机已启用快视觉小脑（`~/.windows-mcp/vision.toml` 或环境变量）时，MCP 启动会自动向全局 `instructions` 与 `Batch` 描述注入双语优先引导，确保任意客户端（Codex / Antigravity / Cursor / Claude / DSH）换新会话也能自动优先用 `visual_click` / `visual_drag` / `visual_check` 处理自绘图标、色盘、画布与画面验收（标准控件仍走 UIA、表格仍走 `paste_grid`/`read_cells`）；未配置时零改动、完全不干扰默认纯本地模式。
+- **延续 1.4.0 全部核心升级**：`Setup-Vision.cmd` 10 秒免费视觉配置向导（默认魔搭 `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备）、`120ms` 步间与 `0.25s` 扫描提速，以及同窗切页改标题、`select_cell` 跨表前缀、表格 `paste`、自绘终端粘贴与同名多窗口死锁修复。
 
 安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。按实体 Esc 可随时停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
 

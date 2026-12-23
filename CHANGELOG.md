@@ -1,5 +1,11 @@
 # Windows-MCP Custom
 
+## 1.4.1 · 视觉优先自动引导补丁
+
+[最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)
+
+- 当本机已配置并启用快视觉小脑时，MCP 启动自动向全局 `instructions` 与 `Batch` 描述注入中/英文「视觉优先」策略，让所有客户端在任意新会话中自动优先用 `visual_click` / `visual_drag` / `visual_check` 处理自绘图标、色盘、画布与验收（标准控件继续 UIA、表格继续 `paste_grid`/`read_cells`）；未配置时零改动，保持默认纯本地行为。
+
 ## 1.4.0 · 快视觉小脑与跨软件稳定性升级
 
 [最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)
