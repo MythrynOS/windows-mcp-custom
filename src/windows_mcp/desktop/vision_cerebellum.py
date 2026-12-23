@@ -112,6 +112,42 @@ def is_configured() -> bool:
     return get_config() is not None
 
 
+_VISION_INSTRUCTION_ZH = (
+    "- [快视觉小脑已启用] 遇到自绘图标、色盘、画布、极小工具栏按钮及画面验收时，"
+    "优先使用 Batch 的 visual_click(target) / visual_drag(from_target,to_target) / visual_check(question)（1–2s 零落盘直出），"
+    "替代反复 screenshot_after 截图找坐标；标准 UI 控件仍走 UIA 语义定位，表格读写用 paste_grid/read_cells；"
+    "仅在视觉小脑未命中或最终高清终审时再回退主模型截图。"
+)
+_VISION_INSTRUCTION_EN = (
+    "- [Fast Vision ENABLED] For custom-drawn icons, color palettes, canvases, small toolbar buttons, and visual verification, "
+    "prefer Batch visual_click(target) / visual_drag(from_target,to_target) / visual_check(question) (~1.5s zero-offload) "
+    "over repeated screenshot_after round-trips; keep UIA semantic ops for standard controls and paste_grid/read_cells for spreadsheets; "
+    "fall back to main-model screenshots only on miss or final review."
+)
+_VISION_BATCH_PREFIX_ZH = "[快视觉小脑已启用：自绘图标/色盘/画布与验收优先 visual_click / visual_drag / visual_check]\n"
+_VISION_BATCH_PREFIX_EN = "[Fast Vision ENABLED: prefer visual_click / visual_drag / visual_check for icons, palettes, canvases & visual checks]\n"
+
+
+async def describe(mcp: Any, *, language: str = "en") -> bool:
+    """当本机已配置快视觉小脑时，动态向 MCP 全局指令与 Batch 描述注入“视觉优先”策略；未配置时零改动。"""
+    if not is_configured():
+        return False
+    is_zh = (language or "").lower().startswith("zh")
+    inst_note = _VISION_INSTRUCTION_ZH if is_zh else _VISION_INSTRUCTION_EN
+    batch_prefix = _VISION_BATCH_PREFIX_ZH if is_zh else _VISION_BATCH_PREFIX_EN
+
+    cur_inst = str(getattr(mcp, "instructions", "") or "")
+    if inst_note not in cur_inst:
+        mcp.instructions = f"{cur_inst}\n{inst_note}".strip()
+
+    tool = await mcp.get_tool("Batch")
+    if tool is not None:
+        desc = str(getattr(tool, "description", "") or "")
+        if not desc.startswith(batch_prefix):
+            tool.description = batch_prefix + desc
+    return True
+
+
 def test_connection() -> dict[str, Any]:
     """发送一张极小 64x64 纯色测试图验证当前视觉配置是否连通且支持多模态识图。"""
     img = PILImage.new("RGB", (64, 64), (30, 120, 220))

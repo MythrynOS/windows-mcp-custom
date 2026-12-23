@@ -579,6 +579,8 @@ def _run_server(
         asyncio.run(text_language.apply(mcp, text))
     if pipeline.enabled:
         asyncio.run(pipeline.describe(mcp))
+    from windows_mcp.desktop import vision_cerebellum
+    asyncio.run(vision_cerebellum.describe(mcp, language=language))
     match transport:
         case Transport.STDIO.value:
             mcp.run(transport=Transport.STDIO.value, show_banner=False)

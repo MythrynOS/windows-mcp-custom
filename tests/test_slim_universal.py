@@ -1211,6 +1211,39 @@ def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch, tmp_path):
     assert cfg["collected"]["chart_ok"]["pass"] is False
     assert "遮挡" in cfg["collected"]["chart_ok"]["answer"]
 
+    # 5. vision_cerebellum.describe：未配置时零改动；已配置时自动注入全局 instructions 与 Batch 描述优先策略
+    class DummyVisionMCP:
+        def __init__(self):
+            self.instructions = "Base instructions."
+            self._batch = SimpleNamespace(description="Base batch desc.")
+
+        async def get_tool(self, name):
+            return self._batch if name == "Batch" else None
+
+    # 未配置时返回 False 且原文一字未改
+    for key in ("WINDOWS_MCP_VISION_BASE_URL", "WINDOWS_MCP_VISION_API_KEY", "WINDOWS_MCP_VISION_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("WINDOWS_MCP_VISION_CONFIG", str(tmp_path / "missing2.toml"))
+    mcp_off = DummyVisionMCP()
+    assert asyncio.run(vc.describe(mcp_off, language="zh-CN")) is False
+    assert mcp_off.instructions == "Base instructions."
+    assert mcp_off._batch.description == "Base batch desc."
+
+    # 已配置时自动注入中文视觉优先提示，且重复调用幂等不重复追加
+    monkeypatch.setenv("WINDOWS_MCP_VISION_BASE_URL", "https://api-inference.modelscope.cn/v1/")
+    monkeypatch.setenv("WINDOWS_MCP_VISION_API_KEY", "tok")
+    monkeypatch.setenv("WINDOWS_MCP_VISION_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    mcp_on = DummyVisionMCP()
+    assert asyncio.run(vc.describe(mcp_on, language="zh-CN")) is True
+    assert asyncio.run(vc.describe(mcp_on, language="zh-CN")) is True
+    assert "[快视觉小脑已启用]" in mcp_on.instructions
+    assert mcp_on.instructions.count("[快视觉小脑已启用]") == 1
+    assert mcp_on._batch.description.startswith("[快视觉小脑已启用")
+    mcp_en = DummyVisionMCP()
+    assert asyncio.run(vc.describe(mcp_en, language="en-US")) is True
+    assert "[Fast Vision ENABLED]" in mcp_en.instructions
+    assert mcp_en._batch.description.startswith("[Fast Vision ENABLED")
+
 
 def test_excel_and_ensp_field_review_fixes(monkeypatch):
     """覆盖 Excel + eNSP 双题复盘挖出的 4 项通用修复：
