@@ -97,6 +97,15 @@
   端到端 2.1s；窗口回显两行（实时回显 + Enter 提交后再回显），证明按键物理到达；ASCII 逐字符吻合。
 - **修**：pkill -f 自匹配误杀测试脚本自身（AGENTS.md 已记录的坑，本次换成先查 pid 再 kill / 方括号法）。
 
+### linux-v1.4.1 增补（2026-12-24 00:41）—— 上游指令规范同步
+
+- 同步上游 329bf20：将「同页合批、去冗余 wait、浮层先 Esc 收起、[ESC_ABORT] 后禁止重试」
+  四条规范内置进 Linux 版全局 instructions（工具名换 Linux 等价物：window_state 增量/
+  click_text OCR/visual_click 双帧/Esc estop）
+- estop 真机闭环补验 PASS：batch 执行中物理注入 Esc → 1.0s 中止 at=1，estop_armed=True；
+  无 Esc 时 batch 不受影响
+- window_state 真机补验 PASS：首调 full 11 窗口，二调 diff added/removed/changed 全 0（静止桌面）
+
 ---
 
 ### 历史里程碑（内部代号，对应本仓提交）
