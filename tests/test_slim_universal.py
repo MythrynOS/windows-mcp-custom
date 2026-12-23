@@ -976,6 +976,38 @@ def test_weak_model_friendly_aliases_and_auto_state_defaults():
     assert "a\nb".replace("\r\n", "\n").replace("\r", "\n") == "a\rb".replace("\r\n", "\n").replace("\r", "\n")
 
 
+def test_esc_pause_blocks_retry_until_user_physical_input_and_idle():
+    """验证实体 Esc 急停后：1）无用户物理操作时 AI 重试必须继续拦截 ESC_ABORT；2）用户物理点击/回车发新指令并空闲就绪后自动解锁，无需重启 MCP。"""
+    from windows_mcp.desktop.control import ControlBlocked, ControlCoordinator
+
+    ctrl = ControlCoordinator()
+    ctrl.enabled = True
+    ctrl.cooperative = True
+    ctrl.idle_timeout = 0.05
+    ctrl._state = "ready"
+    ctrl._hook_thread = SimpleNamespace(is_alive=lambda: True)
+    ctrl._key_hook = 1
+    ctrl._mouse_hook = 1
+    ctrl._last_user = 0.0
+    ctrl._last_physical_event = 0.0
+    ctrl.esc_paused = True
+    ctrl.after_cancel_input = False
+
+    # 1. 急停后没有用户新的物理点击/回车 -> 哪怕空闲就绪，AI 重试仍必须被严格拦截
+    with pytest.raises(ControlBlocked) as ei:
+        ctrl._admit_call("Batch", None)
+    assert ei.value.code == "ESC_ABORT"
+    assert ctrl.esc_paused is True
+
+    # 2. 用户物理点击/按回车发送了新指令（after_cancel_input=True）且已松手就绪 -> 自动解除急停锁恢复控制
+    ctrl.after_cancel_input = True
+    gen = ctrl._admit_call("Batch", None)
+    assert isinstance(gen, int)
+    assert ctrl.esc_paused is False
+    assert ctrl.after_cancel_input is False
+
+
+
 
 
 

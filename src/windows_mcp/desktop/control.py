@@ -430,6 +430,21 @@ class ControlCoordinator:
         now = time.monotonic()
         with self._lock:
             changed = self._set_locked("unavailable") if self._emergency else self._tick_locked(now)
+            # 实体 Esc 急停后，若用户已通过物理点击/回车发出新指令（after_cancel_input=True）
+            # 且已松开键鼠并过空闲冷却（_state=="ready"），自动解除急停锁，无需重启 MCP；
+            # 若用户急停后未进行物理操作（after_cancel_input=False），AI 任何重试仍被严格拦成 ESC_ABORT。
+            if (
+                self.esc_paused
+                and self.after_cancel_input
+                and not self._fast_takeover
+                and not self._active_calls
+                and self._state == "ready"
+                and not self._pressed
+                and not self._mouse_down
+            ):
+                self.esc_paused = False
+                self.after_cancel_input = False
+                self.checked_epoch = self.interaction_epoch
             if self.esc_paused:
                 raise ControlBlocked("ESC_ABORT", self._snapshot_locked(now))
             if self._blocking_hold():
