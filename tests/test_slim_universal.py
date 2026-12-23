@@ -187,11 +187,13 @@ def test_dynamic_title_same_hwnd_recovers_without_false_focus_changed(monkeypatc
         "expect_window": "无标题 - Notepad",
         "explicit_expect": False,
         "last_input_hwnd": 777,
+        "pipeline_hwnd": 777,
     }
     err = batch._step_guard(cfg, {"op": "shortcut", "keys": "ctrl+h"}, 2, owner)
     assert err is None
     assert cfg["default_window"] == "*无标题 - Notepad"
     assert cfg["expect_window"] == "*无标题 - Notepad"
+    assert cfg["pipeline_hwnd"] == 777
 
 
 def test_set_value_fallback_never_targets_button(monkeypatch):

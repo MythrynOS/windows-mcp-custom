@@ -1005,7 +1005,6 @@ def _step_guard(cfg, step, idx, owner):
                 break
         if (not matches and not cfg.get("explicit_expect")
                 and not cfg.get("bound_dialog") and not cfg.get("opening_hwnd")
-                and not cfg.get("pipeline_hwnd")
                 and _settled_front(owner) == prior and not input_warning(prior)):
             live_title = surface_title(prior)
             if live_title and live_title != root:
@@ -4073,10 +4072,14 @@ def register(mcp, *, get_desktop, get_analytics):
             detail = f"已核对 {len(parsed_steps)} 步，填写 {sum(s['op']=='fill' for s in parsed_steps)} 项。"
         tail = recipe_saved_note + collected_block + state_block
 
+        vision_tag = " [Vision=ON]" if vision_cerebellum.is_configured() else ""
         if not want_shot and not save_path:
             header = _make_header(0.0)
             # 无论是否附带完整控件树，始终返回当前前台窗口标题 Fg，杜绝模型在错误窗口里盲打
-            fg_line = f"\nFg={_foreground_title()!r}" if "Window=" not in state_block else ""
+            if "Window=" not in state_block:
+                fg_line = f"\nFg={_foreground_title()!r}{vision_tag}"
+            else:
+                fg_line = f"\n{vision_tag.strip()}" if vision_tag else ""
             return (f"{header}\n{detail}" if detail else header) + tail + fg_line
 
         # 若未显式传 region 但绑定了 window，优先复用状态扫描已取得的窗口矩形，避免重复枚举窗口
@@ -4159,7 +4162,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 + (" Ruler=ScreenCoords" if ruler_info else "")
                 + (f" Saved={saved_path}" if saved_path else "")
                 + low_res_warn
-                + f"\nFg={_foreground_title()!r}"
+                + f"\nFg={_foreground_title()!r}{vision_tag}"
             )
             image = Image(data=encoded_bytes, format=out_fmt)
             report = _make_header(t_shot, evidence=total_factor <= 2) + "\n" + detail + tail
