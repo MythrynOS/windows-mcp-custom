@@ -550,16 +550,40 @@ def get_last_rev(hwnd: int) -> int:
     return _LAST_REVS.get(hwnd, 0)
 
 
-def _detect_patterns(ctrl: Any, *, has_value: bool | None = None) -> tuple[list[str], dict[str, Any]]:
+_PATTERNS_BY_TYPE: dict[str, tuple[tuple[str, str], ...]] = {
+    "TextControl": (),
+    "DocumentControl": (),
+    "ImageControl": (),
+    "EditControl": (("GetValuePattern", "val"),),
+    "SpinnerControl": (("GetValuePattern", "val"),),
+    "ButtonControl": (("GetInvokePattern", "inv"), ("GetExpandCollapsePattern", "exp"), ("GetTogglePattern", "tog")),
+    "SplitButtonControl": (("GetInvokePattern", "inv"), ("GetExpandCollapsePattern", "exp")),
+    "HyperlinkControl": (("GetInvokePattern", "inv"),),
+    "ComboBoxControl": (("GetValuePattern", "val"), ("GetExpandCollapsePattern", "exp")),
+    "CheckBoxControl": (("GetTogglePattern", "tog"), ("GetSelectionItemPattern", "sel")),
+    "RadioButtonControl": (("GetSelectionItemPattern", "sel"), ("GetTogglePattern", "tog")),
+    "ListItemControl": (("GetInvokePattern", "inv"), ("GetSelectionItemPattern", "sel"), ("GetExpandCollapsePattern", "exp")),
+    "TabItemControl": (("GetSelectionItemPattern", "sel"), ("GetInvokePattern", "inv")),
+    "TreeItemControl": (("GetSelectionItemPattern", "sel"), ("GetExpandCollapsePattern", "exp"), ("GetInvokePattern", "inv")),
+    "MenuItemControl": (("GetInvokePattern", "inv"), ("GetExpandCollapsePattern", "exp"), ("GetTogglePattern", "tog")),
+    "SliderControl": (("GetValuePattern", "val"),),
+}
+_ALL_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("GetInvokePattern", "inv"),
+    ("GetSelectionItemPattern", "sel"),
+    ("GetValuePattern", "val"),
+    ("GetExpandCollapsePattern", "exp"),
+    ("GetTogglePattern", "tog"),
+)
+
+
+def _detect_patterns(
+    ctrl: Any, *, has_value: bool | None = None, control_type: str | None = None
+) -> tuple[list[str], dict[str, Any]]:
     tags: list[str] = []
     states: dict[str, Any] = {}
-    for attr, label in (
-        ("GetInvokePattern", "inv"),
-        ("GetSelectionItemPattern", "sel"),
-        ("GetValuePattern", "val"),
-        ("GetExpandCollapsePattern", "exp"),
-        ("GetTogglePattern", "tog"),
-    ):
+    specs = _PATTERNS_BY_TYPE.get(control_type, _ALL_PATTERNS) if control_type else _ALL_PATTERNS
+    for attr, label in specs:
         if label == "val" and has_value is not None:
             if has_value:
                 tags.append(label)
@@ -719,7 +743,7 @@ def _extract_window_tree(
                     pass
                 # 身份键不随位置变化，另把编号与中心点纳入签名，避免换页后返回“无变化”。
                 key = _stable_element_key(ctrl, short_type, name, occur_counts)
-                patterns, states = _detect_patterns(ctrl, has_value=has_value)
+                patterns, states = _detect_patterns(ctrl, has_value=has_value, control_type=ctype)
                 is_selected = bool(states.get("selected", False))
                 tog_state = states.get("toggle")
                 exp_state = states.get("expand")
@@ -829,10 +853,10 @@ def _extract_settled_tree(
     status = "Timeout"
     while time.monotonic() < deadline:
         escape_guard.check()
-        end_sleep = min(deadline, time.monotonic() + 0.08)
+        end_sleep = min(deadline, time.monotonic() + 0.05)
         while time.monotonic() < end_sleep:
             escape_guard.check()
-            time.sleep(0.025)
+            time.sleep(0.02)
         if _out_of_time():
             break
         elements, sig_map, partial = _extract_window_tree(hwnd, max_nodes=max_nodes)

@@ -844,6 +844,73 @@ def test_cross_app_universal_fixes(monkeypatch):
     assert cfg["last_input_hwnd"] == 55
 
 
+def test_speed_upgrades_pattern_pruning_coord_ruler_and_read_ocr(monkeypatch):
+    """覆盖三项加速特性：UIA按控件类型裁剪COM探测、预览图真实屏幕坐标标尺、按需纯文本read_ocr。"""
+    import io
+    from PIL import Image as PILImage
+    from windows_mcp.tools import window_state as ws
+
+    # 1. TextControl 不再发起任何多余的 5 次跨进程 Pattern COM 调用
+    called = []
+    fake_text = SimpleNamespace(
+        GetInvokePattern=lambda: called.append("inv"),
+        GetSelectionItemPattern=lambda: called.append("sel"),
+        GetValuePattern=lambda: called.append("val"),
+        GetExpandCollapsePattern=lambda: called.append("exp"),
+        GetTogglePattern=lambda: called.append("tog"),
+    )
+    tags, states = ws._detect_patterns(fake_text, control_type="TextControl")
+    assert tags == [] and states == {} and called == []
+
+    # ButtonControl 只查 Invoke/Expand/Toggle，不白查 Value/SelectionItem
+    btn_called = []
+    fake_btn = SimpleNamespace(
+        GetInvokePattern=lambda: (btn_called.append("inv"), object())[1],
+        GetSelectionItemPattern=lambda: btn_called.append("sel"),
+        GetValuePattern=lambda: btn_called.append("val"),
+        GetExpandCollapsePattern=lambda: (btn_called.append("exp"), None)[1],
+        GetTogglePattern=lambda: (btn_called.append("tog"), None)[1],
+    )
+    b_tags, _ = ws._detect_patterns(fake_btn, control_type="ButtonControl")
+    assert b_tags == ["inv"] and set(btn_called) == {"inv", "exp", "tog"}
+
+    # 2. _encode_image_bytes 叠加屏幕坐标标尺：标尺生效时会改变边缘像素且不破坏图像尺寸
+    blank = PILImage.new("RGB", (600, 400), (255, 255, 255))
+    buf = io.BytesIO()
+    blank.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+    plain_bytes, _, _, plain_sz = batch._encode_image_bytes(raw_png, image_format="png", inline_max_bytes=0, ruler_info=None)
+    ruled_bytes, _, _, ruled_sz = batch._encode_image_bytes(
+        raw_png, image_format="png", inline_max_bytes=0, ruler_info=(200, 100, 600, 400)
+    )
+    assert plain_sz == ruled_sz == (600, 400)
+    assert ruled_bytes != plain_bytes  # 已叠加半透明标尺网格与边缘刻度
+
+    # 3. read_ocr 按需纯文本读字（支持 with_coords 与 Collected 采集），永不触发图片返回
+    owner = SimpleNamespace(
+        cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+        interaction_epoch=0, checked_epoch=0,
+        checkpoint_current=Mock(), record_step_current=Mock(),
+    )
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda step, c: ("PC2", 10, [100, 100, 700, 500]))
+    monkeypatch.setattr(
+        batch,
+        "find_ocr_lines",
+        lambda region=None: [
+            {"text": "PC>ping 192.168.1.10", "rect": [120, 140, 320, 160], "y": 150},
+            {"text": "5 packet(s) received, 0.00% packet loss", "rect": [120, 180, 480, 200], "y": 190},
+        ],
+    )
+    cfg = {"default_window": "PC2"}
+    out_plain = batch._run_step(SimpleNamespace(), owner, {"op": "read_ocr", "as": "ping_out"}, ctx_cfg=cfg)
+    assert "5 packet(s) received" in out_plain
+    assert cfg["collected"]["ping_out"][0] == "PC>ping 192.168.1.10"
+    out_coords = batch._run_step(SimpleNamespace(), owner, {"op": "read_ocr", "with_coords": True}, ctx_cfg=cfg)
+    assert "@(220,150)" in out_coords
+
+
+
 
 
 

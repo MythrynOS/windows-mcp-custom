@@ -14,9 +14,10 @@ description: 通过 windows-mcp 操作 Windows 桌面。优先语义定位与批
 ## 二、高效批处理与定位策略
 - **按需读工具定义**：常规任务只需读 `Batch.json`（结束时用 `ControlStatus`），不要开局把所有无关工具 JSON 全读一遍。
 - **首选 `Batch` + 绑定 `window`**：首次切入用 `ensure_window(name, launch=true)`；后续每批尽量绑定目标窗口完整标题 `window` 与简短公开进度 `progress`（禁止隐私或正文）。
-- **语义优先、按需看图**：
-  - 常规翻页与控件交互用 `return_state=true, wait_settled=true`，优先用 `invoke_text`、`activate`、`fill`、`click_idx(index, rev)`、`set_value`、`while_not_text`、`read` 完成连续动作，不要每点一步就截图。
-  - 常规快速核对用 `screenshot_after=true`（默认 ~36KB 清晰预览图）；涉及细小文字/小数位/精确颜色终审传 `inline_max_bytes=0` 或局部 `region` 1:1 高清图，切勿凭模糊缩略图下结论。
+- **语义优先、按需看图（核心提速策略）**：
+  - 每次截图会触发额外读图轮次，**尽量把确定步骤合并在单次 `Batch`（4–12 步）完成**，不要每点 1 步就截 1 张图。
+  - 常规翻页与控件交互用 `return_state=true, wait_settled=true`；**只需读取命令行终端输出、日志、弹窗纯文字时，优先用 `read_ocr` 直接纯文本读回（免看图轮次）**，绝不拿 OCR 替代纯图标/精细坐标/颜色排版核验。
+  - 需要定位图标/画布或核对画面时用 `screenshot_after=true`（预览图默认叠加真实屏幕坐标标尺 `Ruler=ScreenCoords`，可直接按标尺刻度一次点准）；终审细小文字/小数位/精确颜色传 `inline_max_bytes=0` 或局部 `region` 查看无标尺 1:1 高清原图。
 - **合理分段、禁止盲重放**：
   - 确定性流程（约 4–8 步）合并成单批；弹窗、文件覆盖、不可逆提交前先观察确认。
   - 遇 `[ACTION_UNCERTAIN]` 先读取当前窗口状态/内容核实是否已生效，绝不盲目整批重放。

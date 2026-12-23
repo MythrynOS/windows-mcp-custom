@@ -915,7 +915,7 @@ def _step_guard(cfg, step, idx, owner):
     saved = cfg.pop("return_owner", None)
     if saved and cfg.get("last_button") and (not child or child == saved[2]):
         old, target, title, _ = saved
-        safe = step["op"] in {"verify", "read_cells", "read", "expect", "wait", "wait_text"}
+        safe = step["op"] in {"verify", "read_cells", "read", "read_ocr", "expect", "wait", "wait_text"}
         if safe or child == title:
             for delay in (0, .025, .05, .10, .18, .25):
                 if delay:
@@ -2184,6 +2184,32 @@ def _run_step(
                 escape_guard.check()
                 time.sleep(0.025)
 
+    if op == "read_ocr":
+        key = str(step.get("as") or step.get("name") or "").strip()
+        with_coords = _as_bool(step.get("with_coords", False), "with_coords")
+        max_lines = max(5, min(150, int(step.get("max_lines", 60))))
+        _, _, eff_region = _resolve_step_scope(step, cfg)
+        escape_guard.check()
+        ocr_rows = find_ocr_lines(region=eff_region)
+        out_lines: list[str] = []
+        for row in ocr_rows[:max_lines]:
+            txt = (row.get("text") or "").strip()
+            if not txt:
+                continue
+            if with_coords and row.get("rect"):
+                r = row["rect"]
+                cx = (int(r[0]) + int(r[2])) // 2
+                cy = (int(r[1]) + int(r[3])) // 2
+                out_lines.append(f"{txt} @({cx},{cy})")
+            else:
+                out_lines.append(txt)
+        if key:
+            cfg.setdefault("collected", {})[key] = out_lines
+        if not out_lines:
+            return "read_ocr(0 行)"
+        joined = "\n  ".join(out_lines)
+        return f"read_ocr({len(out_lines)} 行):\n  {joined}"
+
     if op == "read":
         key = str(step.get("as") or step.get("name") or "data").strip()
         section = step.get("section")
@@ -3127,6 +3153,62 @@ def _run_step(
     )
 
 
+def _apply_coord_ruler(
+    img: PILImage.Image,
+    *,
+    origin_x: int,
+    origin_y: int,
+    orig_w: int,
+    orig_h: int,
+) -> PILImage.Image:
+    """在预览图上叠加极细半透明屏幕坐标网格与边缘刻度标尺，帮助视觉模型一次点准图标/画布坐标。"""
+    from PIL import ImageDraw
+
+    w, h = img.size
+    if w < 120 or h < 80 or orig_w <= 0 or orig_h <= 0:
+        return img
+    sx = w / orig_w
+    sy = h / orig_h
+    max_span = max(orig_w, orig_h)
+    major = 200 if max_span >= 1100 else (100 if max_span >= 450 else 50)
+    minor = major // 2
+
+    base = img.convert("RGBA")
+    overlay = PILImage.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # 极淡辅助细线（不遮挡界面文字）
+    first_x = ((origin_x + minor - 1) // minor) * minor
+    for gx in range(first_x, origin_x + orig_w, minor):
+        px = round((gx - origin_x) * sx)
+        if px <= 0 or px >= w:
+            continue
+        is_major = (gx % major == 0)
+        color = (0, 145, 255, 72) if is_major else (0, 145, 255, 34)
+        draw.line([(px, 0), (px, h)], fill=color, width=1)
+        if is_major and 18 <= px <= w - 34:
+            label = str(gx)
+            tw = len(label) * 6 + 4
+            draw.rectangle([(px - tw // 2, 0), (px + tw // 2, 13)], fill=(15, 23, 42, 195))
+            draw.text((px - tw // 2 + 2, 1), label, fill=(255, 255, 255, 240))
+
+    first_y = ((origin_y + minor - 1) // minor) * minor
+    for gy in range(first_y, origin_y + orig_h, minor):
+        py = round((gy - origin_y) * sy)
+        if py <= 0 or py >= h:
+            continue
+        is_major = (gy % major == 0)
+        color = (0, 145, 255, 72) if is_major else (0, 145, 255, 34)
+        draw.line([(0, py), (w, py)], fill=color, width=1)
+        if is_major and 16 <= py <= h - 14:
+            label = str(gy)
+            tw = len(label) * 6 + 4
+            draw.rectangle([(0, py - 6), (tw, py + 7)], fill=(15, 23, 42, 195))
+            draw.text((2, py - 5), label, fill=(255, 255, 255, 240))
+
+    return PILImage.alpha_composite(base, overlay).convert("RGB")
+
+
 def _encode_jpeg_with_target(
     rgb_img: PILImage.Image, quality: int
 ) -> bytes:
@@ -3142,8 +3224,9 @@ def _encode_image_bytes(
     jpeg_quality: int = 75,
     max_width: int | None = None,
     inline_max_bytes: int = _DEFAULT_INLINE_MAX_BYTES,
+    ruler_info: tuple[int, int, int, int] | None = None,
 ) -> tuple[bytes, str, float, tuple[int, int]]:
-    """压缩截图；当 inline_max_bytes > 0 且为 jpeg 时，自适应控制在宿主内联阈值以内。"""
+    """压缩截图；当 inline_max_bytes > 0 且为 jpeg 时，自适应控制在宿主内联阈值以内；可选叠加屏幕坐标标尺。"""
     fmt = (image_format or "jpeg").strip().lower()
     if fmt == "jpg":
         fmt = "jpeg"
@@ -3152,8 +3235,8 @@ def _encode_image_bytes(
 
     with PILImage.open(io.BytesIO(png_bytes)) as src:
         orig_w, orig_h = src.size
-        # 如果原图 PNG 本身已低于宿主内联阈值，直接返回 1:1 无损 PNG（更清晰且不反膨胀）
-        if inline_max_bytes > 0 and len(png_bytes) <= inline_max_bytes and (
+        # 如果原图 PNG 本身已低于宿主内联阈值且无需叠加标尺，直接返回 1:1 无损 PNG（更清晰且不反膨胀）
+        if ruler_info is None and inline_max_bytes > 0 and len(png_bytes) <= inline_max_bytes and (
             max_width is None or max_width <= 0 or orig_w <= max_width
         ):
             return png_bytes, "png", 1.0, (orig_w, orig_h)
@@ -3163,9 +3246,9 @@ def _encode_image_bytes(
             img = src.resize((max_width, max(1, round(orig_h * scale))), PILImage.Resampling.LANCZOS)
 
         if fmt == "png":
-            if inline_max_bytes > 0 and len(png_bytes) <= inline_max_bytes and img.size == src.size:
-                return png_bytes, "png", 1.0, img.size
-            if img.size == src.size:
+            if ruler_info is not None:
+                img = _apply_coord_ruler(img, origin_x=ruler_info[0], origin_y=ruler_info[1], orig_w=ruler_info[2], orig_h=ruler_info[3])
+            elif img.size == src.size:
                 return png_bytes, "png", 1.0, img.size
             buf = io.BytesIO()
             img.save(buf, format="PNG")
@@ -3173,6 +3256,8 @@ def _encode_image_bytes(
             return buf.getvalue(), "png", round(out_scale, 6), img.size
 
         rgb = img.convert("RGB") if img.mode != "RGB" else img
+        if ruler_info is not None:
+            rgb = _apply_coord_ruler(rgb, origin_x=ruler_info[0], origin_y=ruler_info[1], orig_w=ruler_info[2], orig_h=ruler_info[3])
         q = max(25, min(95, int(jpeg_quality)))
         data = _encode_jpeg_with_target(rgb, q)
 
@@ -3241,7 +3326,7 @@ def register(mcp, *, get_desktop, get_analytics):
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
             "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
             "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys='ctrl+s' or ['alt','h','b','a']), type(loc,text)\n"
-            "- Read & flow: read(as,section,scroll_if_missing), if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
+            "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text terminal/dialog readout without image offload, if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
             "- Safety: elevated/UIPI windows require human approval via reviewed_pointer or pointer_begin/pointer_send/pointer_end. "
             "Set release_after=True on the final Batch. Stop immediately on [ESC_ABORT]; verify state before retrying on [ACTION_UNCERTAIN]."
         ),
@@ -3270,6 +3355,7 @@ def register(mcp, *, get_desktop, get_analytics):
         jpeg_quality: int = 75,
         max_width: int | None = None,
         inline_max_bytes: int = _DEFAULT_INLINE_MAX_BYTES,
+        grid_overlay: bool | str | None = None,
         recipe: str | None = None,
         recipe_vars: dict[str, Any] | str | None = None,
         save_recipe: str | None = None,
@@ -3597,7 +3683,7 @@ def register(mcp, *, get_desktop, get_analytics):
         eff_expect_window = ctx_cfg.get("expect_window")
         # Only count provable zero-dispatch stops. An unknown result is never safe to replay.
         if succeeded:
-            observations = {"read", "expect", "read_cells", "verify", "verify_path", "wait_text",
+            observations = {"read", "read_ocr", "expect", "read_cells", "verify", "verify_path", "wait_text",
                             "wait", "await_window", "resume"}
             reading = all(s["op"] in observations or (
                 s["op"] == "graphic" and s.get("mode", "inspect") == "inspect") for s in parsed_steps)
@@ -3691,6 +3777,7 @@ def register(mcp, *, get_desktop, get_analytics):
         if missing_window or (local_reason and not want_state and not loaded_recipe_name):
             need_state_text = False
         state_block = ""
+        state_reg: list[int] | None = None
         t_state = 0.0
         state_t0 = time.perf_counter()
         if need_state_text:
@@ -3713,7 +3800,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 from contextlib import nullcontext
                 try:
                     with nullcontext() if want_state else automatic_scan():
-                        state_txt, _hwnd, _reg = capture_window_state_text(
+                        state_txt, _hwnd, state_reg = capture_window_state_text(
                             state_window,
                             diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]", "[ITEM_UNRESOLVED]")),
                             wait_settled=use_settle,
@@ -3738,7 +3825,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     if not fallback_title:
                         raise
                     with nullcontext() if want_state else automatic_scan():
-                        state_txt, _hwnd, _reg = capture_window_state_text(
+                        state_txt, _hwnd, state_reg = capture_window_state_text(
                             fallback_title,
                             diff=False,
                             wait_settled=use_settle,
@@ -3765,21 +3852,11 @@ def register(mcp, *, get_desktop, get_analytics):
                 state_block = f"\n[State 抓取失败: {exc}]"
             t_state = time.perf_counter() - state_t0
         elif use_settle and want_shot:
-            # 仅为截图等待画面稳定时 update_cache=False，绝不污染模型持有的 Diff 基线和 [#idx]！
+            # 纯截图模式不再为等画面而白扫两遍完整 UIA 树（原耗 0.8~1.6s），改为轻量落稳即拍
             try:
-                settled_text, _, _ = capture_window_state_text(
-                    win_bind,
-                    diff=True,
-                    wait_settled=True,
-                    settle_timeout=settle_timeout,
-                    update_cache=False,
-                )
-                if "Settled=Timeout" in settled_text:
-                    state_block = "\n[稳定等待失败] Settled=Timeout，先核对画面。"
+                _sleep_interruptible(0.06)
             except EscapeAbortedError as exc:
-                return f"[ESC_ABORT] Batch 急停（稳定等待阶段）: {exc}"
-            except Exception:
-                state_block = "\n[稳定等待失败] 请核对后再继续。"
+                return f"[ESC_ABORT] Batch 急停（截图等待阶段）: {exc}"
             t_state = time.perf_counter() - state_t0
 
         def _make_header(t_shot: float = 0.0, *, evidence=True) -> str:
@@ -3835,10 +3912,10 @@ def register(mcp, *, get_desktop, get_analytics):
             header = _make_header(0.0)
             return (f"{header}\n{detail}" if detail else header) + tail
 
-        # 若未显式传 region 但绑定了 window，自动抓取该窗口及同进程可见弹窗/菜单的合并矩形
+        # 若未显式传 region 但绑定了 window，优先复用状态扫描已取得的窗口矩形，避免重复枚举窗口
         shot_region = parsed_region
         if shot_region is None and win_bind:
-            shot_region = get_window_capture_region(win_bind)
+            shot_region = state_reg if state_reg is not None else get_window_capture_region(win_bind)
 
         if auto_shot and not save_path and (
             not shot_region or _foreground_root() != handle
@@ -3867,6 +3944,18 @@ def register(mcp, *, get_desktop, get_analytics):
                 saved_path = save_screenshot(raw_png, save_path)
 
             hard_limit = max(0, int(inline_max_bytes))
+            desktop_state = capture_result["desktop_state"]
+            origin_x, origin_y = _image_origin(desktop_state)
+            orig_size = desktop_state.screenshot_original_size
+            orig_w_pre = orig_size.width if orig_size else 0
+            orig_h_pre = orig_size.height if orig_size else 0
+            # 默认对非终审预览图叠加极细屏幕坐标标尺（高清终审 inline_max_bytes=0 / save_path / release_after 保持原图纯净）
+            use_ruler = (
+                _as_bool(grid_overlay, "grid_overlay")
+                if grid_overlay is not None
+                else (hard_limit > 0 and not save_path and not release_after)
+            )
+            ruler_info = (origin_x, origin_y, orig_w_pre, orig_h_pre) if (use_ruler and orig_w_pre > 0 and orig_h_pre > 0) else None
             # Lossless for small regions within the caller's cap, respecting explicit formats.
             if image_format == "auto":
                 image_format = "png" if not hard_limit or len(raw_png) <= hard_limit else "jpeg"
@@ -3876,6 +3965,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 jpeg_quality=jpeg_quality,
                 max_width=max_width,
                 inline_max_bytes=hard_limit,
+                ruler_info=ruler_info,
             )
             t_shot = time.perf_counter() - shot_t0
             # 硬上限最终校验：超过预算且开启内联限额时，显式返回省略标志而非静默塞回超额图
@@ -3883,9 +3973,6 @@ def register(mcp, *, get_desktop, get_analytics):
                 report = _make_header(t_shot, evidence=False) + "\n" + detail + tail
                 return f"{report}\nImgOmitted(编码后 {len(encoded_bytes)}B 超过硬上限 {hard_limit}B，请缩小 region 后重试)"
 
-            desktop_state = capture_result["desktop_state"]
-            origin_x, origin_y = _image_origin(desktop_state)
-            orig_size = desktop_state.screenshot_original_size
             orig_w = orig_size.width if orig_size else out_size[0]
             orig_h = orig_size.height if orig_size else out_size[1]
             base_scale = (desktop_state.screenshot_scale or 1.0)
@@ -3902,6 +3989,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 f"Region={orig_w}x{orig_h} "
                 f"Img={out_fmt.upper()} {out_size[0]}x{out_size[1]} ({len(encoded_bytes)}B) "
                 f"Scale={total_factor} Screen=Origin+Pixel*({orig_w/out_size[0]:.6g},{orig_h/out_size[1]:.6g}) [this image only]"
+                + (" Ruler=ScreenCoords" if ruler_info else "")
                 + (f" Saved={saved_path}" if saved_path else "")
                 + low_res_warn
                 + f"\nFg={_foreground_title()!r}"
