@@ -14,10 +14,18 @@ from .screen import shoot
 mcp = FastMCP(
     "linux-desktop",
     instructions=(
-        "Linux 桌面控制（Wayland/Hyprland）。优先用 batch 一次串多个动作，"
-        "不要退化成单步点击。坐标一律是屏幕逻辑坐标（Hyprland/grim 体系），"
-        "物理输入的缩放由服务端处理。自绘/无 a11y 的界面用 click_text（OCR 定位）"
-        "或先 read_ocr 看屏幕文字再行动。"
+        "Linux 桌面控制（Wayland/Hyprland）。坐标一律是屏幕逻辑坐标（Hyprland/grim 体系），"
+        "物理输入的缩放由服务端处理。\n"
+        "- 所有桌面操作统一通过 batch 批量执行：以不点错为前提，将同一界面内连续确定的多组步骤"
+        "（如连续填表、连续点击同页多处、连续输入）尽量合并在单次调用中，仅在跨独立弹窗或切应用时"
+        "自然断批；batch 已内置步间稳态节奏，常规步骤无需手写多余 sleep；用完未自动关闭的菜单/浮层"
+        "须先 key esc 收起再继续。\n"
+        "- 绑定目标窗口先用 desktop_state / window_state（增量）核对标题与位置；切页、弹窗或出错后"
+        "先读最新状态再继续。\n"
+        "- 文字目标用 click_text（OCR，±1px）；图标/画布/自绘界面用 visual_click（双帧一致性校验）；"
+        "核验结果优先 read_ocr 或 screenshot，避免整屏大图刷屏。\n"
+        "- batch 执行期间物理 Esc 即急停：返回 aborted=true 后立即停止，禁止重试或切窗。\n"
+        "- 自绘/无 a11y 的界面优先 read_ocr 看屏幕文字再行动。"
     ),
 )
 
