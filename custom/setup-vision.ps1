@@ -118,7 +118,7 @@ switch ($choice) {
         $hintUrl = "https://www.modelscope.cn/my/myaccesstoken"
         Write-Host ""
         Write-Host "魔搭免费访问令牌获取页：$hintUrl" -ForegroundColor Cyan
-        Write-Host "（需登录并绑定阿里云账号；备选模型：Qwen/Qwen3.5-35B-A3B、PaddlePaddle/ERNIE-4.5-VL-28B-A3B-PT）" -ForegroundColor DarkGray
+        Write-Host "（需登录、完成邮箱验证并绑定阿里云账号；备选模型：PaddlePaddle/ERNIE-4.5-VL-28B-A3B-PT）" -ForegroundColor DarkGray
     }
     "2" {
         $baseUrl = "https://open.bigmodel.cn/api/paas/v4/"

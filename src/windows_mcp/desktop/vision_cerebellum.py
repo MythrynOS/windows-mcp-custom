@@ -214,15 +214,17 @@ def _call_vision_api(prompt: str, jpeg_bytes: bytes, *, max_tokens: int = 256) -
     cfg = get_config()
     if cfg is None:
         raise VisionNotConfigured(
-            "未配置快视觉小脑（请设置 WINDOWS_MCP_VISION_BASE_URL、WINDOWS_MCP_VISION_API_KEY、"
-            "WINDOWS_MCP_VISION_MODEL），可改用 screenshot_after=True 或 UIA 定位。"
+            "未配置快视觉小脑（请运行根目录 Setup-Vision.cmd 或设置 WINDOWS_MCP_VISION_* 环境变量），"
+            "可改用 screenshot_after=True 或 UIA 定位。"
         )
     escape_guard.check()
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    payload = {
+    payload: dict[str, Any] = {
         "model": cfg["model"],
         "temperature": 0.0,
         "max_tokens": max_tokens,
+        # 对 Qwen4 等默认开启思考链的模型强制直出 JSON，避免 reasoning_content 耗尽 token 导致空回复与高延迟
+        "enable_thinking": False,
         "messages": [
             {
                 "role": "user",
@@ -238,9 +240,22 @@ def _call_vision_api(prompt: str, jpeg_bytes: bytes, *, max_tokens: int = 256) -
         "Content-Type": "application/json",
     }
     t0 = time.perf_counter()
-    resp = requests.post(cfg["endpoint"], headers=headers, json=payload, timeout=cfg["timeout"])
+    resp = None
+    for attempt in range(2):
+        escape_guard.check()
+        resp = requests.post(cfg["endpoint"], headers=headers, json=payload, timeout=cfg["timeout"])
+        escape_guard.check()
+        # 兼容不接受 enable_thinking 扩展字段的第三方 OpenAI 后端：首次 400 自动剥离并立即重试一次
+        if resp.status_code == 400 and "enable_thinking" in payload:
+            payload = {k: v for k, v in payload.items() if k != "enable_thinking"}
+            continue
+        # 瞬态排队限流 (429) 或网关抖动 (502/503) 短暂退避重试 1 次
+        if resp.status_code in (429, 502, 503) and attempt == 0:
+            time.sleep(0.9)
+            continue
+        break
     elapsed = time.perf_counter() - t0
-    escape_guard.check()
+    assert resp is not None
     if resp.status_code >= 400:
         body = (resp.text or "")[:240]
         raise RuntimeError(f"视觉小脑请求失败 (HTTP {resp.status_code}): {body}")
@@ -248,12 +263,16 @@ def _call_vision_api(prompt: str, jpeg_bytes: bytes, *, max_tokens: int = 256) -
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("视觉小脑响应缺少 choices。")
-    content = choices[0].get("message", {}).get("content", "")
+    msg = choices[0].get("message", {}) or {}
+    content = msg.get("content", "")
     if isinstance(content, list):
         content = "".join(
             str(part.get("text", "")) for part in content if isinstance(part, dict)
         )
-    return str(content), elapsed
+    text = str(content or "").strip()
+    if not text and msg.get("reasoning_content"):
+        text = str(msg.get("reasoning_content") or "").strip()
+    return text, elapsed
 
 
 def locate_target(
