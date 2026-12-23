@@ -1657,6 +1657,22 @@ def _paste_text(
             if not same and (expected_field is not None or is_password):
                 raise _BatchYield("[FOCUS_CHANGED] 输入框焦点变化，已停止后续输入。")
 
+    is_grid_cell = bool(
+        field is not None
+        and (
+            getattr(field, "ClassName", "") == "XLSpreadsheetCell"
+            or getattr(field, "ControlTypeName", "") == "DataItemControl"
+        )
+    )
+    before_norm: str | None = None
+    if verify and not clear_all and expected_field is None and not is_password:
+        try:
+            raw_before = desktop._read_value(field)
+            if raw_before is not None:
+                before_norm = raw_before.replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            before_norm = None
+
     had_prev = False
     prev_text = ""
     try:
@@ -1683,7 +1699,8 @@ def _paste_text(
         _sleep_interruptible(0.05)
         check_field()
         if clear_all:
-            desktop.shortcut("ctrl+a")
+            # 表格单元格处于非编辑态时 Ctrl+A 会全选整个数据表导致粘贴大小不匹配，改发 Delete 清空当前格
+            desktop.shortcut("delete" if is_grid_cell else "ctrl+a")
             _sleep_interruptible(0.02)
         check_field()
         if seq_after_write > 0 and _clipboard_seq() != seq_after_write:
@@ -1728,8 +1745,21 @@ def _paste_text(
                 if time.monotonic() >= deadline:
                     break
             if status != ",verified":
-                # 自绘终端/黑框暴露了空 ValuePattern（始终读回 ""）且非密码框/非受限框时，视为不可读自绘输入，不误报 MISMATCH 阻断回车
-                unreadable_custom = (not observed_nonempty and expected != "" and expected_field is None and not is_password)
+                # 自绘终端/黑框暴露了空 ValuePattern（始终读回 ""）或只读静态值（粘贴前后纹丝未变），且非密码框/非受限框时，视为不可读自绘输入，不误报 MISMATCH 阻断回车
+                unchanged_static = (
+                    not clear_all
+                    and before_norm is not None
+                    and actual_norm is not None
+                    and actual_norm == before_norm
+                    and expected_field is None
+                    and not is_password
+                )
+                unreadable_custom = (
+                    (not observed_nonempty or unchanged_static)
+                    and expected != ""
+                    and expected_field is None
+                    and not is_password
+                )
                 if unreadable_custom:
                     status = ",unreadable"
                 elif matched or not observed:
@@ -3048,6 +3078,15 @@ def _run_step(
             _charge_op(cfg)
             desktop.shortcut("escape")
 
+        def _format_goto_addr(raw_addr: str, sheet_name: str) -> str:
+            if not sheet_name:
+                return raw_addr
+            safe_sheet = sheet_name.replace("'", "''")
+            return ",".join(
+                f"'{safe_sheet}'!{seg.strip()}" if "!" not in seg else seg.strip()
+                for seg in raw_addr.split(",")
+            )
+
         options = {"leave_graphic": leave_graphic} if op == "select_cell" and step.get("sheet") else {}
         try:
             if op == "select_cell" and ("," in step["cell"] or ":" in step["cell"]):
@@ -3060,16 +3099,7 @@ def _run_step(
                 if use_goto:
                     # 逗号分隔不连续多区域（如 A1:A7,G1:G7）或超大选区直接走 Ctrl+G 无剪贴板直输一步选中；带 sheet 时拼接原生 '表名'!区域 自动切表
                     check_grid()
-                    raw_addr = str(step["cell"]).strip()
-                    sheet_opt = str(step.get("sheet") or "").strip()
-                    if sheet_opt:
-                        safe_sheet = sheet_opt.replace("'", "''")
-                        target_addr = ",".join(
-                            f"'{safe_sheet}'!{seg.strip()}" if "!" not in seg else seg.strip()
-                            for seg in raw_addr.split(",")
-                        )
-                    else:
-                        target_addr = raw_addr
+                    target_addr = _format_goto_addr(str(step["cell"]).strip(), str(step.get("sheet") or "").strip())
                     desktop.shortcut("ctrl+g")
                     _sleep_interruptible(0.18)
                     _send_text_without_clipboard(desktop, owner, target_addr, hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
@@ -3106,9 +3136,12 @@ def _run_step(
             raise
         except Exception as exc:
             if op in ("select_cell", "paste_grid"):
-                # UIA 表格焦点暂不可用（如选中图表或刚关色板）时，改用 Ctrl+G 直输定位（不碰剪贴板，保护已剪切的图表/对象）
+                # UIA 表格焦点暂不可用或目标在另一张工作表时，改用 Ctrl+G 直输定位（带 sheet 自动拼 '表名'!地址 一步切表且不碰剪贴板，保护已剪切图表）
                 check_grid()
-                target_addr = str(step.get("cell") or step.get("start")).strip()
+                target_addr = _format_goto_addr(
+                    str(step.get("cell") or step.get("start")).strip(),
+                    str(step.get("sheet") or "").strip(),
+                )
                 desktop.shortcut("ctrl+g")
                 _sleep_interruptible(0.18)
                 _send_text_without_clipboard(desktop, owner, target_addr, hwnd=fg, clear=True, press_enter=True, wait_after=0.08)

@@ -1212,6 +1212,98 @@ def test_route_b_vision_cerebellum_and_batch_ops(monkeypatch, tmp_path):
     assert "遮挡" in cfg["collected"]["chart_ok"]["answer"]
 
 
+def test_excel_and_ensp_field_review_fixes(monkeypatch):
+    """覆盖 Excel + eNSP 双题复盘挖出的 4 项通用修复：
+    1) select_cell(sheet=...) 兜底 Ctrl+G 必带 '表名'! 前缀自动切表；
+    2) paste(clear=True) 在表格单元格改发 Delete 不发 Ctrl+A 全选表；
+    3) 自绘终端静态只读 ValuePattern（粘贴前后纹丝不动）不误报 PASTE_MISMATCH；
+    4) resolve_window_hwnd 遇到多个完全同名窗口时自动锁定当前前台窗口。"""
+    from windows_mcp.tools import window_state as ws
+
+    owner = SimpleNamespace(
+        cooperative=True, enabled=True, _mouse_down=set(), _pressed=set(),
+        interaction_epoch=0, checked_epoch=0,
+        checkpoint_current=Mock(), record_step_current=Mock(),
+    )
+    monkeypatch.setattr(batch.escape_guard, "check", Mock())
+    monkeypatch.setattr(batch, "_sleep_interruptible", lambda *a, **k: None)
+    monkeypatch.setattr(batch, "_check_selection", Mock())
+    monkeypatch.setattr(batch, "input_warning", lambda h: "")
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 10)
+    monkeypatch.setattr(batch, "_foreground_root_stable", lambda **k: 10)
+    monkeypatch.setattr(batch, "_same_app", lambda a, b: a == b == 10)
+
+    # 1. select_cell(cell="D2", sheet="经营看板") 走 Ctrl+G 兜底时保留 '经营看板'!D2 切表前缀
+    sent_addrs = []
+    monkeypatch.setattr(batch, "_resolve_step_scope", lambda step, c: ("工作簿1 - Excel", 10, None))
+    monkeypatch.setattr(batch, "resolve_window_hwnd", lambda w: (10, w, None))
+    monkeypatch.setattr(batch, "grid_action", Mock(side_effect=RuntimeError("wrong sheet")))
+    monkeypatch.setattr(
+        batch, "_send_text_without_clipboard",
+        lambda d, o, txt, **k: sent_addrs.append(txt),
+    )
+    desktop_xl = SimpleNamespace(shortcut=Mock())
+    out_sc = batch._run_step(
+        desktop_xl, owner,
+        {"op": "select_cell", "cell": "D2", "sheet": "经营看板", "wait_after": 0},
+        ctx_cfg={"default_window": "工作簿1 - Excel"},
+    )
+    assert sent_addrs == ["'经营看板'!D2"]
+    assert "select_cell(goto:'经营看板'!D2)" == out_sc
+
+    # 2. 表格单元格 paste(clear=True) 发 Delete 而非 Ctrl+A
+    monkeypatch.setattr(batch, "_clipboard_seq", lambda: 11)
+    monkeypatch.setattr(batch.uia, "SetClipboardText", lambda t: True)
+    monkeypatch.setattr(batch.uia, "GetClipboardText", lambda: "5")
+    monkeypatch.setattr(batch.uia, "ControlsAreSame", lambda a, b: a is b)
+    cell_ctrl = SimpleNamespace(ClassName="XLSpreadsheetCell", ControlTypeName="DataItemControl")
+    desktop_cell = SimpleNamespace(
+        shortcut=Mock(),
+        _focused_control=lambda: cell_ctrl,
+        _is_text_field=lambda f: True,
+        _is_password=lambda f: False,
+        _read_value=lambda f: "5",
+    )
+    batch._paste_text(
+        desktop_cell, owner,
+        {"op": "paste", "text": "5", "clear": True, "press_enter": True},
+        0, hwnd=10,
+    )
+    keys_sent = [c.args[0] for c in desktop_cell.shortcut.call_args_list]
+    assert "delete" in keys_sent and "ctrl+a" not in keys_sent
+
+    # 3. 自绘终端（如 eNSP 黑窗）ValuePattern 始终返回同一段静态文本，不误报 PASTE_MISMATCH
+    term_ctrl = SimpleNamespace(ClassName="QWidget", ControlTypeName="PaneControl")
+    desktop_term = SimpleNamespace(
+        shortcut=Mock(),
+        _focused_control=lambda: term_ctrl,
+        _is_text_field=lambda f: True,
+        _is_password=lambda f: False,
+        _read_value=lambda f: "PC1 Console",
+    )
+    monkeypatch.setattr(batch.uia, "GetClipboardText", lambda: "ipconfig")
+    out_term = batch._paste_text(
+        desktop_term, owner,
+        {"op": "paste", "text": "ipconfig", "clear": False, "press_enter": True},
+        0, hwnd=10,
+    )
+    assert "unreadable" in out_term and "enter" in out_term
+
+    # 4. resolve_window_hwnd 遇到两个完全同名窗口，若其中一个正在前台则直接锁定
+    monkeypatch.setattr(
+        ws, "find_matching_windows",
+        lambda name: [
+            {"hwnd": 111, "title": "桌面 - 文件资源管理器", "rect": (0, 0, 800, 600)},
+            {"hwnd": 222, "title": "桌面 - 文件资源管理器", "rect": (100, 100, 900, 700)},
+        ],
+    )
+    monkeypatch.setattr(ws.ctypes.windll.user32, "GetForegroundWindow", lambda: 222)
+    monkeypatch.setattr(ws.ctypes.windll.user32, "GetAncestor", lambda h, f: 222)
+    hwnd_hit, title_hit, _ = ws.resolve_window_hwnd("桌面 - 文件资源管理器")
+    assert hwnd_hit == 222 and title_hit == "桌面 - 文件资源管理器"
+
+
+
 
 
 

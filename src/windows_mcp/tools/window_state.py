@@ -184,6 +184,13 @@ def resolve_window_hwnd(window: str | None = None) -> tuple[int, str, tuple[int,
     if not found:
         raise RuntimeError(f"未找到标题包含 {window!r} 的可见窗口。")
     if len(found) != 1:
+        # 多个完全同名窗口（如两个“桌面 - 文件资源管理器”）中恰好有一个正在前台时，直接锁定当前前台窗口避免死锁
+        fg_raw = int(user32.GetForegroundWindow() or 0)
+        fg_root = int(user32.GetAncestor(ctypes.c_void_p(fg_raw), 2) or fg_raw) if fg_raw else 0
+        fg_hits = [m for m in found if fg_raw and m.get("hwnd") in (fg_raw, fg_root)]
+        if len(fg_hits) == 1:
+            top = fg_hits[0]
+            return top["hwnd"], top["title"], top["rect"]
         raise RuntimeError(f"[WINDOW_AMBIGUOUS] {window!r} 匹配多个窗口，请指定更完整的标题。")
     top = found[0]
     return top["hwnd"], top["title"], top["rect"]
@@ -978,7 +985,9 @@ def capture_window_state_text(
         elif front != hwnd and owned_by(hwnd, front):
             lines.append("[OWNED_POPUP] 所属弹窗在前台，核对后使用最新 click_idx(index,rev)。")
         elif front != hwnd:
-            lines.append("[BACKGROUND] 仅观察。下一步单独用 switch(name=完整标题) 和 return_state=true，核对新 rev，勿直接按键。")
+            fg_title_hint = _get_window_title(front) if front else ""
+            fg_extra = f" 当前前台={fg_title_hint!r} (hwnd={front})。" if fg_title_hint else ""
+            lines.append(f"[BACKGROUND] 仅观察。{fg_extra}下一步单独用 switch(name=完整标题) 和 return_state=true，核对新 rev，勿直接按键。")
     dt_ms = (time.perf_counter() - t0) * 1000
     settle_tag = f" Settled={settle_status}" if settle_status else ""
     warning = input_warning(hwnd)
