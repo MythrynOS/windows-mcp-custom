@@ -9,14 +9,18 @@
 
 | 场景 | OCR（v1.4.3） | a11y 控件树（本版） |
 |---|---|---|
-| read_a11y / read_ocr(window=) 稳态 | 300ms-2.6s | **86-400ms**（Telegram 全树 26 行 86ms） |
-| click_text(window=) | OCR 定位 | **a11y 定位 + 点击**，实测 408ms score=1.0 |
+| read_a11y / read_ocr(window=) 稳态 | 300ms-2.6s | **73-400ms**（Chrome 全树 45 行桥热 73ms） |
+| click_text(window=) | OCR 定位 | **a11y 定位 + 点击**，Chrome 实测 395ms source=a11y score=1.0 |
 | 新增 read_a11y 工具 | — | texts / clickable 两种视图（role 语义 + 逻辑坐标） |
 
 - **双通道 a11y 层**（`a11y.py` + `a11y_worker.py`）：主进程有 PyGObject 走进程内；uv 纯 venv（无 gi）自动拉起**系统 python3 常驻桥**（JSON 行协议，进程内 gi 与 venv python 3.13 ABI 不兼容，实测踩过）。
-- **判据链**：目标应用在 a11y 总线（GTK/Qt/Electron-with-a11y）→ 控件树（毫秒级 + 语义 role）；不在（Chrome 默认、foot）→ OCR 兜底（v1.4.3 路径）。`click_text`/`read_ocr` 带 window= 自动走 a11y 优先，返回 `source: "a11y"` 可判别。
+- **Chrome/Electron 接入条件（两个都要，缺一不上总线，实测踩过）**：
+  1. 启动参数 `--force-renderer-accessibility`；
+  2. 环境变量 `GNOME_ACCESSIBILITY=1`（Chromium 用它决定是否初始化 a11y 平台，只给参数不上总线）。
+  持久化写法（desktop 入口）：`Exec=env GNOME_ACCESSIBILITY=1 /usr/bin/google-chrome-stable --force-renderer-accessibility %U`。
+- **应用名归一化匹配**：Chrome 在 a11y 总线的名字是 "google chrome"（空格），Hyprland class 是 "google-chrome"（连字符）——worker 匹配前去掉 `-`/`_`/空格再比，否则 read_a11y 返回 0 行。
+- **判据链**：目标应用在 a11y 总线（GTK/Qt/Electron-with-a11y）→ 控件树（毫秒级 + 语义 role）；不在（foot 等终端）→ OCR 兜底（v1.4.3 路径）。`click_text`/`read_ocr` 带 window= 自动走 a11y 优先，返回 `source: "a11y"` 可判别。
 - **两个实测坑**：①MCP server 链路（uv run）会丢 `DBUS_SESSION_BUS_ADDRESS`，worker 连不上 a11y 总线 → Popen 显式补会话环境；②a11y 应用还在总线但 Hyprland 窗口已关（如 Telegram 缩托盘）→ ensure_window 失败是防误点约束的正确行为，a11y 分支不越权点击。
-- **Chrome/Electron 覆盖路径**：Chrome 默认不上 a11y 总线，需 `--force-renderer-accessibility` 启动参数（重启应用生效）；本次不动用户正在用的浏览器，README 使用须知已写明。
 - selftest 5/5 绿。
 
 ## linux-v1.4.3 · 2026-12-24（识别延迟专项优化）

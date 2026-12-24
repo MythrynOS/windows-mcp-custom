@@ -32,13 +32,19 @@ def desktop_apps():
     return out
 
 
+def _norm(s):
+    """应用名归一化：Chrome 在 a11y 总线上的名字是 'google chrome'（空格），
+    Hyprland class 是 'google-chrome'（连字符）——去掉分隔符再比（实测踩过）。"""
+    return (s or "").lower().replace("-", "").replace("_", "").replace(" ", "")
+
+
 def match_app(match):
     apps = desktop_apps()
-    m = (match or "").lower()
+    m = _norm(match)
     if not m:
         return None
     for name, app in apps:
-        if m in name:
+        if m in _norm(name):
             return app
     return None
 
