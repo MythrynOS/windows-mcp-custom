@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 from . import batch as batch_mod
 from . import dstate, input, ocr, vision
 from . import window_state as winstate
+from . import a11y as a11y_mod
 from .screen import shoot
 
 mcp = FastMCP(
@@ -56,6 +57,13 @@ def click_text(text: str, min_score: float = 0.55, window: str | None = None) ->
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
             return {"ok": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
+    # a11y 优先：目标应用在 a11y 总线上（GTK/Qt/Electron-with-a11y）走控件树，
+    # 实测 187-406ms 且带语义 role，比 OCR 快 3-9 倍；不在总线上回退 OCR。
+    if window is not None:
+        ah = a11y_mod.a11y_find(window, text, min_score=min_score)
+        if ah.get("ok"):
+            input.click(ah["x"], ah["y"])
+            return {"ok": True, "source": "a11y", "hit": ah}
     # window 分支：识别范围裁到窗口区域（OCR 面积最小降 80%+，延迟主优化）
     c = dstate.find_window(window) if window is not None else None
     region = dstate.window_region(c) if c else None
@@ -92,7 +100,24 @@ def read_ocr(region: str | None = None, window: str | None = None) -> dict:
         c = dstate.find_window(window)
         if c:
             region = dstate.window_region(c)
+    # a11y 优先：同 click_text 判据
+    if window is not None:
+        ar = a11y_mod.a11y_texts(window)
+        if ar.get("ok") and ar.get("lines"):
+            return {"ok": True, "source": "a11y", "app": ar["app"],
+                    "elapsed_ms": ar["elapsed_ms"],
+                    "lines": ar["lines"][:40]}
     return {"ok": True, "lines": ocr.ocr_lines(region=region)[:40]}
+
+
+@mcp.tool
+def read_a11y(match: str, clickable: bool = False) -> dict:
+    """读目标应用的 a11y 控件树文本（毫秒级，GTK/Qt/Electron-with-a11y 适用）。
+    clickable=True 只列可交互节点（button/menu item/link/checkbox，含坐标）。
+    目标不在 a11y 总线上时返回 ok=false（提示回退 read_ocr）。"""
+    if clickable:
+        return a11y_mod.a11y_clickable(match)
+    return a11y_mod.a11y_texts(match)
 
 
 @mcp.tool
