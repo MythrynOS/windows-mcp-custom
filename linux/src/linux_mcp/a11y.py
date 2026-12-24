@@ -87,10 +87,41 @@ def _match_app_hint(match: str) -> str:
     return match or ""
 
 
+_CHROMIUM_CLASSES = ("chrome", "chromium", "electron", "qq", "chatgpt", "code", "dsh")
+
+
+def _diagnose_offline(match: str) -> str | None:
+    """目标不在 a11y 总线时的针对性诊断，区分三种情况：
+    ①应用没跑 / 匹配不到窗口；②chromium 系在跑但缺双启动条件；③自绘应用本就不暴露 a11y。"""
+    win = find_window(match)
+    if win is None:
+        return (f"未找到匹配 {match!r} 的窗口（应用未运行，或窗口 class/title 不同——"
+                f"先用 desktop_state 查真实 class 再重试）")
+    cls = (win.get("class") or "").lower()
+    if any(k in cls for k in _CHROMIUM_CLASSES):
+        return (f"检测到窗口在跑（class={win.get('class')}）但未上 a11y 总线——chromium 系应用需要"
+                f"GNOME_ACCESSIBILITY=1 环境变量加 --force-renderer-accessibility 参数双条件重启"
+                f"（本机 Hyprland 已配 hl.env，通常只需应用本身重启）；"
+                f"期间 read_ocr/click_text 走 OCR 兜底仍可用")
+    return (f"窗口在跑（class={win.get('class')}）但该应用不暴露 a11y 树（自绘界面），"
+            f"read_ocr/click_text 走 OCR 兜底是正常路径，不是故障")
+
+
+def _enrich_offline(r: dict, match: str) -> dict:
+    """统一出口：给「不在 a11y 总线」类错误附诊断 hint（双通道共用）。"""
+    if isinstance(r, dict) and not r.get("ok") and "不在 a11y 总线" in (r.get("error") or ""):
+        hint = _diagnose_offline(match)
+        if hint:
+            r["error"] = f"{r['error']}。诊断: {hint}"
+            r["hint"] = hint
+    return r
+
+
 def a11y_texts(match: str) -> dict:
     if _has_gi():
-        return _inproc_texts(match)
-    return _worker_call({"cmd": "texts", "match": _match_app_hint(match)})
+        return _enrich_offline(_inproc_texts(match), match)
+    return _enrich_offline(
+        _worker_call({"cmd": "texts", "match": _match_app_hint(match)}), match)
 
 
 def a11y_find(match: str, query: str, min_score: float = 0.55) -> dict:
@@ -100,7 +131,7 @@ def a11y_find(match: str, query: str, min_score: float = 0.55) -> dict:
         import time
         r = _inproc_texts(match)
         if not r.get("ok"):
-            return r
+            return _enrich_offline(r, match)
         q = (query or "").strip().lower()
         best, best_score = None, 0.0
         for line in r["lines"]:
@@ -120,20 +151,22 @@ def a11y_find(match: str, query: str, min_score: float = 0.55) -> dict:
                 "x": best["left"] + best["w"] // 2, "y": best["top"] + best["h"] // 2,
                 "left": best["left"], "top": best["top"], "w": best["w"], "h": best["h"],
                 "app": r["app"], "elapsed_ms": r.get("elapsed_ms")}
-    return _worker_call({"cmd": "find", "match": _match_app_hint(match),
-                         "query": query, "min_score": min_score})
+    return _enrich_offline(
+        _worker_call({"cmd": "find", "match": _match_app_hint(match),
+                      "query": query, "min_score": min_score}), match)
 
 
 def a11y_clickable(match: str) -> dict:
     if _has_gi():
         r = _inproc_texts(match)
         if not r.get("ok"):
-            return r
+            return _enrich_offline(r, match)
         roles = {"push button", "toggle button", "check box", "radio button",
                  "menu item", "menu", "link", "page tab", "combo box", "switch"}
         return {"ok": True, "app": r["app"],
                 "items": [l for l in r["lines"] if l["role"] in roles]}
-    return _worker_call({"cmd": "clickable", "match": _match_app_hint(match)})
+    return _enrich_offline(
+        _worker_call({"cmd": "clickable", "match": _match_app_hint(match)}), match)
 
 
 # ---------------- 进程内通道（主进程有 gi 时） ----------------
