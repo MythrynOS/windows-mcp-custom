@@ -3,6 +3,43 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.4.2 · 2026-12-24（滚动与粘贴修复 + 提速）
+
+### 根因修复：scroll 完全无效（用户实测投诉）
+
+- **ydotool 没有"滚轮"命令**：`ydotool click` 的参数是按键 bit mask
+  （0x00 LEFT / 0x01 RIGHT / 0x02 MIDDLE…），不存在滚轮 code；旧实现发
+  0x60/0x80 = 静默无效。这就是会话 8ef9696f 里「34 次调用滚动零生效」的根因。
+- **新建 `wheel.py`**：直接 /dev/uinput 建常驻 REL_WHEEL / REL_HWHEEL 虚拟设备
+  （input 组可写），`scroll(dy, dx)` 注入滚轮事件；单例 + atexit 销毁。
+  ★ 结构坑：`uinput_user_dev` = name[80] + input_id(8) + ff_effects_max(2)
+  + **对齐填充(2)** + abs[ABS_CNT] = **1116 字节**（写 1114 报 EINVAL，1116 才对）。
+- 真机验证：Chrome 页面 batch scroll dy=8 ×2 → OCR 页面文字 新出现 6 行/消失 7 行 = 实际滚动。
+
+### 新增：paste 粘贴注入（type 的替代通道）
+
+- **背景**：DSH/Electron 窗口对 ydotool `type` 文本注入静默无效（已知缺口）。
+- `input.paste(text)` = `wl-copy` + ydotool ctrl+v（29/47）；`batch` 新增 `paste` 动作。
+- ★ wl-copy 三坑（全实测）：①需要 Wayland 环境（`wayland_env()` 补
+  XDG_RUNTIME_DIR/WAYLAND_DISPLAY，宿主进程未必带）；②它会 fork 驻留作剪贴板 owner，
+  **必须 fire-and-forget**（`Popen + DEVNULL + start_new_session`），用
+  `subprocess.run` 会因驻留子进程继承 stdout pipe 卡到超时；③派生后 sleep 0.3
+  再发 ctrl+v，给注册 owner 留时间。
+- 真机验证：地址栏 ctrl+l → paste → 地址栏出现注入文本（截图确认）。
+
+### 修复：ensure_window 焦点竞态 / region 截图几何
+
+- `ensure_window` 的 hl.dsp.focus dispatch 是异步的，固定 0.25s 后读 activewindow
+  会偶发 False → 改重试确认（3 次，0.35s）。
+- `read_ocr(region=...)` 的 `x,y,w,h` 不是 grim 语法（报 invalid geometry）→
+  `shoot()` 自动转换 `x,y wxh`，两种格式都收。
+
+### 提速：MCP 冷启动不再重建
+
+- cordis.patch.yml 的 `mcp-linux-desktop` command 从 `uv --directory ... run`
+  换成直连 `.venv/bin/linux-desktop-mcp` 入口 —— 每次会话冷启动省去 uv
+  重建环境（实测 5-10s/次）。YAML 严格校验（重复 key 检查）通过。
+
 ## linux-v1.4.1 · 2026-12-23（与 Windows 1.4.1 同功能代际）
 
 ### 新增

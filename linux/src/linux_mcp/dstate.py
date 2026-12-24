@@ -95,14 +95,19 @@ def ensure_window(match: str) -> dict:
     wsid = ws.get("id") if isinstance(ws, dict) else ws
     addr = c.get("address")
     # Hyprland 0.56：dispatch 裸参数会被当 Lua 解析报 ')' expected，
-    # 必须用 hl.dsp.focus({ window = ... })——聚焦跨工作区窗口会一并切过去
-    _hyprctl(["dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'])
-    time.sleep(0.25)
-    try:
-        cur = json.loads(_hyprctl(["activewindow", "-j"]))
-        ok = cur.get("address") == addr
-    except Exception:
-        ok = False
+    # 必须用 hl.dsp.focus({ window = ... })——聚焦跨工作区窗口会一并切过去。
+    # dispatch 是异步的，短等待后焦点可能还没落位 → 重试确认（实测竞态踩过）。
+    ok = False
+    for attempt in range(3):
+        _hyprctl(["dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'])
+        time.sleep(0.35 if attempt else 0.25)
+        try:
+            cur = json.loads(_hyprctl(["activewindow", "-j"]))
+            ok = cur.get("address") == addr
+        except Exception:
+            ok = False
+        if ok:
+            break
     return {
         "ok": ok,
         "class": c.get("class"),

@@ -29,13 +29,19 @@ def wayland_env() -> dict:
 
 
 def shoot(region: str | None = None) -> str:
-    """截屏返回文件路径。region 格式与 grim -g 相同：'x,y,w,h'。"""
+    """截屏返回文件路径。region 兼容两种格式：'x,y,w,h' 或 grim 原生 'x,y wxh'。"""
     cache = ensure_cache()
     Counter["n"] += 1
     path = cache / f"shot-{int(time.time())}-{Counter['n']}.png"
     cmd = ["grim"]
     if region:
-        cmd += ["-g", region]
+        g = region
+        # 'x,y,w,h' → 'x,y wxh'（grim 原生格式是逗号+空格+乘号）
+        parts = g.split(",")
+        if len(parts) == 4:
+            x, y, w, h = parts
+            g = f"{x},{y} {w}x{h}"
+        cmd += ["-g", g]
     cmd += [str(path)]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=wayland_env())
     if r.returncode != 0:

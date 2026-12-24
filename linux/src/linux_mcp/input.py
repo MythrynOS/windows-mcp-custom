@@ -6,6 +6,7 @@
 
 import os
 import subprocess
+import time
 
 from .config import INPUT_SCALE, YDOTOOL_SOCKET
 
@@ -43,7 +44,26 @@ def click(x: int, y: int, button: str = "left", count: int = 1) -> None:
 
 
 def scroll(dy: int, dx: int = 0) -> None:
-    _run(["click", "0x60" if dy < 0 else "0x80", "--repeat", str(abs(dy))])
+    """滚轮：ydotool 无滚轮命令（click 只支持按键 bit mask），
+    必须走自建 uinput REL_WHEEL 设备（wheel.py）。"""
+    from . import wheel
+    wheel.scroll(dy=dy, dx=dx)
+
+
+def paste(text: str) -> None:
+    """粘贴注入：DSH/Electron 对 ydotool type 静默无效（实测），
+    走系统剪贴板 wl-copy + ctrl+v。wl-copy 需要 Wayland 环境。
+    ★ wl-copy 会 fork 驻留（作为剪贴板 owner），父进程必须 fire-and-forget：
+    用 subprocess.run 会因驻留子进程继承 pipe 而卡到超时（实测踩过）。"""
+    import subprocess
+    from .screen import wayland_env
+    subprocess.Popen(
+        ["wl-copy", text],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, env=wayland_env(), start_new_session=True,
+    )
+    time.sleep(0.3)  # 给 wl-copy 注册剪贴板 owner 的时间
+    _run(["key", "29:1", "47:1", "47:0", "29:0"])  # ctrl+v
 
 
 def type_text(text: str, delay_ms: int = 12) -> None:
