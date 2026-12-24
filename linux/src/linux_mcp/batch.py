@@ -90,7 +90,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                         hit = ocr.find_text(act["text"])
                         if hit:
                             break
-                        time.sleep(act.get("interval", 0.8))
+                        time.sleep(act.get("interval", 0.5))
                     if not hit:
                         raise TimeoutError(f"等待文字超时: {act['text']!r}")
                     step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}

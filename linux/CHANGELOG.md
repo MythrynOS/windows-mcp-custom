@@ -3,6 +3,27 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.4.3 · 2026-12-24（识别延迟专项优化）
+
+真机基线与优化后实测（同机 Arch + Hyprland 0.56，2x 缩放）：
+
+| 环节 | 优化前 | 优化后 | 手段 |
+|---|---|---|---|
+| OCR 区域 700×120（管道） | 1311ms (CLI best) | **249-300ms** | eng best(23MB)→fast(4MB) + tesserocr 常驻 API 免冷启动 |
+| OCR 单行小区域 | — | **56ms** | 常驻 API + psm SINGLE_LINE |
+| read_ocr / click_text 带 window= | 全屏 ~2.9s | **窗口裁剪后 300-600ms** | 识别面积从全屏降到窗口（hyprctl at/size → grim region） |
+| 全屏 OCR（chi_sim 管道） | 2858ms | 2627ms | tesseract chi_sim 推理极限，架构级下限（见下） |
+| visual_click | 3.2s(verify双帧) | **4.5s 单帧默认 / 6.3s 双帧显式** | verify 默认 False；单帧含远程识图 API RTT 2.1s |
+| batch wait_text 轮询间隔 | 0.8s | 0.5s | |
+
+- **tesserocr 常驻 API**：MCP 长驻进程内懒加载 PyTessBaseAPI 单例（线程锁保护），免掉每次 tesseract CLI 冷启动的进程+模型加载；`GetTSVText(0)` 与 CLI TSV 同构，解析代码零改动复用。坑：GetTSVText **首行是数据不是表头**，缺表头需补。
+- **eng fast 入库**：`assets/tessdata-fast/eng.traineddata`（tessdata_fast 4MB），运行时组装 fast 目录（chi_sim 项目自带 + eng fast + configs 软链）；CLI 兜底路径仍在（tesserocr 不可导入时）。
+- **窗口裁剪**：`dstate.window_region()` 把 OCR 识别范围从全屏裁到目标窗口；`read_ocr(window=)`、`click_text(window=)` 自动生效。
+- **visual_click verify 默认 False**：单帧定位省一次远程识图调用（防误点约束不变，found=false 照常回传 hint）；verify=True 显式开双帧一致性校验。
+- **type / key 组合键真机闭环**（issue #5 未验证项）：foot 终端 type 注入 + OCR 回读确认出现（`LINUXMCP-TYPE-OK-42`）；ctrl+l 组合键清屏生效。DSH/Electron 窗口对 ydotool type 静默无效是目标端已知缺口，替代通道 paste（v1.4.2）不受影响。
+- **延迟架构说明**：全屏中文 OCR ~2.6s 是 tesseract chi_sim CPU 推理的物理下限（上游 Windows 用 UIA 控件树读文字所以快，Linux 等价物是 AT-SPI 树，列为后续路线）；达到 150ms 级的正确姿势是「带 window=/region 的定点识别」（已 300ms 级，单行区域 56ms）+ 后续 AT-SPI 路线。
+- selftest 5/5 绿；回归：滚轮滚动、paste 注入、ensure_window 焦点竞态重试均复测通过。
+
 ## linux-v1.4.2 · 2026-12-24（滚动与粘贴修复 + 提速）
 
 ### 根因修复：scroll 完全无效（用户实测投诉）

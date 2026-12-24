@@ -56,7 +56,10 @@ def click_text(text: str, min_score: float = 0.55, window: str | None = None) ->
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
             return {"ok": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
-    hit = ocr.find_text(text, min_score=min_score)
+    # window 分支：识别范围裁到窗口区域（OCR 面积最小降 80%+，延迟主优化）
+    c = dstate.find_window(window) if window is not None else None
+    region = dstate.window_region(c) if c else None
+    hit = ocr.find_text(text, region=region, min_score=min_score)
     if not hit:
         return {"ok": False, "error": f"屏幕上未找到文字: {text!r}",
                 "screen_text": ocr.read_text()[:800], "hint": dstate.visible_hint()}
@@ -85,6 +88,10 @@ def read_ocr(region: str | None = None, window: str | None = None) -> dict:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
             return {"ok": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
+    if window is not None and region is None:
+        c = dstate.find_window(window)
+        if c:
+            region = dstate.window_region(c)
     return {"ok": True, "lines": ocr.ocr_lines(region=region)[:40]}
 
 
@@ -111,10 +118,11 @@ def window_state(diff: bool = True) -> dict:
 
 @mcp.tool
 def visual_click(target: str, region: list[int] | None = None, do_click: bool = True,
-                 verify: bool = True, window: str | None = None) -> dict:
+                 verify: bool = False, window: str | None = None) -> dict:
     """快视觉小脑：用免费识图模型在屏幕上定位自绘/无 a11y 的目标并点击其中心。
     target 用自然语言描述（如「左下角的蓝色发送按钮」）。
-    verify=True 默认双帧一致性校验：两帧独立定位相距 ≤25px 才点击，不一致拒绝点击。
+    verify 默认 False（单帧定位，省一次远程识图调用）；verify=True 显式开启
+    双帧一致性校验：两帧独立定位相距 ≤25px 才点击，不一致拒绝点击。
     window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。"""
     if window is not None:
         ens = dstate.ensure_window(window)

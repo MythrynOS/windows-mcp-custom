@@ -81,6 +81,17 @@ def find_window(match: str) -> dict | None:
     return None
 
 
+def window_region(c: dict, margin: int = 4) -> str:
+    """窗口 → grim 区域串 'x,y,w,h'（带少量边距，clamp 到屏幕内）。
+
+    OCR/视觉把识别范围从全屏裁到窗口：识别面积最小可降 80%+，是延迟优化的主要手段。
+    """
+    x, y = c.get("at", [0, 0])
+    w, h = c.get("size", [1920, 1080])
+    x = max(0, x - margin); y = max(0, y - margin)
+    return f"{x},{y},{w + 2 * margin},{h + 2 * margin}"
+
+
 def ensure_window(match: str) -> dict:
     """把目标窗口切到前台（切工作区+聚焦），使 grim/OCR/视觉可见。
 

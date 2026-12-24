@@ -9,6 +9,8 @@ import difflib
 import io
 import os
 import subprocess
+import threading
+import pathlib
 from dataclasses import dataclass
 
 from .config import TESSDATA, OCR_LANGS, ensure_cache
@@ -17,6 +19,9 @@ from .screen import shoot
 SYSTEM_TESSDATA = "/usr/share/tessdata"
 
 _merged_once: dict = {}
+_fast_once: dict = {}
+_api_lock = threading.Lock()
+_api_obj = None  # tesserocr.PyTessBaseAPI 常驻单例（延迟初始化）
 
 
 def _merged_tessdata() -> str | None:
@@ -82,40 +87,126 @@ def _langs() -> str:
     return "+".join(langs)
 
 
-def ocr_lines(png_path: str | None = None, region: str | None = None) -> list[dict]:
-    """对整屏（或区域）OCR，返回行级结果 [{text,left,top,w,h}]，坐标为屏幕逻辑坐标。"""
-    path = png_path or shoot(region)
-    cmd = ["tesseract", path, "-l", _langs(), "--psm", "11", "tsv"]
-    env = None
-    td = _merged_tessdata()
-    if td:
-        # 本机 tesseract（老版）不认 --tessdata-dir CLI 参数（read_params_file 报错），
-        # 只认 TESSDATA_PREFIX 环境变量
-        env = dict(os.environ, TESSDATA_PREFIX=td)
-    # 老版 tesseract 在 outputbase=stdout 时加载不了 tsv 配置（read_params_file: Can't open tsv），
-    # 必须写临时文件再读
-    out_base = str(ensure_cache() / "ocr-tmp")
-    cmd.insert(2, out_base)
-    import pathlib as _pl
-    tsv_path = _pl.Path(out_base + ".tsv")
-    for stale in (tsv_path, _pl.Path(out_base + ".txt")):
+def _fast_tessdata() -> str | None:
+    """组装 fast 模型目录：项目 chi_sim(fast) + eng(fast, assets/tessdata-fast) + configs。
+
+    eng best(23MB) 换 fast(4MB) 实测区域识别提速 ~40%（582→346ms CLI）。
+    """
+    if "path" in _fast_once:
+        return _fast_once["path"]
+    eng_fast = pathlib.Path(__file__).resolve().parent.parent.parent / "assets" / "tessdata-fast" / "eng.traineddata"
+    dst = ensure_cache() / "tessdata-fast"
+    dst.mkdir(exist_ok=True)
+    for name, src in (("chi_sim.traineddata", TESSDATA / "chi_sim.traineddata"),
+                      ("eng.traineddata", eng_fast)):
+        link = dst / name
+        if not link.exists() and src.exists():
+            try:
+                os.symlink(src, link)
+            except OSError:
+                import shutil
+                shutil.copy2(src, link)
+    cfg = dst / "configs"
+    sys_cfg = pathlib.Path(SYSTEM_TESSDATA) / "configs"
+    if not cfg.exists() and sys_cfg.is_dir():
         try:
-            stale.unlink()
+            os.symlink(sys_cfg, cfg)
         except OSError:
-            pass
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
-    err = (r.stderr or "").strip()
-    # tesseract 语言加载失败时退出码也是 0 —— 必须查 stderr，不能只看 rc
-    if "Error opening data file" in err or "Failed loading language" in err:
-        raise RuntimeError(f"tesseract 语言数据缺失: {err[:300]}")
-    if r.returncode != 0:
-        raise RuntimeError(f"tesseract 失败: {err[:300]}")
-    if not tsv_path.exists():
-        raise RuntimeError(f"tesseract 未产出 TSV（stderr: {err[:200]}）")
-    r.stdout = tsv_path.read_text(errors="replace")
+            import shutil
+            shutil.copytree(sys_cfg, cfg)
+    ok = (dst / "chi_sim.traineddata").exists() and (dst / "eng.traineddata").exists()
+    _fast_once["path"] = str(dst) if ok else None
+    return _fast_once["path"]
+
+
+def _api():
+    """常驻 tesserocr API 单例：免掉 tesseract CLI 每次冷启动的进程+模型加载开销。
+
+    实测（chi_sim+eng fast, 区域 700x120）：CLI 346ms → 常驻 API 245ms；
+    单行区域 psm SINGLE_LINE 可到 56ms。不可用时返回 None，调用方走 CLI 兜底。
+    """
+    global _api_obj
+    if _api_obj is not None:
+        return _api_obj
+    with _api_lock:
+        if _api_obj is not None:
+            return _api_obj
+        try:
+            import tesserocr
+            from PIL import Image  # noqa: F401  tesserocr 需要 PIL 读 PNG
+            td = _fast_tessdata() or _merged_tessdata()
+            if not td:
+                _api_obj = False
+                return None
+            _api_obj = tesserocr.PyTessBaseAPI(
+                path=td, lang=_langs(), psm=tesserocr.PSM.SPARSE_TEXT)
+        except Exception:
+            _api_obj = False
+        return _api_obj if _api_obj else None
+
+
+def ocr_lines(png_path: str | None = None, region: str | None = None) -> list[dict]:
+    """对整屏（或区域）OCR，返回行级结果 [{text,left,top,w,h}]，坐标为屏幕逻辑坐标。
+
+    优先走 tesserocr 常驻 API（免 CLI 冷启动，实测区域识别 346→245ms、
+    单行区域可到 56ms）；不可用时 CLI 兜底。
+    """
+    path = png_path or shoot(region)
+    tsv_text: str | None = None
+    api = _api()
+    if api is not None:
+        try:
+            from PIL import Image
+            with Image.open(path) as img:
+                with _api_lock:
+                    api.SetImage(img)
+                    api.Recognize()
+                    tsv_text = api.GetTSVText(0)
+        except Exception:
+            tsv_text = None  # API 路径失败降级 CLI
+    if tsv_text is None:
+        cmd = ["tesseract", path, "-l", _langs(), "--psm", "11", "tsv"]
+        env = None
+        td = _merged_tessdata()
+        if td:
+            # 本机 tesseract（老版）不认 --tessdata-dir CLI 参数（read_params_file 报错），
+            # 只认 TESSDATA_PREFIX 环境变量
+            env = dict(os.environ, TESSDATA_PREFIX=td)
+    if tsv_text is None:
+        # 老版 tesseract 在 outputbase=stdout 时加载不了 tsv 配置（read_params_file: Can't open tsv），
+        # 必须写临时文件再读
+        out_base = str(ensure_cache() / "ocr-tmp")
+        cmd = ["tesseract", path, out_base, "-l", _langs(), "--psm", "11", "tsv"]
+        env = None
+        td = _merged_tessdata()
+        if td:
+            # 本机 tesseract（老版）不认 --tessdata-dir CLI 参数（read_params_file 报错），
+            # 只认 TESSDATA_PREFIX 环境变量
+            env = dict(os.environ, TESSDATA_PREFIX=td)
+        import pathlib as _pl
+        tsv_path = _pl.Path(out_base + ".tsv")
+        for stale in (tsv_path, _pl.Path(out_base + ".txt")):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+        err = (r.stderr or "").strip()
+        # tesseract 语言加载失败时退出码也是 0 —— 必须查 stderr，不能只看 rc
+        if "Error opening data file" in err or "Failed loading language" in err:
+            raise RuntimeError(f"tesseract 语言数据缺失: {err[:300]}")
+        if r.returncode != 0:
+            raise RuntimeError(f"tesseract 失败: {err[:300]}")
+        if not tsv_path.exists():
+            raise RuntimeError(f"tesseract 未产出 TSV（stderr: {err[:200]}）")
+        tsv_text = tsv_path.read_text(errors="replace")
 
     # TSV: level page block par line word left top width height conf text
-    rows = list(csv.DictReader(io.StringIO(r.stdout), delimiter="\t", quoting=csv.QUOTE_NONE))
+    # ★ GetTSVText 首行直接是数据行，没有 CLI 版的表头行 —— 缺表头就补一个
+    first = tsv_text.split("\n", 1)[0].split("\t", 1)[0].strip()
+    if first != "level":
+        tsv_text = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n" + tsv_text
+    rows = list(csv.DictReader(io.StringIO(tsv_text), delimiter="\t", quoting=csv.QUOTE_NONE))
     # 解析词级（level 5）——psm 11 稀疏模式不保证输出行级记录，自行按行聚合才稳
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
