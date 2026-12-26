@@ -51,3 +51,32 @@ def test_compact_switch(monkeypatch):
     assert small.count("item-") == 16 and full.count("item-") == 100
     assert all(tag in small for tag in ("item-99", "[PARTIAL_SCAN]", "[TEST_WARNING]", "[COMPACT]"))
     assert len(ws._LAST_ELEMENTS[7]) == 100
+
+
+def test_zh_startup_examples_parse():
+    import json
+    from pathlib import Path
+    from windows_mcp.tools import batch
+    zh = Path(batch.__file__).parents[1] / "language" / "zh.json"
+    variant = json.loads(zh.read_text("utf8"))["variants"][0]
+    assert "new_workbook" in variant["instructions"]
+    lines = variant["tools"]["Batch"]["description"].splitlines()
+    examples = [json.JSONDecoder().raw_decode(line[line.index('{"'):])[0]
+                for line in lines if '{"steps"' in line or '{"window"' in line]
+    assert len(examples) >= 4
+    for example in examples:
+        if "steps" in example:
+            batch._validate_input_steps(batch._parse_steps(example["steps"]))
+
+
+def test_click_alias_conflicts():
+    from windows_mcp.tools import batch
+    assert batch._parse_steps([dict(op="click_text", target="save")])[0]["text"] == "save"
+    with pytest.raises(ValueError):
+        batch._parse_steps([dict(op="click_text", target="save", text="cancel")])
+
+
+def test_new_workbook_rejects_late_launch():
+    from windows_mcp.tools import batch
+    with pytest.raises(ValueError):
+        batch._validate_input_steps([dict(op="wait"), dict(op="new_workbook")])

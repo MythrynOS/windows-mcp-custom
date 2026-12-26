@@ -308,6 +308,8 @@ def _aliases(item):
                 item["question"] = item.pop(alt_q)
                 break
     names = {
+        "click_text": ("text", "name", "target", "query"),
+        "invoke_text": ("text", "name", "target", "query"),
         "shortcut": ("shortcut", "keys", "sequence", "key"),
         "ensure_window": ("name", "title", "app"),
         "switch": ("name", "title"),
@@ -518,6 +520,8 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
     """Validate after recipe substitution, before a preceding click or shortcut can run."""
     for i, step in enumerate(steps, 1):
         op = step["op"]
+        if op == "new_workbook" and (depth or i != 1 or set(step) - {"op", "action"}):
+            raise ValueError('新建工作簿请将 {"op":"new_workbook"} 放在第一步，不带其他字段。')
         if op in ("if_text", "while_not_text"):
             if depth >= _MAX_CONTROL_DEPTH:
                 raise ValueError(f"流程控制嵌套深度超过上限 {_MAX_CONTROL_DEPTH}。")
@@ -1205,7 +1209,7 @@ def _recovery_report(owner, target, idx, total, reason, prior, *, dispatched):
                                 or surface_title(expected) != dialog or input_warning(expected)):
                             raise RuntimeError("Dialog changed")
                         target = dialog
-                with automatic_scan():
+                with automatic_scan(.3):
                     text, hwnd, _ = capture_window_state_text(target, diff=False, max_nodes=180)
                 if hwnd == expected and (expected == matches[0]["hwnd"] or (
                         expected == _foreground_root() and owned_by(matches[0]["hwnd"], expected))):
@@ -1435,8 +1439,7 @@ def _grid_confirmation(hwnd, sheet, expected, before):
                 extended = True
             matched = None if pending else dict(actual)
             if time.monotonic() >= until:
-                # 宽限期满仍未完成双次 UIA 读回时不强行中断整批，交由模型后续 read_cells 自行核验
-                return
+                raise _BatchYield("[GRID_UNVERIFIED] 未稳定读回，先 read_cells，勿重放。")
             _sleep_interruptible(0.12 if matched is not None else 0.035)
     return confirm
 
@@ -2063,6 +2066,31 @@ def _run_step(
             if (fg != previous or live is None or not uia.ControlsAreSame(control, live)
                     or desktop._is_password(live) or desktop._read_value(live) != value):
                 raise _BatchYield("[COMMIT_UNVERIFIED] 字段内容或焦点已变化，未提交。")
+        # A palette selection may leave the collapsed Excel ribbon open.
+        # Dismiss one verified owned menu only, never a dialog or another document.
+        if (op in ("paste_grid", "select_cell", "read_cells") and dest != fg
+                and bound and step.get("sheet") and menu_of(dest, fg)
+                and pointer_ops.win32gui.GetClassName(dest) == "XLMAIN"
+                and "transfer_seq" not in cfg and pending_edit is None):
+            owner.checkpoint_current()
+            _check_selection(owner)
+            escape_guard.check()
+            if _foreground_root() != fg or not menu_of(dest, fg):
+                raise _BatchYield("[FOCUS_CHANGED] 菜单焦点变化，未发送。")
+            _charge_op(cfg)
+            desktop.shortcut("escape")
+            for _ in range(8):
+                _sleep_interruptible(.04)
+                owner.checkpoint_current()
+                if _foreground_root() == dest and worksheet(dest):
+                    break
+            if (_foreground_root() != dest or surface_title(dest) != bound
+                    or input_warning(dest) or not worksheet(dest)):
+                raise _BatchYield("[GRID_FOCUS] 菜单关闭后未确认原工作表，未执行表格操作。")
+            fg = dest
+            activity.result("recovered")
+        if op in ("paste_grid", "select_cell", "read_cells") and dest != fg:
+            raise _BatchYield("[GRID_FOCUS] 请绑定实际工作簿，未执行表格操作。")
         cfg["last_input_hwnd"] = fg
         if op in ("type", "paste", "move", "click", "scroll") and step.get("loc") is not None and _cooperating(owner):
             x, y = _parse_point(step["loc"], "loc")
@@ -2097,6 +2125,56 @@ def _run_step(
             cfg["submission_observed"] = True
         cfg["default_window"] = title
         return f"await_window(foreground={title!r})" + (" [CONTROL_VERIFIED]" if step.get("check") else "")
+
+    if op == "new_workbook":
+        if cfg.get("explicit_expect") or cfg.get("default_window") or depth or cfg.get("transfer_seq"):
+            raise _BatchYield("[WINDOW_UNVERIFIED] new_workbook 单独调用，不指定 window。")
+        _run_step(desktop, owner, dict(op="ensure_window", name="Excel", launch=True),
+                  ctx_cfg=cfg, depth=depth)
+        source = cfg.get("last_input_hwnd")
+        if (not source or source != _foreground_root() or input_warning(source)
+                or pointer_ops.win32gui.GetClassName(source) != "XLMAIN"):
+            raise _BatchYield("[WINDOW_UNVERIFIED] 未确认 Excel 主窗口。")
+        pid = pointer_ops._hwnd_pid(source)
+        if not pid:
+            raise _BatchYield("[WINDOW_UNVERIFIED] Excel 进程不可确认。")
+        prior = _visible_top_hwnds()
+        prior.add(source)
+        home = surface_title(source).strip().lower() == "excel"
+        until = time.monotonic() + 1.2
+        while not home and not worksheet(source) and time.monotonic() < until:
+            owner.checkpoint_current()
+            _sleep_interruptible(.05)
+        if source != _foreground_root() or input_warning(source):
+            raise _BatchYield("[FOCUS_CHANGED] 新建前已切窗，未派发。")
+        if worksheet(source):
+            home = False
+            _run_step(desktop, owner, dict(op="shortcut", shortcut="ctrl+n"), ctx_cfg=cfg)
+        else:
+            if not home:
+                raise _BatchYield("[GRID_FOCUS] Excel 未就绪，检查是否有弹窗或正在编辑。")
+            _run_step(desktop, owner, dict(op="invoke_text", text="空白工作簿", exact=True,
+                      fallback_click=False), ctx_cfg=cfg)
+        until = time.monotonic() + 4
+        while time.monotonic() < until:
+            escape_guard.check()
+            owner.checkpoint_current()
+            h = _foreground_root()
+            if (h and (h not in prior or (h == source and home))
+                    and pointer_ops._hwnd_pid(h) == pid and not input_warning(h)
+                    and worksheet(h)):
+                title = surface_title(h)
+                if (title and title.lower() != "excel"
+                        and any(m["hwnd"] == h and m["title"] == title for m in find_matching_windows(title))
+                        and h == _foreground_root() and worksheet(h)):
+                    _sleep_interruptible(.12)
+                    if h != _foreground_root() or surface_title(h) != title or not worksheet(h):
+                        continue
+                    cfg.update(default_window=title, expect_window=title, last_input_hwnd=h)
+                    owner.record_step_current()
+                    return f"new_workbook(ready={title!r})"
+            _sleep_interruptible(.06)
+        raise _BatchYield("[ACTION_UNCERTAIN] 已请求新建，先看窗口和工作表，勿重复新建。")
 
     if op == "ensure_window":
         name = str(step.get("name") or step.get("window") or "").strip()
@@ -3141,25 +3219,15 @@ def _run_step(
 
                 sheet, values = grid_action(step, fg, check_grid, mark_cell, extend=extend_selection, **options)
             else:
-                if op == "read_cells":
-                    last_exc = None
-                    for _retry in range(8):
-                        try:
-                            sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
-                            last_exc = None
-                            break
-                        except GridUnavailable as exc:
-                            last_exc = exc
-                            _sleep_interruptible(0.06)
-                    if last_exc is not None:
-                        raise last_exc
-                else:
-                    sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
+                # grid_action already polls the read-only focus precondition.
+                sheet, values = grid_action(step, fg, check_grid, mark_cell, **options)
         except (ControlBlocked, EscapeAbortedError, _BatchYield):
             raise
         except Exception as exc:
-            if op in ("select_cell", "paste_grid"):
-                # UIA 表格焦点暂不可用或目标在另一张工作表时，改用 Ctrl+G 直输定位（带 sheet 自动拼 '表名'!地址 一步切表且不碰剪贴板，保护已剪切图表）
+            if op == "paste_grid":
+                cfg["blocked_before_input"] = True
+                raise _BatchYield(f"[GRID_FOCUS] 未粘贴：{exc}。若有工具栏或色板，先 esc 收起再定位。") from exc
+            if op == "select_cell":
                 check_grid()
                 target_addr = _format_goto_addr(
                     str(step.get("cell") or step.get("start")).strip(),
@@ -3169,11 +3237,8 @@ def _run_step(
                 _sleep_interruptible(0.18)
                 _send_text_without_clipboard(desktop, owner, target_addr, hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
                 owner.record_step_current()
-                if op == "select_cell":
-                    return f"select_cell(goto:{target_addr})"
-                # paste_grid 定位完毕后继续落入下方 paste_grid 粘贴逻辑
-            else:
-                raise RuntimeError(f"read_cells 暂未读到单元格 ({exc})，请核对当前焦点后重试。") from exc
+                return f"select_cell(goto:{target_addr})"
+            raise _BatchYield(f"[GRID_UNAVAILABLE] 读取失败：{exc}。检查表名、可见范围和焦点。") from exc
         if op == "read_cells":
             activity.update("verify_result")
             if observing:
@@ -3212,13 +3277,8 @@ def _run_step(
                     break
                 _sleep_interruptible(0.03)
         if not focus:
-            # 即使 UIA 未返回单元格焦点，只要在同程序且通过 4 条底线，有 start 就 Ctrl+G 直输跳转后直接粘贴（不冲剪贴板）
-            if step.get("start"):
-                desktop.shortcut("ctrl+g")
-                _sleep_interruptible(0.18)
-                _send_text_without_clipboard(desktop, owner, str(step["start"]).strip(), hwnd=fg, clear=True, press_enter=True, wait_after=0.08)
-            _paste_text(desktop, owner, {"op": "paste", "text": text}, wait_after, hwnd=fg)
-            return f"paste_grid({len(rows)}x{len(rows[0])},sent,unverified)"
+            cfg["blocked_before_input"] = True
+            raise _BatchYield("[GRID_FOCUS] 工作表未聚焦，未粘贴。若仍有工具栏浮层，先 esc 收起。")
         def preflight():
             escape_guard.check()
             owner.checkpoint_current()
@@ -3240,15 +3300,8 @@ def _run_step(
                     f"formula_results_changed={formulas})")
         except (EscapeAbortedError, ControlBlocked, _BatchYield):
             raise
-        except Exception:
-            # UIA 校验回落：有 start 就 Ctrl+G 定位后直接粘贴，绝不因 UIA 波动强行中断
-            preflight()
-            if step.get("start"):
-                desktop.shortcut("ctrl+g")
-                _sleep_interruptible(0.18)
-                _paste_text(desktop, owner, {"op": "paste", "text": str(step["start"]).strip(), "clear": True, "press_enter": True}, 0.08, hwnd=fg)
-            _paste_text(desktop, owner, {"op": "paste", "text": text}, wait_after, hwnd=fg)
-            return f"paste_grid({len(rows)}x{len(rows[0])},sent,unverified)"
+        except Exception as exc:
+            raise _BatchYield(f"[GRID_UNVERIFIED] {exc}。先 read_cells，勿重放粘贴。") from exc
 
     if op == "paste":
         if cfg.get("transfer_seq") is not None or step.get("method") == "direct":
@@ -3527,7 +3580,7 @@ def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
-            "同一 JSON Batch 合并 switch 与具名 verify/activate 或 read_cells。优先具名操作，表格用 paste_grid。"
+            "New Excel: steps=[{\"op\":\"new_workbook\"}]. 同一 JSON Batch 合并 switch 与具名 verify/activate 或 read_cells。优先具名操作，表格用 paste_grid。"
             "window=full title; UIA diffs: return_state=True, wait_settled=True. "
             "screenshot_after=True (preview); full: inline_max_bytes=0 or region=[l,t,r,b].\n"
             "Core steps=[{\"op\": ...}]:\n"
@@ -3778,7 +3831,7 @@ def register(mcp, *, get_desktop, get_analytics):
                     and isinstance(raw_sc, str)
                     and raw_sc.strip().lower().startswith("win+")
                 )
-                if not dialog_probe and not is_win_global_shortcut and step["op"] not in ("switch", "ensure_window", "await_window"):
+                if not dialog_probe and not is_win_global_shortcut and step["op"] not in ("switch", "ensure_window", "await_window", "new_workbook"):
                     try:
                         err = _step_guard(ctx_cfg, step, idx, owner)
                     except (EscapeAbortedError, ControlBlocked, _BatchYield):
@@ -3871,7 +3924,7 @@ def register(mcp, *, get_desktop, get_analytics):
                 failed_count += 1
                 msg = f"第 {idx} 步 ({step['op']}) 失败: {exc}"
                 done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
-                if stop_flag or step["op"] in ("fill", "verify", "activate"):
+                if stop_flag or step["op"] in ("fill", "verify", "activate", "new_workbook"):
                     aborted_reason = msg
                     break
 
@@ -4001,6 +4054,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 and all(item["op"] in ("read_cells", "verify") for item in parsed_steps[1:])
                 and ctx_cfg.get("last_input_hwnd") == _foreground_root()):
             need_state_text = False
+        if auto_state and succeeded and len(parsed_steps) == 1 and step["op"] == "new_workbook":
+            need_state_text = False
         # New local checks don't need a full potentially sensitive form dump on failure.
         if (yielded_reason and step["op"] in ("fill", "verify") and not want_state
                 and not loaded_recipe_name):
@@ -4037,7 +4092,7 @@ def register(mcp, *, get_desktop, get_analytics):
                             state_window,
                             diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]", "[ITEM_UNRESOLVED]")),
                             **({"compact": True} if auto_state and succeeded
-                               and any(item["op"] in ("switch", "ensure_window") for item in parsed_steps)
+                               and any(item["op"] in ("switch", "ensure_window", "new_workbook") for item in parsed_steps)
                                and not loaded_recipe_name else {}),
                             wait_settled=eff_settle,
                             settle_timeout=settle_timeout,

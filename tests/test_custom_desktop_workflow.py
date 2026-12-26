@@ -3421,3 +3421,15 @@ def test_switch_read_state_budget(scene, run_batch, monkeypatch, mode, scans):
                               dict(op="verify", role="Button", text="Save")], return_state=mode)
     assert "verified" in result
     assert scan.call_count == scans
+
+
+@pytest.mark.parametrize("op", ["read_cells", "paste_grid"])
+def test_no_nested_grid_retry_or_blind_paste(scene, monkeypatch, op):
+    action = Mock(side_effect=batch.GridUnavailable("no cell"))
+    monkeypatch.setattr(batch, "grid_action", action)
+    step = dict(op=op, sheet="Sheet1", start="A1", rows=[["data"]]) if op == "paste_grid" else dict(
+        op=op, sheet="Sheet1", cells=["A1"])
+    with pytest.raises(batch._BatchYield, match="GRID_"):
+        batch._run_step(scene.desktop, Mock(), step, ctx_cfg=dict(default_window="app"))
+    action.assert_called_once()
+    scene.desktop.shortcut.assert_not_called()
