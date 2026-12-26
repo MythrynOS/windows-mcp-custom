@@ -108,7 +108,20 @@ def paste(text: str, modifier: str = "ctrl") -> None:
     seq = PASTE_MODIFIERS.get(modifier)
     if seq is None:
         raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
-    _run(["key", *seq])
+    _send_chord(seq)
+
+
+def _send_chord(seq: list[str], gap_ms: int = 40) -> None:
+    """逐事件发送组合键序列，事件间留小间隔。
+
+    v1.4.7 真机定位：ydotool 一次传入全部事件时零间隔连发，
+    foot（很可能还有其它 Wayland 合成器/应用）无法把这么快的合成事件
+    识别成组合键——wl-copy 已就位但 ctrl+shift+v 静默无效（实测两次）。
+    事件间隔 ~40ms 后同一序列立即生效（实测 DELAY_CLIP_OK 贴入）。"""
+    for i, step in enumerate(seq):
+        _run(["key", step])
+        if i < len(seq) - 1:
+            time.sleep(gap_ms / 1000.0)
 
 
 def type_text(text: str, delay_ms: int = 12) -> None:
@@ -124,7 +137,10 @@ def key(name: str) -> None:
     seq = [f"{c}:1" for c in codes[:-1]]
     seq += [f"{codes[-1]}:1", f"{codes[-1]}:0"]
     seq += [f"{c}:0" for c in codes[:-1]]
-    _run(["key", *seq])
+    if len(codes) == 1:
+        _run(["key", *seq])  # 单键 down/up 零间隔是标准形态，实测正常
+    else:
+        _send_chord(seq)  # 多键组合逐事件发送（v1.4.7，同 paste 的根因）
 
 
 def socket_ok() -> bool:

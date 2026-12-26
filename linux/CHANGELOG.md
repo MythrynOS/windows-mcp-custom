@@ -3,6 +3,41 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.4.7 · 2026-12-26（组合键零间隔连发修复：paste/key 真机闭环 + 延迟基线落盘）
+
+### paste/key 组合键失效真根因修复（input.py · `_send_chord`）
+
+- **根因（真机对照实验定位）**：ydotool 一次传入全部事件时**零间隔连发**，foot（很可能还有其它
+  Wayland 合成器/应用）无法把这么快的合成事件识别成组合键——wl-copy 已就位（wl-paste 实证剪贴板
+  内容正确）但 ctrl+shift+v 静默无效；ctrl+v 直通显示 ^V。**同一序列改逐事件发送 + ~40ms 间隔后
+  立即生效**（DELAY_CLIP_OK 贴入截图实证），根因确凿是间隔而非键序。
+- 修复：新增 `_send_chord(seq, gap_ms=40)`，逐事件 `_run(["key", step])` + sleep；
+  `paste()` 全部 modifier 序列与 `key()` 的**多键组合**（如 "ctrl+v"）统一走它。
+  `key()` 的单键 down/up 保持零间隔原样（标准形态，v1.4.6 回归实测正常，不宜画蛇添足）。
+- 真机验证（foot `timeout cat` 测试窗，v1.4.7 新代码函数级直调，不依赖 MCP server 重启）：
+  ① `paste("CS_CHORD_OK_123", "ctrl_shift")` 完整贴入（旧代码此步静默无效）；
+  ② `key("ctrl+v")` 组合键送达——^V 被终端 LNEXT 消费并把后续 return 引用成字面 `^M`
+  （若组合键未送达，此处应为换行而非 ^M，这是到达的铁证）；③ `key("return")` 生效；
+  ④ 错误路径：`key("f13")`、`paste(modifier="ctrl_alt")` 均实测抛 ValueError 并列出可用键名/modifier。
+- 部署说明：MCP server（pid 常驻）不重启，修复靠下次 server 自然重启加载；本次以函数级直调代替真机回归。
+
+### 延迟基线实测落盘（benchmarks/latency-baseline-20261226.json，各 3 次取均值）
+
+| 环节 | 均值 | 备注 |
+| --- | --- | --- |
+| 全屏截图 grim | 196.8ms | 187-205ms |
+| 区域截图 grim(1200x400) | 67.6ms | 53-90ms |
+| 全屏 OCR（168 行） | 2372.3ms | 首跑 3015ms（冷），热稳 ~2050ms |
+| 区域 OCR（38 行） | 641.9ms | 597-687ms |
+| visual_check 快视觉 | 2258.1ms | 含远程识图 API ~1.8s，pass=True |
+| visual_locate 快视觉定位 | 2655.1ms | found=True，坐标正确 |
+
+全屏 OCR 是延迟大头（~2.4s），优化方向明确：降采样 + psm 调整 + 预处理（后续版本）。
+
+### 版本位补齐
+
+- pyproject.toml version 1.4.4 → 1.4.7（v1.4.5/v1.4.6 两版漏升位，本次补齐）。
+
 ## linux-v1.4.6 · 2026-12-26（scroll uinput 能力位修复 + key/paste 防呆 + a11y 持久化收口）
 
 ### scroll 长期失效双根因修复（v1.4.2 wheel.py 的隐藏回归）
