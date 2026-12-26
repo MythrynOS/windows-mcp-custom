@@ -3,6 +3,65 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.4.6 · 2026-12-26（scroll uinput 能力位修复 + key/paste 防呆 + a11y 持久化收口）
+
+### scroll 长期失效双根因修复（v1.4.2 wheel.py 的隐藏回归）
+
+- **根因一：uinput 能力位不全**。wheel.py 只声明 REL_WHEEL/REL_HWHEEL，缺 EV_KEY/BTN（BTN_LEFT/RIGHT/MIDDLE）与 REL_X/REL_Y → udev 仅打 `ID_INPUT=1`、无 `ID_INPUT_MOUSE`，libinput 不认成鼠标，Hyprland 不拾取 → 滚轮事件无人消费。
+- **根因二：ioctl 编号误用**。老代码 `UI_SET_RELBIT = 0x40045565` 实为 `UI_SET_KEYBIT`(_IOW('U',101))，正确的 `UI_SET_RELBIT = 0x40045566`(102)——即 REL_WHEEL 从未真正声明过。
+- 修复：补 EV_KEY 位 + BTN 三键 + REL_X/REL_Y 声明，修正 RELBIT 编号。
+- 真机验证：新建设备 sysfs 位图 EV=7 / REL=0x143 / KEY=0x70000；udevadm 打出 **ID_INPUT_MOUSE=1**；Hyprland(pid 1569) /proc fd 拾取该 event 设备 = True；Chromium 真机三向滚动（dy=5 → dy=-5 → dy=5）页面内容三次变化，修复生效。
+- 坑：新进程重建设备后需 sleep ~1.5s 等 udev/libinput 拾取，否则事件丢失。
+
+### key 防呆 + 键表补全（input.py）
+
+- 缺口：`KEYMAP.get(name, name)` 把未知键名静默透传给 ydotool，ydotool rc=0 误报 ok、实际零按键；KEYMAP 无字母键，"Return" 别名无效。
+- 新增 `_keycode()`：查 KEYMAP 命中→映射；纯数字→裸 uinput 键码透传（键码合法性由 ydotool 校验）；其余一律 ValueError 并列出可用键名。
+- KEYMAP 补全：字母 a-z **按 QWERTY 物理布局查表**（内核键码按物理排列、不是字母序！曾误用 30+i 导致 26 字母错 25 个，如 z→55=KEY_KPASTERISK，已逐键对照 /usr/include/linux/input-event-codes.h 断言 26/26）、数字 0-9、`return`→28、常用符号键（minus/equal/semicolon/apostrophe/grave/backslash/comma/period/slash/brackets）。
+- 真机验证：foot 逐键注入 a-z 26 字母 + paste + return，完整回显 `abcdefghijklmnopqrstuvwxyz PASTE146_CTRLSHIFT_OK`，零串键；未知键名（f13）与未知 modifier 实测抛 ValueError。
+
+### paste modifier 参数（终端粘贴键位适配）
+
+- `paste(text, modifier="ctrl"|"ctrl_shift")`：foot 等多数 Wayland 终端默认粘贴 = Ctrl+Shift+V，硬编码 Ctrl+V 对其无效（回归实测）；修饰键按下/释放成对。batch op 层同步透传 `paste {text, modifier?}`。
+- 真机验证：ctrl_shift 粘贴上屏 → type_text 追加 MARKER → key("Return") 提交 → shell 完整回显 command not found，粘贴/打字/回车三通道全通。
+
+### a11y 双条件持久化落地（2026-12-24 深夜复现战 → v1.4.6 收口）
+
+Chrome 裸实例复现：双条件（`--force-renderer-accessibility` 参数 + `GNOME_ACCESSIBILITY=1` 环境变量）在裸启动下全丢，应用不上 a11y 总线。本轮把双条件持久化进四个启动面，重启后不再依赖临时会话（全部现场核验过）：
+
+1. `~/.config/hypr/hyprland.lua`：`hl.env("GNOME_ACCESSIBILITY", "1")`（会话级环境兜底）；
+2. QQ：`qq-fixed` 启动器 `export GNOME_ACCESSIBILITY=1` + `--force-renderer-accessibility`（QQ chrome-sandbox 已 4755 root:root，a11y 总线可达）；
+3. ChatGPT：desktop 入口 `Exec=env GNOME_ACCESSIBILITY=1 /usr/bin/chatgpt …`；
+4. DSH：systemd user unit drop-in `deepseek-harness-desktop.service.d/a11y.conf` 补 `Environment=GNOME_ACCESSIBILITY=1`（`--force-renderer-accessibility` 已由启动器传入）。
+
+### v1.4.6 全工具真机回归九项总表（REGRESSION-v146.md，2026-12-26）
+
+| # | 工具 | 判定 | 关键证据 |
+|---|---|---|---|
+| 1 | selftest.py | ✅ PASS | 5/5，整墙钟 9.8s |
+| 2 | read_a11y | ✅ PASS | chrome 70 行 109ms；qq ok 78.1ms；venv warm 62.9-70.6 / 6.3-6.8ms |
+| 3 | click_text | ✅ PASS | window=google-chrome，source=a11y，score=1.0，67.8ms |
+| 4 | window_state | ✅ PASS | 首帧 full 9-10 窗；次帧 diff added/removed/changed 全空 |
+| 5 | ensure_window | ✅ PASS | ws8→ws3 跨工作区切 Chrome（hyprctl activewindow 复核） |
+| 6 | scroll | ❌→✅ 已修 | 双根因见上节；Chromium 三向位移验证 |
+| 7 | paste | ✅ PASS | wl-copy 生效（wl-paste 读回）；Ctrl+Shift+V 上屏（硬编码缺陷已由 modifier 参数修复） |
+| 8 | type/key | ✅ PASS | type→key(enter)→wait_text 闭环（LMCP_KEY_ENTER_OK 命中）；防呆已补 |
+| 9 | visual_click | ✅ 通道健康 | fast-fail 1.53-1.64s 无 crash，hint 窗口枚举正常；found=true 样本待补 |
+
+### 延迟复测对比（v1.4.6 实测 vs 旧基线）
+
+| 项 | 本次实测 | 旧基线 | 判定 |
+|---|---|---|---|
+| OCR 区域 700×120（真实 region 路径） | 首调 513ms，warm 264-265ms | 249-300ms | ✅ 带内 |
+| OCR 单行 700×40 | 168ms（SPARSE_TEXT 通用路径） | 56ms（专用 SINGLE_LINE psm） | 方法不同，记录待查 |
+| read_a11y chrome | 109ms（MCP）/ 62.9-70.6ms（venv warm） | 65-73ms | ✅ |
+| read_a11y qq | 78.1ms（MCP）/ 6.3-6.8ms（venv） | 261.5ms（主窗口实测） | ✅ |
+| click_text（a11y 命中） | 67.8ms | 395ms | ✅ 大幅优 |
+| visual_click（found=false fast-fail） | 1.53-1.64s | 4.5s（命中路径） | 通道健康，命中路径未采到样本 |
+
+- 边界记录（主窗口裁决）：ChatGPT/Chromium 未批准重启，保持 OCR 兜底现状记录。
+- 本轮 linux 代码改动 = wheel.py / input.py / batch.py 三文件；py_compile 全过，部署副本 rsync 同步后与 repo diff 为空。
+
 ## linux-v1.4.4 · 2026-12-24（AT-SPI a11y 控件树路线落地）
 
 对齐上游 Windows UIA 控件树路线的第一期：文本读取不再只靠 OCR。

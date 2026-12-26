@@ -13,7 +13,7 @@ from . import dstate, estop, input, ocr
 def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error: bool = False) -> dict:
     """执行动作列表。动作字典支持：
     click {x,y,button?,count?} / click_text {text,min_score?} / move {x,y}
-    type {text,delay_ms?} / paste {text} / key {name} / scroll {dy,dx?,window?}
+    type {text,delay_ms?} / paste {text,modifier?} / key {name} / scroll {dy,dx?,window?}
     wait_text {text,timeout?,interval?} / sleep {ms} / state {}
     visual_click {target,region?} / visual_drag {from,to,region?}
     """
@@ -80,7 +80,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                         input.move(act["x"], act.get("y", act["x"]))
                     input.scroll(act.get("dy", 3), act.get("dx", 0))
                 elif op == "paste":
-                    input.paste(act["text"])
+                    input.paste(act["text"], act.get("modifier", "ctrl"))
                 elif op == "wait_text":
                     deadline = time.time() + act.get("timeout", 10)
                     hit = None

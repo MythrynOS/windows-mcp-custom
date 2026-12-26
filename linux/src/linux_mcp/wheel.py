@@ -11,12 +11,15 @@ import os
 import struct
 import time
 
-UI_SET_EVBIT = 0x40045564
-UI_SET_RELBIT = 0x40045565
+UI_SET_EVBIT = 0x40045564   # _IOW('U',100)
+UI_SET_KEYBIT = 0x40045565  # _IOW('U',101) ★老代码把 0x40045565 当 RELBIT 用，
+UI_SET_RELBIT = 0x40045566  # _IOW('U',102)   实为 KEYBIT——REL_WHEEL 从未声明过（回归实证的第二根因）
 UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
-EV_SYN, EV_REL = 0, 2
-REL_WHEEL, REL_HWHEEL = 8, 6
+EV_SYN, EV_KEY, EV_REL = 0, 1, 2
+REL_X, REL_WHEEL, REL_HWHEEL = 0, 8, 6
+REL_Y = 1
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
 
 _fd: int | None = None
 
@@ -28,6 +31,15 @@ def _ensure() -> int:
     fd = os.open("/dev/uinput", os.O_WRONLY)
     try:
         fcntl.ioctl(fd, UI_SET_EVBIT, EV_REL)
+        # ★ 能力位必须含 EV_KEY/BTN + REL_X/REL_Y：udev input_id 的 ID_INPUT_MOUSE
+        # 判据 = (REL_X|REL_Y) && 鼠标按键位。v1.4.6 只声明 REL_WHEEL 时 udev 仅打
+        # ID_INPUT=1，Hyprland(libinput) 不拾取，滚轮事件无人消费（真机回归实证）。
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(fd, UI_SET_RELBIT, REL_X)
+        fcntl.ioctl(fd, UI_SET_RELBIT, REL_Y)
+        fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_LEFT)
+        fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT)
+        fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE)
         fcntl.ioctl(fd, UI_SET_RELBIT, REL_WHEEL)
         fcntl.ioctl(fd, UI_SET_RELBIT, REL_HWHEEL)
         uud = (b"lmcp-wheel\x00".ljust(80, b"\x00")
