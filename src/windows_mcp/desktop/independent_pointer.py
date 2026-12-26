@@ -803,7 +803,7 @@ def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1,
         uia.SetCursorPos(x, y)
         uia.AbsoluteMouseEvent(0, x, y)
         _sleep_guard(0.02)
-        for i in range(max(1, clicks)):
+        for i in range(clicks):
             _assert_transient_safe(owner, hwnd, x, y)
             if button == "left":
                 uia.Click(x, y, waitTime=0)
@@ -1621,3 +1621,63 @@ def _nudge(owner, hwnd, node, box, selection, shortcut, direction, count, wait):
         except Exception as exc:
             raise PointerStop(f"[ACTION_UNCERTAIN] 第 {i+1} 次移动结果未知，禁止重放。") from exc
     return dict(verified="nudge", count=count, bounds=box)
+
+
+def console_at(hwnd, x, y):
+    """Only route confirmed guest display children. Never infer a VM from its title."""
+    if not hwnd:
+        return 0
+    try:
+        child = win32gui.WindowFromPoint((x, y))
+        if not child or win32gui.GetAncestor(child, 2) != hwnd:
+            return 0
+        cur = child
+        for _ in range(8):
+            cls = win32gui.GetClassName(cur).lower()
+            if cls.startswith(("mksembedded", "mkswindow", "vmwaremks", "vmware-mks", "vboxconsole", "virtualconsole", "opwindow", "uimachineview")):
+                import psutil
+                if psutil.Process(_hwnd_pid(hwnd)).name().lower() in {
+                    "vmware.exe", "vmplayer.exe", "virtualboxvm.exe", "vmconnect.exe"
+                }:
+                    return cur
+            if cur == hwnd or cls in ("edit", "richedit20w", "combobox"):
+                break
+            cur = win32gui.GetParent(cur)
+    except Exception:
+        return 0
+    return 0
+
+
+def _guest_focus(console):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    class Info(ct.Structure):
+        _fields_ = [("size", wt.DWORD), ("flags", wt.DWORD), ("active", wt.HWND),
+                    ("focus", wt.HWND), ("rest", wt.HWND * 4), ("rect", wt.RECT)]
+    info = Info()
+    info.size = ct.sizeof(info)
+    if not ct.windll.user32.GetGUIThreadInfo(0, ct.byref(info)):
+        return False
+    return bool(info.focus and (info.focus == console or win32gui.IsChild(console, info.focus)))
+
+
+def console_text(desktop, owner, hwnd, console, x, y, text, wait):
+    # Guest clipboard integration may be disabled. Use the standard key ledger.
+    from windows_mcp.desktop.service import _shortcut_to_vks
+    if not isinstance(text, str) or not 1 <= len(text) <= 256 or not text.isascii() or not text.isprintable():
+        raise PointerStop("[GUEST] Use 1-256 printable US ASCII characters. No keys sent.")
+    shifted = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`" + "1234567890-=[]\\;',./"))
+    keys = [('shift+' + c.lower() if c.isupper() else 'shift+' + shifted[c] if c in shifted
+             else 'space' if c == ' ' else c) for c in text]
+    for key in keys:
+        _shortcut_to_vks(key)
+    if foreground() != hwnd or console_at(hwnd, x, y) != console:
+        raise PointerStop("[FOCUS_CHANGED] VM surface changed.")
+    transient_click(owner, hwnd, x, y, wait_after=0.12)
+    for index, key in enumerate(keys):
+        guard(owner, hwnd, x, y)
+        if foreground() != hwnd or console_at(hwnd, x, y) != console or not _guest_focus(console):
+            raise PointerStop(f"[GUEST_UNVERIFIED] Focus changed after {index} keys. Inspect before retry.")
+        desktop.shortcut(key)
+    _sleep_guard(wait)
+    return f"[GUEST_UNVERIFIED] {len(keys)} keys sent. Check screenshot before continuing."

@@ -385,15 +385,14 @@ class ControlCoordinator:
             self._notify(result)
 
     def new_task_after_cancel(self, epoch, items):
-        # A new user turn is not exposed by stdio. Require both subsequent
-        # physical activity and an ordinary new checklist, never a resume.
+        # Physical post-Esc input is required even for checklist-free clients.
         with self._lock:
             if (self.esc_paused and self.cancel_epoch == epoch and self.after_cancel_input
                     and not self._fast_takeover and not self._active_calls
                     and self._state == "ready" and not self._pressed and not self._mouse_down
-                    and isinstance(items, list) and 1 <= len(items) <= 16
+                    and (items is None or (isinstance(items, list) and 1 <= len(items) <= 16
                     and all(isinstance(s, str) and 1 <= len(s.strip()) <= 24 for s in items)
-                    and len(set(items)) == len(items)):
+                    and len(set(items)) == len(items)))):
                 self.esc_paused = False
                 self.after_cancel_input = False
                 self.checked_epoch = self.interaction_epoch

@@ -69,7 +69,7 @@ def physical_mouse(owner: Any, code: int, wparam: int, lparam: int) -> int:
             if owner._state == "ai":
                 owner.interaction_epoch += 1
         if (cooperative and button and button[1] and getattr(owner, "esc_paused", False)
-                and not owner._fast_takeover and not owner._active_calls and 0x1B not in owner._pressed):
+                and 0x1B not in owner._pressed):
             owner.after_cancel_input = True
         active = not cooperative and (button is not None or point != owner._last_point)
         owner._last_point = point
@@ -132,8 +132,7 @@ def physical_key(owner: Any, code: int, wparam: int, lparam: int) -> int:
         # Never resume a cancelled task. Record a subsequent physical submit,
         # without recording any text or using it to authorize an old call.
         if (cooperative and down and not was_down and vk == 0x0D
-                and getattr(owner, "esc_paused", False) and 0x1B not in owner._pressed
-                and not owner._fast_takeover and not owner._active_calls):
+                and getattr(owner, "esc_paused", False) and 0x1B not in owner._pressed):
             owner.after_cancel_input = True
         if cooperative and vk == 0x1B and down and not was_down:
             _yield_to_human(owner)

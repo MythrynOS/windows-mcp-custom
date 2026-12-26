@@ -1266,6 +1266,8 @@ def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: floa
         raise ValueError(f"clicks 必须在 0~3 之间: {clicks}")
     desktop._validate_screen_point(x, y)
     pointer = step.get("pointer", "auto")
+    if pointer == "auto" and _cooperating(owner) and (clicks == 0 or pointer_ops.console_at(step.get("_bound_hwnd"), x, y)):
+        pointer = "transient"
     if pointer == "transient":
         bound_hwnd = step.get("_bound_hwnd") or pointer_ops.checked_window()
         used = pointer_ops.transient_click(
@@ -2045,6 +2047,15 @@ def _run_step(
                     or desktop._is_password(live) or desktop._read_value(live) != value):
                 raise _BatchYield("[COMMIT_UNVERIFIED] 字段内容或焦点已变化，未提交。")
         cfg["last_input_hwnd"] = fg
+        if op in ("type", "paste") and step.get("loc") is not None and _cooperating(owner):
+            x, y = _parse_point(step["loc"], "loc")
+            console = pointer_ops.console_at(fg, x, y)
+            if console:
+                if not bound or dest != fg or step.get("pointer") == "virtual":
+                    raise _BatchYield("[GUEST] Bind the exact foreground VM window and use auto pointer.")
+                if _as_bool(step.get("clear", False), "clear") or _as_bool(step.get("press_enter", False), "press_enter"):
+                    raise _BatchYield("[GUEST] Separate clear/Enter from typing. Verify guest focus and text first.")
+                return pointer_ops.console_text(desktop, owner, fg, console, x, y, step.get("text", ""), wait_after)
 
     if op == "await_window":
         name = step["name"].strip()
@@ -3501,14 +3512,15 @@ def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
-            "Run ordered Windows desktop steps in one call with low latency and semantic verification. "
-            "Bind the full window title via window, use return_state=True and wait_settled=True for UIA diffs, "
-            "and use screenshot_after=True on demand (~64KB 2x preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
+            "Batch ordered steps. "
+            "window=full title; UIA diffs: return_state=True, wait_settled=True. "
+            "screenshot_after=True (preview); full: inline_max_bytes=0 or region=[l,t,r,b].\n"
             "Core steps=[{\"op\": ...}]:\n"
             "- Window & wait: ensure_window(name,launch=True), switch(name), await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
             "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
             "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys='ctrl+s' or ['alt','h','b','a']), type(loc,text)\n"
+            "- VM: bind console; type(loc,text) US ASCII; verify screenshot before Enter. Guest UI is not host UIA.\n"
             "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text readout, visual_click(target)/visual_drag(from_target,to_target)/visual_check(question) (optional vision API), if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
             "- Safety: elevated/UIPI windows require human approval via reviewed_pointer or pointer_begin/pointer_send/pointer_end. "
             "Set release_after=True on the final Batch. Stop immediately on [ESC_ABORT]; verify state before retrying on [ACTION_UNCERTAIN]."

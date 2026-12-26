@@ -231,16 +231,39 @@ class ControlToolGate(Middleware):
     async def on_call_tool(self, context: MiddlewareContext, call_next: Callable) -> Any:
         self.notifier.remember(context)
         name = context.message.name
-        if name == "ControlStatus":
-            return await call_next(context)
         cancel_epoch = getattr(self.controller, "cancel_epoch", 0)
+        if name == "ControlStatus":
+            args = getattr(context.message, "arguments", None) or {}
+            if (getattr(self.controller, "esc_paused", False) is True
+                    and not args.get("release") and not self._call_lock.locked()):
+                self.controller.status()
+                self.controller.new_task_after_cancel(cancel_epoch, None)
+            return await call_next(context)
         if getattr(self.controller, "esc_paused", False) is True:
             from windows_mcp.desktop.control import ControlBlocked
-            args = getattr(context.message, "arguments", None)
-            if (name == "Batch" and isinstance(args, dict) and isinstance(args.get("review"), dict)
-                    and args.get("steps") and not self._call_lock.locked()):
-                self.controller.status()
-                self.controller.new_task_after_cancel(cancel_epoch, args["review"].get("items"))
+            # A normal DSH turn may start with an observation or a Batch
+            # without a review. Never authorize a continuation from before Esc.
+            args = getattr(context.message, "arguments", None) or {}
+            steps = args.get("steps", ()) if isinstance(args, dict) else ()
+            if isinstance(steps, str):
+                try:
+                    steps = json.loads(steps)
+                except ValueError:
+                    steps = [steps]
+            resume = bool(isinstance(args, dict) and args.get("resume")) or any(
+                str(s.get("op", "") if isinstance(s, dict) else str(s).split(" ", 1)[0]).lower() == "resume"
+                for s in (steps if isinstance(steps, list) else [])
+            )
+            if not resume and not self._call_lock.locked():
+                deadline = time.monotonic() + 1.8
+                while self.controller.after_cancel_input and self.controller.cancel_epoch == cancel_epoch:
+                    status = self.controller.status()
+                    self.controller.new_task_after_cancel(cancel_epoch, None)
+                    if not self.controller.esc_paused or self._call_lock.locked():
+                        break
+                    if time.monotonic() >= deadline or status["state"] == "unavailable":
+                        break
+                    await asyncio.sleep(0.04)
             if self.controller.esc_paused:
                 raise self._blocked(ControlBlocked("ESC_ABORT", self.controller.status()))
         if not self.controller.enabled:
