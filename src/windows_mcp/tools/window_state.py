@@ -296,7 +296,7 @@ def get_cached_element(
     return element
 
 
-# Keep just the last two revisions of named action identities for the
+# Keep just the last six revisions of named action identities for the
 # foreground window. Never retain field values or use a previous point.
 _ACTION_HISTORY = ()
 _CURRENT_ACTIONS = None
@@ -329,7 +329,7 @@ def _remember_actions(hwnd, title, rev, elements, complete):
     # A partial scan only provides a hint. Matching across revisions
     # requires the same runtime ID and a new, unique live lookup.
     _CURRENT_ACTIONS = frame if pid and title else None
-    _ACTION_HISTORY = (*_ACTION_HISTORY[-1:], frame) if _CURRENT_ACTIONS else ()
+    _ACTION_HISTORY = (*_ACTION_HISTORY[-5:], frame) if _CURRENT_ACTIONS else ()
 
 
 def disabled_index(hwnd, index, rev):
@@ -360,13 +360,16 @@ def pending_button(hwnd, title, index, rev):
 
 def refreshed_button(hwnd, title, index, rev):
     frames = _ACTION_HISTORY
-    if len(frames) != 2:
+    # Never bridge a missing, ambiguous or disabled intermediate target.
+    start = next((i for i, frame in enumerate(frames[:-1]) if frame[3] == rev), None)
+    if start is None:
         return None
-    old, new = frames
+    old, new = frames[start], frames[-1]
     identity = old[4].get(index)
-    if (not identity or old[:3] != new[:3] or new[0] != hwnd or new[2] != title
-            or old[3] != rev or new[3] != _LAST_REVS.get(hwnd)
-            or identity not in new[4].values() or _get_window_pid(hwnd) != new[1]):
+    if (not identity or new[0] != hwnd or new[2] != title
+            or new[3] != _LAST_REVS.get(hwnd) or _get_window_pid(hwnd) != new[1]
+            or any(frame[:3] != new[:3] or identity not in frame[4].values()
+                   for frame in frames[start:])):
         return None
     live = named_action_target(hwnd, "Button", identity[0])
     if live is None or frames is not _ACTION_HISTORY or _LAST_REVS.get(hwnd) != new[3]:
@@ -881,6 +884,7 @@ def capture_window_state_text(
     max_nodes: int = 240,
     wait_settled: bool = False,
     settle_timeout: float = 1.5,
+    compact: bool = False,
     update_cache: bool = True,
 ) -> tuple[str, int, list[int] | None]:
     """抓取目标窗口精简 UIA 树；update_cache=True 时才更新交付给模型的基线与 rev。"""
@@ -974,6 +978,15 @@ def capture_window_state_text(
         for e in ordered[:120]:
             lines.append(e["desc"])
 
+    if compact and update_cache and _LAST_SURFACE.get(hwnd) == hwnd and len(lines) > 17:
+        # Limit only the rendered list. Keep the full cache and all warnings.
+        notices = [line for line in lines[1:] if line.startswith("[DIFF_TRUNCATED]")]
+        rows = [line for line in lines[1:] if not line.startswith("[DIFF_TRUNCATED]")]
+        if len(rows) > 16:
+            if not (diff and prev is not None):
+                rows = [e["desc"] for e in sorted(elements.values(), key=priority)]
+            lines = [lines[0], *notices, *rows[:16],
+                     "[COMPACT] 仅列部分控件，按名称操作。需要完整列表用 WindowState(diff=false)。"]
     if partial:
         lines.append("[PARTIAL_SCAN] 只核对已读到的项目，不能据此判定缺失或全部完成。")
     if _out_of_time():

@@ -2500,25 +2500,16 @@ def _run_step(
                 if wait_after:
                     _sleep_interruptible(wait_after)
                 return f"click_idx(#{idx} revalidated rev={rev_val}->{current}, {result})"
-        rev_relaxed = False
-        if not el and rev_val is not None:
-            # 忽略过期 rev 直接取最新缓存坐标，由模型自行判断是否需要刷新界面
-            el = get_cached_element(idx, window=bound, rev=None, dx=dx, dy=dy)
-            rev_relaxed = bool(el)
-        if not el and fg:
-            # 主窗缓存未命中时，若当前前台为同进程弹窗/浮层（如“颜色”“另存为”），自动补查前台弹窗缓存
-            fg_live = _foreground_root_stable(retries=2, interval=0.02)
-            if fg_live and _same_app(fg, fg_live):
-                fg_title = surface_title(fg_live)
-                if fg_title and fg_title != bound:
-                    el = get_cached_element(idx, window=fg_title, rev=rev_val, dx=dx, dy=dy)
-                    if not el and rev_val is not None:
-                        el = get_cached_element(idx, window=fg_title, rev=None, dx=dx, dy=dy)
-                        rev_relaxed = bool(el)
+        # A dialog can have its own delivered revision. Never relax the
+        # revision or follow a foreground change during lookup.
+        if not el and fg and rev_val and _foreground_root_stable(retries=2, interval=0.02) == fg:
+            title = surface_title(fg)
+            if title and title != bound and _same_app(dest, fg):
+                el = get_cached_element(idx, window=title, rev=rev_val, dx=dx, dy=dy)
         if not el:
             if optional:
                 return f"click_idx(#{idx}): skipped(not cached)"
-            raise RuntimeError(f"click_idx 未找到缓存编号 [#{idx}]，请先刷新窗口状态。")
+            raise _BatchYield(f"[STALE_INDEX] #{idx} rev={rev_val} 身份未确认，未点击。优先用 activate(role,text)。")
         click_step = {
             "loc": [int(el["x"]) + dx, int(el["y"]) + dy],
             "button": step.get("button", "left"),
@@ -2526,8 +2517,7 @@ def _run_step(
         }
         click_step.update(pointer=step.get("pointer", "auto"), _bound_hwnd=fg)
         _fast_click(desktop, owner, click_step, wait_after)
-        tag = ",rev_relaxed" if rev_relaxed else ""
-        return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy}{tag})"
+        return f"click_idx(#{idx} {el.get('name', '')!r}@{el['x']+dx},{el['y']+dy})"
 
     if op == "click_text":
         query = str(step.get("text", "")).strip()
@@ -3537,13 +3527,13 @@ def register(mcp, *, get_desktop, get_analytics):
     @mcp.tool(
         name="Batch",
         description=(
-            "Batch ordered steps. "
+            "同一 JSON Batch 合并 switch 与具名 verify/activate 或 read_cells。优先具名操作，表格用 paste_grid。"
             "window=full title; UIA diffs: return_state=True, wait_settled=True. "
             "screenshot_after=True (preview); full: inline_max_bytes=0 or region=[l,t,r,b].\n"
             "Core steps=[{\"op\": ...}]:\n"
             "- Window & wait: ensure_window(name,launch=True), switch(name), await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
-            "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
+            "- Input (UIA first; pointer='virtual' forbids physical cursor): "
             "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys='ctrl+s' or ['alt','h','b','a']), type(loc,text)\n"
             "- VM: bind console; type(loc,text) US ASCII; verify screenshot before Enter. Guest UI is not host UIA.\n"
             "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text readout, visual_click(target)/visual_drag(from_target,to_target)/visual_check(question) (optional vision API), if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
@@ -4002,6 +3992,15 @@ def register(mcp, *, get_desktop, get_analytics):
             or (bool(loaded_recipe_name) and not succeeded)
             or (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]"))
         )
+        # A successful targeted read already delivers its own evidence.
+        # Avoid a redundant tree walk and revision churn on return to a known window.
+        if (auto_state and succeeded and not loaded_recipe_name and not use_settle
+                and not review and not ctx_cfg.get("submitted_hwnd")
+                and parsed_steps[0]["op"] == "switch"
+                and step["op"] in ("read_cells", "verify")
+                and all(item["op"] in ("read_cells", "verify") for item in parsed_steps[1:])
+                and ctx_cfg.get("last_input_hwnd") == _foreground_root()):
+            need_state_text = False
         # New local checks don't need a full potentially sensitive form dump on failure.
         if (yielded_reason and step["op"] in ("fill", "verify") and not want_state
                 and not loaded_recipe_name):
@@ -4037,6 +4036,9 @@ def register(mcp, *, get_desktop, get_analytics):
                         state_txt, _hwnd, state_reg = capture_window_state_text(
                             state_window,
                             diff=not (yielded_reason or "").startswith(("[STALE_INDEX]", "[OWNED_POPUP]", "[ITEM_UNRESOLVED]")),
+                            **({"compact": True} if auto_state and succeeded
+                               and any(item["op"] in ("switch", "ensure_window") for item in parsed_steps)
+                               and not loaded_recipe_name else {}),
                             wait_settled=eff_settle,
                             settle_timeout=settle_timeout,
                             update_cache=True,

@@ -2928,7 +2928,7 @@ def test_initial_title_registration(isolated_cursor, monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", ["ok", "rename", "disabled", "different", "duplicate", "partial",
-                                  "obscured", "pid", "too_old", "other_hit", "offset", "changed_again",
+                                  "obscured", "pid", "continuous", "too_old", "other_hit", "offset", "changed_again",
                                   "partial_duplicate", "partial_replaced", "partial_missing"])
 def test_reordered_action_end_to_end(isolated_cursor, monkeypatch, case):
     sc = isolated_cursor
@@ -2960,8 +2960,13 @@ def test_reordered_action_end_to_end(isolated_cursor, monkeypatch, case):
         scan = state._extract_settled_tree
         monkeypatch.setattr(state, "_extract_settled_tree", lambda *a, **k: (*scan(*a, **k)[:3], True))
     state.capture_window_state_text()
+    if case == "continuous":
+        for _ in range(4):
+            state.capture_window_state_text()
     if case == "too_old":
-        state.capture_window_state_text()
+        # Expire the first frame from the six-revision continuity window.
+        for _ in range(5):
+            state.capture_window_state_text()
     if case in ("obscured", "other_hit"):
         sc.point.return_value = second if case == "obscured" else Element("Save", [9], x=70)
     if case == "partial_duplicate":
@@ -2976,7 +2981,7 @@ def test_reordered_action_end_to_end(isolated_cursor, monkeypatch, case):
     def click():
         return batch._run_step(sc.desktop, sc.owner, dict(op="click_idx", index=0, rev=rev,
                                dx=int(case == "offset")), ctx_cfg=dict(default_window="app"))
-    if case in ("ok", "partial"):
+    if case in ("ok", "partial", "continuous"):
         assert "revalidated" in click()
         invoke.assert_called_once()
     else:
@@ -3401,3 +3406,18 @@ def test_long_edit_preview_detects_suffix_only_change_and_hides_password(scene):
     scene.app.GetValuePattern.reset_mock()
     assert "val=" not in state.capture_window_state_text(diff=False)[0]
     scene.app.GetValuePattern.assert_not_called()
+
+@pytest.mark.parametrize("mode, scans", [("auto", 0), (True, 1)])
+def test_switch_read_state_budget(scene, run_batch, monkeypatch, mode, scans):
+    def dispatch(desktop, owner, step, *, ctx_cfg, depth):
+        ctx_cfg["last_input_hwnd"] = 12
+        return "verified" if step["op"] == "verify" else "switch(app)"
+    scan = Mock(return_value=("Window=app", 12, None))
+    monkeypatch.setattr(batch, "_run_step", dispatch)
+    monkeypatch.setattr(batch, "_foreground_root", lambda: 12)
+    monkeypatch.setattr(batch, "capture_window_state_text", scan)
+    monkeypatch.setattr(batch, "_foreground_title", lambda: "app")
+    result = run_batch(steps=[dict(op="switch", name="app"),
+                              dict(op="verify", role="Button", text="Save")], return_state=mode)
+    assert "verified" in result
+    assert scan.call_count == scans
