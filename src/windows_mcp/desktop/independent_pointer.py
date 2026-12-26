@@ -78,6 +78,8 @@ def guard(owner, hwnd, x, y):
     if (not same_fg or not same_target
             or not win32gui.IsWindowEnabled(target) or not win32gui.IsWindowEnabled(fg)):
         raise PointerStop("[FOCUS_CHANGED] 目标被其他窗口遮挡、禁用或已失焦。")
+    if target != target_root and _hwnd_pid(target) != _hwnd_pid(target_root):
+        check_child_access(target)
     warning = input_warning(fg) or input_warning(target_root)
     if warning:
         raise PointerStop(warning)
@@ -1621,6 +1623,14 @@ def _nudge(owner, hwnd, node, box, selection, shortcut, direction, count, wait):
         except Exception as exc:
             raise PointerStop(f"[ACTION_UNCERTAIN] 第 {i+1} 次移动结果未知，禁止重放。") from exc
     return dict(verified="nudge", count=count, bounds=box)
+
+
+def check_child_access(child):
+    warning = input_warning(child)
+    if warning:
+        detail = warning.split("高权限窗口")[0].strip()
+        raise PointerStop(f"[CHILD_ACCESS] {detail} 实际输入区域由其他权限进程管理。"
+                          "未发送输入。不要重复点击、切窗、改用命令或自行提权。请用户检查目标会话。")
 
 
 def console_at(hwnd, x, y):

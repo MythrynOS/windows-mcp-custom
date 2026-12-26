@@ -849,7 +849,24 @@ def _activate_document(desktop, owner, root, name, cfg, timeout):
     if target != root and not owned_by(root, target):
         raise _BatchYield("[FOCUS_CHANGED] 附属窗口已关闭，请刷新窗口状态。")
     if active != target:
-        desktop.bring_window_to_top(target)
+        # Explicit switch only. Use UI Automation to focus the exact HWND
+        # before trying the slower thread-attachment path.
+        try_focus = pointer_ops.win32gui.IsWindow(target) and not pointer_ops.win32gui.IsIconic(target)
+        if try_focus:
+            try:
+                el = uia.ControlFromHandle(target)
+                el.SetFocus()
+            except Exception:
+                pass
+            for _ in range(6):
+                if _foreground_root() not in (active, 0):
+                    break
+                owner.checkpoint_current()
+                _sleep_interruptible(0.02)
+        if not try_focus or _foreground_root() in (active, 0):
+            owner.checkpoint_current()
+            escape_guard.check()
+            desktop.bring_window_to_top(target)
     until = time.monotonic() + timeout
     while True:
         escape_guard.check()
@@ -872,7 +889,7 @@ def _activate_document(desktop, owner, root, name, cfg, timeout):
             # 所属弹窗已在前台且已通过 UIPI 底线校验，直接更新绑定并放行，不再无故打断整批流程
             cfg["default_window"] = surface_title(current) or name
             cfg["last_input_hwnd"] = current
-            return
+            return True  # already rebound to the owned dialog
         if time.monotonic() >= until:
             raise _BatchYield("[FOCUS_CHANGED] 未能激活指定窗口，未发送后续输入。")
         _sleep_interruptible(0.02)
@@ -2047,10 +2064,12 @@ def _run_step(
                     or desktop._is_password(live) or desktop._read_value(live) != value):
                 raise _BatchYield("[COMMIT_UNVERIFIED] 字段内容或焦点已变化，未提交。")
         cfg["last_input_hwnd"] = fg
-        if op in ("type", "paste") and step.get("loc") is not None and _cooperating(owner):
+        if op in ("type", "paste", "move", "click", "scroll") and step.get("loc") is not None and _cooperating(owner):
             x, y = _parse_point(step["loc"], "loc")
             console = pointer_ops.console_at(fg, x, y)
             if console:
+                pointer_ops.check_child_access(console)
+            if console and op in ("type", "paste"):
                 if not bound or dest != fg or step.get("pointer") == "virtual":
                     raise _BatchYield("[GUEST] Bind the exact foreground VM window and use auto pointer.")
                 if _as_bool(step.get("clear", False), "clear") or _as_bool(step.get("press_enter", False), "press_enter"):
@@ -2114,12 +2133,15 @@ def _run_step(
             owner.checkpoint_current()
             if matches[0].get("iconic"):
                 ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(target_hwnd)), 9)  # SW_RESTORE
-            _activate_document(desktop, owner, target_hwnd, name, cfg, min(1.0, timeout))
+            rebound = _activate_document(desktop, owner, target_hwnd, name, cfg, min(1.0, timeout))
             owner.record_step_current()
-            cfg["default_window"] = target_title
+            if rebound is not True:
+                cfg["default_window"] = target_title
+                cfg["last_input_hwnd"] = target_hwnd
+            else:
+                target_title = cfg.get("default_window") or target_title
             if cfg.get("expect_window") is None or not cfg.get("explicit_expect"):
                 cfg["expect_window"] = target_title
-            cfg["last_input_hwnd"] = target_hwnd
             return f"ensure_window(switch:{target_title!r})"
         if allow_launch and "launch" not in step and _document_title(name):
             title = _await_window(owner, name, timeout)
@@ -3324,12 +3346,15 @@ def _run_step(
             raise ValueError("switch 操作缺少 'name' 字段。")
         owner.checkpoint_current()
         switch_hwnd, switch_title, _ = resolve_window_hwnd(name)
-        _activate_document(desktop, owner, switch_hwnd, name, cfg, 0.5)
+        rebound = _activate_document(desktop, owner, switch_hwnd, name, cfg, 0.5)
         owner.record_step_current()
         # 显式切换窗口成功后，同步更新本批后续步骤的目标绑定，避免关闭旧窗切新窗后被旧绑定误拦
         live_title = surface_title(switch_hwnd) or switch_title or name
-        cfg["default_window"] = live_title
-        cfg["last_input_hwnd"] = switch_hwnd
+        if rebound is not True:
+            cfg["default_window"] = live_title
+            cfg["last_input_hwnd"] = switch_hwnd
+        else:
+            live_title = cfg.get("default_window") or live_title
         if cfg.get("expect_window") is not None and not cfg.get("explicit_expect"):
             cfg["expect_window"] = live_title
         if wait_after > 0:

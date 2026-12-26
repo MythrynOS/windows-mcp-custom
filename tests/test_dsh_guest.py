@@ -58,3 +58,10 @@ def test_console_identity(monkeypatch):
     assert not pt.console_at(2,12,24)
     monkeypatch.setattr(psutil,"Process",lambda pid:NS(name=lambda:"other.exe"))
     assert not pt.console_at(1,12,24)
+
+
+def test_child_access(monkeypatch):
+    monkeypatch.setattr(pt, "input_warning", lambda h: "[UIPI] targetIL=16384" if h == 12 else "")
+    pt.check_child_access(11)
+    with pytest.raises(pt.PointerStop, match="CHILD_ACCESS.*16384"):
+        pt.check_child_access(12)
