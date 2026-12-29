@@ -43,6 +43,11 @@
 | scroll 方向 | PASS | dy=+18 向下到页尾审计区，dy=-15 向上回顶部；候选列表独立滚动容器也可滚 |
 | 保留能力 | 未破坏 | OCR 兜底、visual_click（此前 DSH 实测 found=true 点击「打开岗位审阅」成功）仍可用 |
 
+### Capy 桌面端内置浏览器补充真机（同日）
+
+- **场景**：Capy 桌面版（Hyprland class `capy`，Electron，内置浏览器 partition `persist:capy-browser`）用于 JobPilot 正式数据验收（用户澄清控制目标是 Capy 内置浏览器而非 DSH）。
+- **结果**：`Ctrl+Shift+L` 打开右侧内置浏览器面板；a11y 仅暴露 frame，走 OCR + 点击地址栏 + `paste` 导航到 `http://localhost:8000/job-reviews` 成功；`Ctrl+A`/`Ctrl+C` + `wl-paste` 读取页面文本（46155 字符）核对 S118 候选与警告消失。证明 v1.4.8 对 Capy Electron 窗口同样可控。
+
 ### 版本位
 
 - pyproject.toml version 1.4.7 → 1.4.8；README 工具面/Electron 控制要点同步。
