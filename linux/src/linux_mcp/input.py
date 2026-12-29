@@ -23,7 +23,7 @@ KEY_QWERTY_LETTERS = {
     "n": "49", "m": "50",
 }
 KEYMAP = {
-    "esc": "1", "enter": "28", "tab": "15", "space": "57",
+    "esc": "1", "escape": "1", "enter": "28", "tab": "15", "space": "57",
     "backspace": "14", "delete": "111", "up": "103", "down": "108",
     "left": "105", "right": "106", "home": "102", "end": "107",
     "pagedown": "109", "pageup": "104",

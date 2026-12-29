@@ -46,6 +46,7 @@
 ### 版本位
 
 - pyproject.toml version 1.4.7 → 1.4.8；README 工具面/Electron 控制要点同步。
+- 补丁：`KEYMAP` 增 `"escape": "1"` 别名（MCP stdio 冒烟实测 `batch key {"key":"Escape"}` 报「未知键名: 'escape'」，与既有 `esc` 不一致）。
 
 ## linux-v1.4.7 · 2026-12-26（组合键零间隔连发修复：paste/key 真机闭环 + 延迟基线落盘）
 
