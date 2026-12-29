@@ -12,10 +12,10 @@ from . import dstate, estop, input, ocr
 
 def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error: bool = False) -> dict:
     """执行动作列表。动作字典支持：
-    click {x,y,button?,count?} / click_text {text,min_score?} / move {x,y}
-    type {text,delay_ms?} / paste {text,modifier?} / key {name} / scroll {dy,dx?,window?}
-    wait_text {text,timeout?,interval?} / sleep {ms} / state {}
-    visual_click {target,region?} / visual_drag {from,to,region?}
+    click {x,y,button?,count?} / click_text {text,min_score?,window?,region?} / move {x,y}
+    type {text,delay_ms?} / paste {text,modifier?} / key {name|key} / scroll {dy,dx?,x?,y?,window?}
+    ensure_window {match} / wait_text {text,timeout?,interval?,window?,region?}
+    sleep {ms} / state {} / visual_click {target,window?,region?,verify?} / visual_drag {from,to,region?}
     """
     import time
 
@@ -35,11 +35,23 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                 if op == "click":
                     input.click(act["x"], act["y"], act.get("button", "left"), act.get("count", 1))
                 elif op == "click_text":
-                    hit = ocr.find_text(act["text"], min_score=act.get("min_score", 0.55))
-                    if not hit:
-                        raise LookupError(f"屏幕上未找到文字: {act['text']!r}")
-                    input.click(hit.x, hit.y)
-                    step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}
+                    if act.get("window"):
+                        from . import server as _server
+                        res = _server.click_text(
+                            act["text"], min_score=act.get("min_score", 0.55),
+                            window=act.get("window"), region=act.get("region"))
+                        if not res.get("ok"):
+                            raise LookupError(res.get("error") or f"屏幕上未找到文字: {act['text']!r}")
+                        step["hit"] = res.get("hit")
+                        step["source"] = res.get("source", "ocr")
+                    else:
+                        hit = ocr.find_text(
+                            act["text"], region=act.get("region"),
+                            min_score=act.get("min_score", 0.55))
+                        if not hit:
+                            raise LookupError(f"屏幕上未找到文字: {act['text']!r}")
+                        input.click(hit.x, hit.y)
+                        step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}
                 elif op == "ensure_window":
                     ens = dstate.ensure_window(act["match"])
                     if not ens.get("ok"):
@@ -72,7 +84,10 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                 elif op == "type":
                     input.type_text(act["text"], act.get("delay_ms", 12))
                 elif op == "key":
-                    input.key(act["name"])
+                    key_name = act.get("name") or act.get("key")
+                    if not key_name:
+                        raise ValueError('key 动作缺少 name（或 key）字段，如 {"op":"key","name":"ctrl+l"}')
+                    input.key(key_name)
                 elif op == "scroll":
                     if act.get("window"):
                         dstate.ensure_window(act["window"])
@@ -82,12 +97,20 @@ def run(actions: list[dict], screenshot_at_end: bool = False, continue_on_error:
                 elif op == "paste":
                     input.paste(act["text"], act.get("modifier", "ctrl"))
                 elif op == "wait_text":
+                    region = act.get("region")
+                    if act.get("window"):
+                        ens = dstate.ensure_window(act["window"])
+                        if not ens.get("ok"):
+                            raise LookupError(f"{ens.get('error')}（可见: {dstate.visible_hint()}）")
+                        if region is None:
+                            c = dstate.find_window(act["window"])
+                            region = dstate.window_region(c) if c else None
                     deadline = time.time() + act.get("timeout", 10)
                     hit = None
                     while time.time() < deadline:
                         if estop.watcher.triggered.is_set():
                             raise KeyboardInterrupt("Esc 急停")
-                        hit = ocr.find_text(act["text"])
+                        hit = ocr.find_text(act["text"], region=region)
                         if hit:
                             break
                         time.sleep(act.get("interval", 0.5))

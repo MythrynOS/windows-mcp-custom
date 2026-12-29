@@ -125,6 +125,9 @@ def _send_chord(seq: list[str], gap_ms: int = 40) -> None:
 
 
 def type_text(text: str, delay_ms: int = 12) -> None:
+    """ydotool type。注意：Electron/DSH 内置浏览器输入框实测会丢字符/串字符
+    （2026-12-29 地址栏输入 `http://...` 变成 `15http://.../job-revi`），
+    这类目标请改用 paste()（wl-copy + ctrl+v，实测完整贴入）。"""
     _run(["type", "--delay", str(delay_ms), "--", text], timeout=max(8.0, len(text) * 0.05 + 5))
 
 

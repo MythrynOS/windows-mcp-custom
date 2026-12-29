@@ -74,14 +74,18 @@ def _ev(fd: int, t: int, c: int, v: int) -> None:
 
 
 def scroll(dy: int = 0, dx: int = 0) -> None:
-    """dy>0 向下滚，dx>0 向右滚；每次一格（120 常规步长）。"""
+    """dy>0 向下滚，dx>0 向右滚；每次一格（120 常规步长）。
+
+    Linux evdev REL_WHEEL +1 是滚轮向上（内容下移），要 dy>0 向下必须发 -1；
+    2026-12-29 DSH 内置浏览器实测：原实现 dy=+15 把页面滚到顶部（方向反了），
+    修正后 dy>0 向下、dy<0 向上。REL_HWHEEL 保持 +1=向右。"""
     fd = _ensure()
     n = max(abs(dy), abs(dx), 1)
     if dx == 0 and dy == 0:
         return
     for _ in range(n):
         if dy:
-            _ev(fd, EV_REL, REL_WHEEL, 1 if dy > 0 else -1)
+            _ev(fd, EV_REL, REL_WHEEL, -1 if dy > 0 else 1)
         if dx:
             _ev(fd, EV_REL, REL_HWHEEL, 1 if dx > 0 else -1)
         _ev(fd, EV_SYN, 0, 0)

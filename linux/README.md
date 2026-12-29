@@ -55,16 +55,32 @@ uv run linux-desktop-mcp     # stdio transport
           - linux-desktop-mcp
 ~~~
 
-## 工具面（6 个，Batch-First）
+## 工具面（Batch-First）
 
 | 工具 | 用途 |
 | --- | --- |
-| `batch` | 批量动作（click/click_text/move/type/key/scroll/wait_text/sleep/state）+ 增量状态回传 |
-| `click_text` | OCR 定位屏幕文字并点击中心 —— 对治 a11y 读不到的自绘界面 |
-| `wait_text` | 轮询 OCR 等待文字出现（动作生效验证） |
-| `read_ocr` | 读屏幕文字（可指定区域 `x,y,w,h`） |
+| `batch` | 批量动作（click/click_text/move/type/paste/key/scroll/ensure_window/wait_text/sleep/state/visual_click/visual_drag）+ 增量状态回传 |
+| `ensure_window` | 跨工作区按 class/title 聚焦目标窗口 |
+| `click_text` | a11y 优先 / OCR 兜底，定位文字并点击中心；支持 `window` + `region` |
+| `wait_text` | 轮询 OCR 等待文字出现（支持 `window` + `region`） |
+| `read_ocr` | 读可见屏幕文字；a11y 可用时按窗口/区域过滤离屏 DOM，支持 `limit` |
+| `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（毫秒级） |
 | `desktop_state` | 窗口清单 + 光标位置（精简回传，控 token 体量） |
+| `window_state` | 窗口状态增量化（首帧全量，后续 diff） |
 | `screenshot` | 截屏返回路径 |
+| `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收 |
+| `vision_status` | 快视觉配置与连通性 |
+
+### Electron / DSH 内置浏览器控制要点
+
+- DSH 桌面版的「内置浏览器」是 Electron 内嵌 webview，不在 Hyprland 窗口列表里；
+  用 `window="deepseek-ai-dsh-desktop"` 聚焦 DSH 窗口，再用 `region="x,y,w,h"` 裁到浏览器面板。
+- a11y 匹配按 **窗口 pid** 对齐 AT-SPI 应用（窗口 class `deepseek-ai-dsh-desktop`
+  ↔ 总线应用名 `open-deepseek-harness-desktop` 名字不同，v1.4.8 修复）；可用时
+  `read_ocr` / `click_text` 走 a11y（~0.6-1.0s、带精确坐标），不可用时回退 OCR。
+- 输入框/地址栏文本优先用 `batch` 的 `paste`（`wl-copy` + Ctrl+V）；ydotool `type`
+  在 Electron 输入框实测会丢字符/串字符。`key` 动作用 `name`（或 `key`）字段。
+- 滚轮 `dy>0` 向下、`dy<0` 向上；`batch` 里可传 `x,y` 先移过去再滚，避免滚到别的滚动容器。
 
 ## 配置（环境变量，全部可选）
 
@@ -82,9 +98,9 @@ uv run linux-desktop-mcp     # stdio transport
 - [x] 0.1.0：只读链路真机自测通过（grim / OCR / 定位 / Hyprland 状态 / socket 探测）
 - [x] 0.2.0：物理输入真机验证通过（mousemove 精确落点与往返 ±1px）；grim 自动探测 Wayland 会话环境（WAYLAND_DISPLAY / XDG_RUNTIME_DIR），不依赖宿主进程环境；已注册进 DSH（mcp-client 热生效）
 - [x] 0.3.0：快视觉小脑移植（visual_click / visual_drag / visual_check / vision_status，对齐上游 1.4.1）；mock 端点全链路 PASS（grim 实拍→压缩→请求→三级容错解析→坐标换算 (500,500)→(960,540) 分毫不差）
+- [x] 1.4.x：a11y（AT-SPI + pid 对齐）、scroll 方向/能力位、组合键间隔、Batch/视觉小脑/急停全部落地；1.4.8 真机验证控制 DSH 内置浏览器（JobPilot 页面点击/滚动/粘贴导航/读屏）。
 - [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
-- [ ] click/type/key 真实任务验证（与 move 同链路，待首个真实操作闭环）
-- [ ] Esc 急停 watchdog
+- [ ] Esc 急停 watchdog（v1.4.1 已实现 estop.py，待补文档化回归）
 
 ## 快视觉小脑（可选，零侵入）
 

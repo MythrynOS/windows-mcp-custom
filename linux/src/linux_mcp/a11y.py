@@ -87,6 +87,70 @@ def _match_app_hint(match: str) -> str:
     return match or ""
 
 
+def _parse_region(region) -> list[int] | None:
+    """把 'x,y,w,h' 或 [x,y,w,h] 解析成屏幕逻辑坐标区域；无效返回 None。"""
+    if region is None:
+        return None
+    if isinstance(region, str):
+        parts = [p.strip() for p in region.split(",")]
+        if len(parts) != 4:
+            return None
+        try:
+            vals = [int(p) for p in parts]
+        except ValueError:
+            return None
+    elif isinstance(region, (list, tuple)) and len(region) == 4:
+        try:
+            vals = [int(v) for v in region]
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if vals[2] <= 0 or vals[3] <= 0:
+        return None
+    return vals
+
+
+def _target_bounds(match: str, region=None) -> list[int] | None:
+    """a11y 可见性裁剪范围：显式 region 优先，否则取匹配窗口的屏幕矩形。"""
+    parsed = _parse_region(region)
+    if parsed is not None:
+        return parsed
+    win = find_window(match)
+    if not win:
+        return None
+    try:
+        x, y = int(win["at"][0]), int(win["at"][1])
+        w, h = int(win["size"][0]), int(win["size"][1])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return [x, y, w, h]
+
+
+def _target_pid(match: str) -> int | None:
+    """窗口 pid：Hyprland client 与 AT-SPI 应用按 pid 对齐最可靠。"""
+    win = find_window(match)
+    if not win:
+        return None
+    try:
+        pid = int(win.get("pid") or 0)
+        return pid or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _in_bounds(line: dict, bounds: list[int] | None) -> bool:
+    if not bounds:
+        return True
+    bx, by, bw, bh = bounds
+    x, y, w, h = line["left"], line["top"], line["w"], line["h"]
+    if w <= 0 or h <= 0:
+        return False
+    return not (x + w <= bx or x >= bx + bw or y + h <= by or y >= by + bh)
+
+
 _CHROMIUM_CLASSES = ("chrome", "chromium", "electron", "qq", "chatgpt", "code", "dsh")
 
 
@@ -117,23 +181,29 @@ def _enrich_offline(r: dict, match: str) -> dict:
     return r
 
 
-def a11y_texts(match: str) -> dict:
+def a11y_texts(match: str, region=None) -> dict:
+    bounds = _target_bounds(match, region)
+    pid = _target_pid(match)
     if _has_gi():
-        return _enrich_offline(_inproc_texts(match), match)
+        return _enrich_offline(_inproc_texts(match, bounds=bounds, pid=pid), match)
     return _enrich_offline(
-        _worker_call({"cmd": "texts", "match": _match_app_hint(match)}), match)
+        _worker_call({"cmd": "texts", "match": _match_app_hint(match),
+                      "pid": pid, "bounds": bounds}), match)
 
 
-def a11y_find(match: str, query: str, min_score: float = 0.55) -> dict:
+def a11y_find(match: str, query: str, min_score: float = 0.55, region=None) -> dict:
+    bounds = _target_bounds(match, region)
+    pid = _target_pid(match)
     if _has_gi():
         # 进程内：复用 worker 的匹配逻辑代价高，直接本地实现
         import difflib
-        import time
-        r = _inproc_texts(match)
+        r = _inproc_texts(match, bounds=bounds, pid=pid)
         if not r.get("ok"):
             return _enrich_offline(r, match)
         q = (query or "").strip().lower()
         best, best_score = None, 0.0
+        clickable_roles = {"push button", "toggle button", "check box", "radio button",
+                           "menu item", "menu", "link", "page tab", "combo box", "switch"}
         for line in r["lines"]:
             t = line["text"].lower()
             if not t:
@@ -141,7 +211,11 @@ def a11y_find(match: str, query: str, min_score: float = 0.55) -> dict:
             score = difflib.SequenceMatcher(None, q, t).ratio()
             if q and q in t:
                 score = max(score, 0.95)
-            if score >= min_score and score > best_score:
+            if score < min_score:
+                continue
+            if (score > best_score + 0.001
+                    or (abs(score - best_score) <= 0.001 and best is not None
+                        and line["role"] in clickable_roles and best["role"] not in clickable_roles)):
                 best_score, best = score, line
         if best is None:
             return {"ok": False, "error": f"a11y 树中未找到文字: {query!r}",
@@ -153,12 +227,15 @@ def a11y_find(match: str, query: str, min_score: float = 0.55) -> dict:
                 "app": r["app"], "elapsed_ms": r.get("elapsed_ms")}
     return _enrich_offline(
         _worker_call({"cmd": "find", "match": _match_app_hint(match),
-                      "query": query, "min_score": min_score}), match)
+                      "query": query, "min_score": min_score,
+                      "pid": pid, "bounds": bounds}), match)
 
 
-def a11y_clickable(match: str) -> dict:
+def a11y_clickable(match: str, region=None) -> dict:
+    bounds = _target_bounds(match, region)
+    pid = _target_pid(match)
     if _has_gi():
-        r = _inproc_texts(match)
+        r = _inproc_texts(match, bounds=bounds, pid=pid)
         if not r.get("ok"):
             return _enrich_offline(r, match)
         roles = {"push button", "toggle button", "check box", "radio button",
@@ -166,18 +243,19 @@ def a11y_clickable(match: str) -> dict:
         return {"ok": True, "app": r["app"],
                 "items": [l for l in r["lines"] if l["role"] in roles]}
     return _enrich_offline(
-        _worker_call({"cmd": "clickable", "match": _match_app_hint(match)}), match)
+        _worker_call({"cmd": "clickable", "match": _match_app_hint(match),
+                      "pid": pid, "bounds": bounds}), match)
 
 
 # ---------------- 进程内通道（主进程有 gi 时） ----------------
 
-def _inproc_texts(match: str) -> dict:
+def _inproc_texts(match: str, bounds: list[int] | None = None, pid: int | None = None) -> dict:
     import time
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi
     t0 = time.perf_counter()
-    app = _inproc_match_app(match, Atspi)
+    app = _inproc_match_app(match, Atspi, pid=pid)
     if app is None:
         return {"ok": False, "error": f"目标应用不在 a11y 总线上: {match!r}（回退 OCR）"}
     raw: list = []
@@ -195,17 +273,38 @@ def _inproc_texts(match: str) -> dict:
         if ext is None:
             continue
         x, y, w, h = ext
-        lines.append({"text": text.strip()[:400], "role": role,
-                      "left": x, "top": y, "w": w, "h": h})
+        line = {"text": text.strip()[:400], "role": role,
+                "left": x, "top": y, "w": w, "h": h}
+        if not _in_bounds(line, bounds):
+            continue
+        lines.append(line)
     ms = (time.perf_counter() - t0) * 1000
-    return {"ok": True, "app": app.get_name(), "lines": lines,
+    deduped = []
+    for line in lines:
+        x, y, w, h = line["left"], line["top"], line["w"], line["h"]
+        area = w * h
+        dup = False
+        for prev in deduped[-120:]:
+            if prev["text"] != line["text"]:
+                continue
+            px, py, pw, ph = prev["left"], prev["top"], prev["w"], prev["h"]
+            ix = max(0, min(px + pw, x + w) - max(px, x))
+            iy = max(0, min(py + ph, y + h) - max(py, y))
+            inter = ix * iy
+            if inter > 0 and inter >= 0.6 * min(pw * ph, area):
+                dup = True
+                break
+        if not dup:
+            deduped.append(line)
+    return {"ok": True, "app": app.get_name(), "lines": deduped,
             "elapsed_ms": round(ms, 1)}
 
 
-def _inproc_match_app(match: str, Atspi) -> object | None:
-    m = (match or "").lower()
-    if not m:
-        return None
+def _norm_app(s: str) -> str:
+    return (s or "").lower().replace("-", "").replace("_", "").replace(" ", "")
+
+
+def _inproc_match_app(match: str, Atspi, pid: int | None = None) -> object | None:
     desktop = Atspi.get_desktop(0)
     apps = []
     for i in range(desktop.get_child_count()):
@@ -213,23 +312,42 @@ def _inproc_match_app(match: str, Atspi) -> object | None:
             app = desktop.get_child_at_index(i)
             name = app.get_name() or ""
             if name:
-                apps.append((name.lower(), app))
+                apps.append((name, app))
         except Exception:
             pass
+    if pid:
+        for name, app in apps:
+            try:
+                if app.get_process_id() == pid:
+                    return app
+            except Exception:
+                pass
+    m = _norm_app(match)
+    if not m:
+        return None
     for name, app in apps:
-        if m in name:
+        if m in _norm_app(name):
             return app
     win = find_window(match)
     if win:
-        cls = (win.get("class") or "").lower()
+        cls = _norm_app(win.get("class") or "")
         for name, app in apps:
-            if cls and (cls in name or name in cls):
+            n = _norm_app(name)
+            if cls and (cls in n or n in cls):
                 return app
+    import difflib
+    best, best_score = None, 0.0
+    for name, app in apps:
+        score = difflib.SequenceMatcher(None, m, _norm_app(name)).ratio()
+        if score > best_score:
+            best, best_score = app, score
+    if best is not None and best_score >= 0.6:
+        return best
     return None
 
 
-def _node_texts(node, out: list, depth: int = 0, maxdepth: int = 20) -> None:
-    if node is None or depth > maxdepth or len(out) > 3000:
+def _node_texts(node, out: list, depth: int = 0, maxdepth: int = 40) -> None:
+    if node is None or depth > maxdepth or len(out) > 5000:
         return
     try:
         role = node.get_role_name()

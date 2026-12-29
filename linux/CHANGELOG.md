@@ -3,6 +3,50 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.4.8 · 2026-12-29（DSH 内置浏览器真机验证：a11y pid 对齐/深度修复 + scroll 方向 + batch key 别名/区域参数）
+
+### DSH 内置浏览器（Electron 内嵌 webview）真机控制闭环
+
+- **场景**：DSH 桌面版（Hyprland class `deepseek-ai-dsh-desktop`）右侧内置浏览器打开
+  JobPilot 审阅页（`http://127.0.0.1:8000/job-reviews`，已登录），用本插件完成点击/滚动/
+  地址栏导航/读屏。
+- **根因 1（a11y 匹配）**：DSH 窗口 class `deepseek-ai-dsh-desktop` 与 AT-SPI 总线应用名
+  `open-deepseek-harness-desktop` 名字不同，原 `_norm` 子串匹配失败 → 误报「不在 a11y 总线上」
+  回退 OCR（3-6s）。修复：`match_app` / `_inproc_match_app` 先按窗口 pid 对齐
+  （`app.get_process_id()`），再做归一化子串与相似度兜底（阈值 0.6）。
+- **根因 2（a11y 深度）**：Electron 内置浏览器 webview 的页面节点在 AT-SPI 树深度 25-35 层，
+  原 `MAXDEPTH=20` 整段漏掉页面文字/按钮（`a11y_find` 找不到「企业洞察」）。修复：深度上限
+  20→40、节点上限 3000→5000；并合并父子节点同名重复行（link+static 同文同矩形）。
+- **根因 3（离屏 DOM 污染）**：a11y 树包含滚动容器外 y=400..19000 的离屏节点，可能把点击
+  坐标打到屏幕外。修复：按目标窗口矩形/显式 `region` 过滤可见节点（`_in_bounds`），
+  `a11y_find` 同分时优先可点击 role（link/button/page tab 等）。
+- **根因 4（scroll 方向反了）**：evdev `REL_WHEEL +1` 是滚轮向上，原实现 `dy>0` 发 `+1`
+  导致「dy>0 向下」文档与行为相反（真机：`dy=+15` 把 JobPilot 页滚回顶部）。修复：`dy>0`
+  发 `-1`；实测 `dy=+18` 向下滚到「来源核验与分组记录」区、`dy=-15` 向上回到顶部。
+- **根因 5（batch key 字段）**：`batch` 的 key 动作只读 `act["name"]`，传 `key` 报
+  `KeyError: 'name'`（DSH 实际踩到）。修复：`name` / `key` 等价，缺字段给出明确报错；
+  `batch.click_text` / `batch.wait_text` 新增 `window` + `region` 支持；`server` 的
+  `click_text` / `wait_text` / `read_a11y` 增加 `region`，`read_ocr` 增加 `limit`（默认 120）。
+- **Electron 输入**：ydotool `type` 在 DSH 内置浏览器地址栏实测丢字符/串字符（输入
+  `http://127.0.0.1:8000/job-reviews` 得到 `15http://127.0.0.1:8000/job-revi`）；`paste`
+  （wl-copy + Ctrl+V，`_send_chord` 40ms 间隔）完整贴入并导航成功。文档/instructions 明确
+  Electron 输入优先 `paste`。
+- **真机验证结果（DSH 内置浏览器 · JobPilot 审阅页）**：
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| a11y 匹配 DSH | PASS | `open-deepseek-harness-desktop` pid=4300 对齐窗口 pid；whole 0.80s / region 0.70s |
+| read_ocr（a11y + region） | PASS | 0.95-1.03s 返回 113 行，读到「另有 5 条…」「S118…」等页面文字 |
+| click_text（a11y） | PASS | 「企业洞察」「岗位全景」page tab 命中，0.56-1.13s，坐标 (1192,450)/(1270,450) |
+| click（恢复页面按钮） | PASS | 点击「恢复页面」后内置浏览器重新加载 JobPilot 页 |
+| 地址栏导航 | PASS | click 地址栏 + key ctrl+a + paste URL + key Return → GET /job-reviews 200 |
+| scroll 方向 | PASS | dy=+18 向下到页尾审计区，dy=-15 向上回顶部；候选列表独立滚动容器也可滚 |
+| 保留能力 | 未破坏 | OCR 兜底、visual_click（此前 DSH 实测 found=true 点击「打开岗位审阅」成功）仍可用 |
+
+### 版本位
+
+- pyproject.toml version 1.4.7 → 1.4.8；README 工具面/Electron 控制要点同步。
+
 ## linux-v1.4.7 · 2026-12-26（组合键零间隔连发修复：paste/key 真机闭环 + 延迟基线落盘）
 
 ### paste/key 组合键失效真根因修复（input.py · `_send_chord`）

@@ -26,7 +26,12 @@ mcp = FastMCP(
         "- 文字目标用 click_text（OCR，±1px）；图标/画布/自绘界面用 visual_click（双帧一致性校验）；"
         "核验结果优先 read_ocr 或 screenshot，避免整屏大图刷屏。\n"
         "- batch 执行期间物理 Esc 即急停：返回 aborted=true 后立即停止，禁止重试或切窗。\n"
-        "- 自绘/无 a11y 的界面优先 read_ocr 看屏幕文字再行动。"
+        "- 自绘/无 a11y 的界面优先 read_ocr 看屏幕文字再行动。\n"
+        "- Electron/DSH 内置浏览器：文本输入优先用 batch 的 paste（ydotool type 在 Electron 输入框实测会丢字符/串字符）；"
+        "导航可用 click 地址栏 + key ctrl+a + paste URL + key Return。\n"
+        "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
+        "把范围裁到内置浏览器面板等子区域，更快也更准。\n"
+        "- batch 的 key 动作用 {\"op\":\"key\",\"name\":\"ctrl+l\"}（兼容 \"key\" 字段）。"
     ),
 )
 
@@ -37,8 +42,12 @@ vision.apply_vision_instructions(mcp)
 @mcp.tool
 def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool = False) -> dict:
     """批量执行桌面动作并回传增量状态。actions 每项 {op:..., ...}：
-    click/click_text/move/type/key/scroll/wait_text/sleep/state。
-    一次调用完成「找→点→验证」，替代多轮单步工具。"""
+    click {x,y,button?,count?} / click_text {text,min_score?,window?,region?} / move {x,y}
+    / type {text,delay_ms?} / paste {text,modifier?} / key {name|key}
+    / scroll {dy,dx?,x?,y?,window?} / ensure_window {match}
+    / wait_text {text,timeout?,interval?,window?,region?} / sleep {ms} / state {}
+    / visual_click {target,window?,region?,verify?} / visual_drag {from,to,region?}。
+    Electron/DSH 内置浏览器输入用 paste；key 的 name 与 key 字段等价。"""
     return batch_mod.run(actions, screenshot_at_end=screenshot, continue_on_error=continue_on_error)
 
 
@@ -50,9 +59,11 @@ def ensure_window(match: str) -> dict:
 
 
 @mcp.tool
-def click_text(text: str, min_score: float = 0.55, window: str | None = None) -> dict:
-    """OCR 在屏幕上定位一段文字并点击其中心。返回命中详情与坐标。
-    window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。"""
+def click_text(text: str, min_score: float = 0.55, window: str | None = None,
+               region: str | None = None) -> dict:
+    """定位一段文字并点击其中心。返回命中详情与坐标。
+    window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。
+    region='x,y,w,h'：限定屏幕区域（可裁到 DSH 内置浏览器面板等子区域）。"""
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -60,14 +71,14 @@ def click_text(text: str, min_score: float = 0.55, window: str | None = None) ->
     # a11y 优先：目标应用在 a11y 总线上（GTK/Qt/Electron-with-a11y）走控件树，
     # 实测 187-406ms 且带语义 role，比 OCR 快 3-9 倍；不在总线上回退 OCR。
     if window is not None:
-        ah = a11y_mod.a11y_find(window, text, min_score=min_score)
+        ah = a11y_mod.a11y_find(window, text, min_score=min_score, region=region)
         if ah.get("ok"):
             input.click(ah["x"], ah["y"])
             return {"ok": True, "source": "a11y", "hit": ah}
     # window 分支：识别范围裁到窗口区域（OCR 面积最小降 80%+，延迟主优化）
     c = dstate.find_window(window) if window is not None else None
-    region = dstate.window_region(c) if c else None
-    hit = ocr.find_text(text, region=region, min_score=min_score)
+    ocr_region = region or (dstate.window_region(c) if c else None)
+    hit = ocr.find_text(text, region=ocr_region, min_score=min_score)
     if not hit:
         return {"ok": False, "error": f"屏幕上未找到文字: {text!r}",
                 "screen_text": ocr.read_text()[:800], "hint": dstate.visible_hint()}
@@ -76,12 +87,21 @@ def click_text(text: str, min_score: float = 0.55, window: str | None = None) ->
 
 
 @mcp.tool
-def wait_text(text: str, timeout: float = 10) -> dict:
-    """轮询 OCR 直到屏幕出现指定文字（用于验证动作生效）。"""
+def wait_text(text: str, timeout: float = 10, window: str | None = None,
+              region: str | None = None) -> dict:
+    """轮询 OCR 直到屏幕出现指定文字（用于验证动作生效）。
+    window/region 可选：把轮询范围裁到目标窗口或屏幕区域。"""
     import time
+    if window is not None:
+        ens = dstate.ensure_window(window)
+        if not ens.get("ok"):
+            return {"ok": False, "error": ens.get("error"), "hint": dstate.visible_hint()}
+        if region is None:
+            c = dstate.find_window(window)
+            region = dstate.window_region(c) if c else None
     deadline = time.time() + timeout
     while time.time() < deadline:
-        hit = ocr.find_text(text)
+        hit = ocr.find_text(text, region=region)
         if hit:
             return {"ok": True, "hit": {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}}
         time.sleep(0.8)
@@ -89,9 +109,11 @@ def wait_text(text: str, timeout: float = 10) -> dict:
 
 
 @mcp.tool
-def read_ocr(region: str | None = None, window: str | None = None) -> dict:
+def read_ocr(region: str | None = None, window: str | None = None, limit: int = 120) -> dict:
     """读屏幕文字（可指定区域 'x,y,w,h'）。返回行级文字与坐标。
-    window=窗口class/title子串：先切到该窗口所在工作区并聚焦。"""
+    window=窗口class/title子串：先切到该窗口所在工作区并聚焦。
+    同时传 window+region 时只读该子区域（a11y 按区域过滤，OCR 直接裁剪截图）。
+    limit 控制最多返回多少行（默认 120，上限 300）。"""
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -100,24 +122,29 @@ def read_ocr(region: str | None = None, window: str | None = None) -> dict:
         c = dstate.find_window(window)
         if c:
             region = dstate.window_region(c)
-    # a11y 优先：同 click_text 判据
+    max_lines = max(1, min(int(limit), 300))
+    # a11y 优先：同 click_text 判据（按窗口/区域过滤离屏 DOM 节点）
     if window is not None:
-        ar = a11y_mod.a11y_texts(window)
+        ar = a11y_mod.a11y_texts(window, region=region)
         if ar.get("ok") and ar.get("lines"):
             return {"ok": True, "source": "a11y", "app": ar["app"],
                     "elapsed_ms": ar["elapsed_ms"],
-                    "lines": ar["lines"][:40]}
-    return {"ok": True, "lines": ocr.ocr_lines(region=region)[:40]}
+                    "lines": ar["lines"][:max_lines]}
+    import time as _time
+    t0 = _time.time()
+    lines = ocr.ocr_lines(region=region)[:max_lines]
+    return {"ok": True, "source": "ocr", "elapsed_ms": round((_time.time() - t0) * 1000, 1),
+            "lines": lines}
 
 
 @mcp.tool
-def read_a11y(match: str, clickable: bool = False) -> dict:
+def read_a11y(match: str, clickable: bool = False, region: str | None = None) -> dict:
     """读目标应用的 a11y 控件树文本（毫秒级，GTK/Qt/Electron-with-a11y 适用）。
     clickable=True 只列可交互节点（button/menu item/link/checkbox，含坐标）。
-    目标不在 a11y 总线上时返回 ok=false（提示回退 read_ocr）。"""
+    region='x,y,w,h' 只保留该屏幕区域内的可见节点；目标不在 a11y 总线上时返回 ok=false。"""
     if clickable:
-        return a11y_mod.a11y_clickable(match)
-    return a11y_mod.a11y_texts(match)
+        return a11y_mod.a11y_clickable(match, region=region)
+    return a11y_mod.a11y_texts(match, region=region)
 
 
 @mcp.tool
