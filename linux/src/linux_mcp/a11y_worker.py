@@ -18,6 +18,13 @@ MAXNODES = 5000
 # Electron 内置浏览器 webview 的页面内容在 AT-SPI 树里可到 25-35 层（实测 DSH），
 # 20 层会整段漏掉页面文字/按钮 → 曾导致 a11y 命中不到内置浏览器内容而误回退 OCR。
 MAXDEPTH = 40
+# 单次 a11y 查询预算：LibreOffice Calc 等表格的表格节点可能有巨大子节点数/深树，
+# 旧版无上限遍历会卡住数十秒并把 soffice 拖到 70%+ CPU；超预算立即中止并让调用方回退 OCR。
+DEFAULT_MAX_MS = 2500
+
+
+class _BudgetExceeded(Exception):
+    pass
 
 
 def desktop_apps():
@@ -81,9 +88,11 @@ def _in_bounds(line, bounds):
     return not (x + w <= bx or x >= bx + bw or y + h <= by or y >= by + bh)
 
 
-def node_texts(node, out, depth=0):
+def node_texts(node, out, depth=0, deadline=None):
     if node is None or depth > MAXDEPTH or len(out) > MAXNODES:
         return
+    if deadline is not None and time.monotonic() > deadline:
+        raise _BudgetExceeded()
     try:
         role = node.get_role_name()
     except Exception:
@@ -104,13 +113,23 @@ def node_texts(node, out, depth=0):
         out.append((role, text, node))
     try:
         n = node.get_child_count()
-        for i in range(n):
-            try:
-                node_texts(node.get_child_at_index(i), out, depth + 1)
-            except Exception:
-                continue
     except Exception:
-        pass
+        return
+    for i in range(n):
+        # 关键：大表格/虚拟列表的 get_child_count 可能极大，命中预算或节点上限必须立刻
+        # 抛出并退出整个循环（旧版只让递归空转，仍对每个子节点发 D-Bus 调用）。
+        if len(out) > MAXNODES or (deadline is not None and time.monotonic() > deadline):
+            raise _BudgetExceeded()
+        try:
+            child = node.get_child_at_index(i)
+        except Exception:
+            continue
+        try:
+            node_texts(child, out, depth + 1, deadline)
+        except _BudgetExceeded:
+            raise
+        except Exception:
+            continue
 
 
 def extents(node):
@@ -147,22 +166,34 @@ def _dedupe(lines):
     return out
 
 
-def collect(match, pid=None, bounds=None):
+def collect(match, pid=None, bounds=None, max_ms=None):
     t0 = time.perf_counter()
+    max_ms = DEFAULT_MAX_MS if max_ms is None else max(50, int(max_ms))
+    deadline = time.monotonic() + max_ms / 1000.0
     app = match_app(match, pid=pid)
     if app is None:
         return {"ok": False, "error": f"目标应用不在 a11y 总线上: {match!r}"}
     raw = []
+    truncated = False
     try:
         for i in range(app.get_child_count()):
+            if time.monotonic() > deadline:
+                raise _BudgetExceeded()
             try:
-                node_texts(app.get_child_at_index(i), raw, 0)
+                node_texts(app.get_child_at_index(i), raw, 0, deadline)
+            except _BudgetExceeded:
+                raise
             except Exception:
                 continue
+    except _BudgetExceeded:
+        truncated = True
     except Exception as e:
         return {"ok": False, "error": f"a11y 树遍历失败: {e}"}
     lines = []
     for role, text, node in raw:
+        if time.monotonic() > deadline:
+            truncated = True
+            break
         ext = extents(node)
         if ext is None:
             continue
@@ -172,8 +203,14 @@ def collect(match, pid=None, bounds=None):
         if not _in_bounds(line, bounds):
             continue
         lines.append(line)
+    elapsed = round((time.perf_counter() - t0) * 1000, 1)
+    if truncated:
+        return {"ok": False, "truncated": True,
+                "error": (f"a11y 树遍历超时/节点过多（>{max_ms}ms，已遍历 {len(raw)} 个节点），"
+                          "已中止并建议改用 read_ocr/OCR 兜底"),
+                "elapsed_ms": elapsed}
     return {"ok": True, "app": app.get_name(), "lines": _dedupe(lines),
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
+            "elapsed_ms": elapsed}
 
 
 CLICKABLE = {"push button", "toggle button", "check box", "radio button",
@@ -211,9 +248,9 @@ def handle(req):
     if cmd == "apps":
         return {"ok": True, "apps": [n for n, _ in desktop_apps()]}
     if cmd == "texts":
-        return collect(req.get("match", ""), req.get("pid"), req.get("bounds"))
+        return collect(req.get("match", ""), req.get("pid"), req.get("bounds"), req.get("max_ms"))
     if cmd == "find":
-        r = collect(req.get("match", ""), req.get("pid"), req.get("bounds"))
+        r = collect(req.get("match", ""), req.get("pid"), req.get("bounds"), req.get("max_ms"))
         if not r.get("ok"):
             return r
         q = (req.get("query") or "").strip().lower()
@@ -228,7 +265,7 @@ def handle(req):
                 "left": best["left"], "top": best["top"], "w": best["w"], "h": best["h"],
                 "app": r["app"], "elapsed_ms": r.get("elapsed_ms")}
     if cmd == "clickable":
-        r = collect(req.get("match", ""), req.get("pid"), req.get("bounds"))
+        r = collect(req.get("match", ""), req.get("pid"), req.get("bounds"), req.get("max_ms"))
         if not r.get("ok"):
             return r
         return {"ok": True, "app": r["app"],

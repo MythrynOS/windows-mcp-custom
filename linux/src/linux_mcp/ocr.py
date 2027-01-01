@@ -504,6 +504,15 @@ def _candidate_from_span(line: dict, start: int, end: int, norm_sets: list[froze
     }
 
 
+# 代码/编号类查询的 OCR 常见形近混淆（1:1 字符映射，长度不变）：0↔o、1↔l/i、5↔s 等。
+# 仅用于含数字的查询（订单号/单元格编号/版本号），避免把普通英文单词也折叠。
+_CODE_FOLD = str.maketrans({"o": "0", "l": "1", "i": "1", "s": "5", "b": "8", "z": "2", "g": "6"})
+
+
+def _fold_code(s: str) -> str:
+    return s.translate(_CODE_FOLD)
+
+
 def _match_line(line: dict, target: str, min_score: float, exact: bool) -> list[dict]:
     if not line.get("text") and not line.get("words"):
         return []
@@ -535,6 +544,27 @@ def _match_line(line: dict, target: str, min_score: float, exact: bool) -> list[
         start = pos + 1
     if found_any:
         return candidates
+    # 1b) 含数字的编号查询：做形近字符折叠后的精确子串（oRD-1oo5 → ORD-1005），
+    #     仍要求与查询等长，防止把 ORD-1001 误配到 ORD-1015 / JORD-1015。
+    has_digit = any(ch.isdigit() for ch in target)
+    if has_digit and len(target) >= 4:
+        ftarget = _fold_code(target)
+        fline = _fold_code(norm_line)
+        start = 0
+        folded_found = False
+        while True:
+            pos = fline.find(ftarget, start)
+            if pos == -1:
+                break
+            folded_found = True
+            score = 1.0 if (pos == 0 and len(target) == len(norm_line)) else 0.95
+            c = _candidate_from_span(line, pos, pos + len(target), norm_sets, norm_orig,
+                                     score, "".join(norm_orig[pos:pos + len(target)]))
+            if c:
+                candidates.append(c)
+            start = pos + 1
+        if folded_found:
+            return candidates
     # 2) 模糊兜底：滑窗对齐到字词盒；短查询不做模糊，避免单字误命中
     if len(target) < 3:
         return candidates
@@ -543,10 +573,14 @@ def _match_line(line: dict, target: str, min_score: float, exact: bool) -> list[
         wlen = len(target) + delta
         if wlen < 1 or wlen > len(norm_line):
             continue
+        # 含数字的编号不允许短窗/宽松模糊：少一位数字也可能是另一条记录，宁可未命中也不误点
+        if has_digit and len(target) >= 4 and wlen < len(target):
+            continue
         for pos in range(0, len(norm_line) - wlen + 1):
             window = norm_line[pos:pos + wlen]
             ratio = difflib.SequenceMatcher(None, target, window).ratio()
-            if ratio < min_score:
+            need = max(min_score, 0.9) if (has_digit and len(target) >= 4) else min_score
+            if ratio < need:
                 continue
             if best is None or ratio > best[0]:
                 best = (ratio, pos, pos + wlen)

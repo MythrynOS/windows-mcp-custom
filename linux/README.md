@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.2**（对齐 Windows 1.5.0 + 准确度/输入审计补丁）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.3**（对齐 Windows 1.5.0 + 准确度/输入/表格延迟审计补丁）。
 
 ## 架构映射（Windows → Linux）
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 15 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤
+uv run python selftest.py   # 只读链路 17 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -140,6 +140,15 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
   Ctrl+C/V/X/Z、Ctrl+Shift+K、Ctrl+L 地址栏导航、Ctrl+F 查找滚动、Ctrl+Plus 缩放、
   Tab/Shift+Tab、Backspace、F5 重载、batch `shortcut keys` 全部通过。
 
+### Excel / 表格（LibreOffice Calc）延迟与修复（v1.5.3）
+
+- 测试工作簿：`~/Downloads/lmcp_excel_latency_test_*.xlsx`（2 sheet、30 行数据 + 公式），用 LibreOffice Calc 26.8.3 真机打开并操作，测完删除。
+- **a11y 大表卡死修复**：LibreOffice Calc 的 AT-SPI 树极大，旧版 worker 无超时且 `get_child_count` 巨大时仍逐子节点调用，实测查询卡 >90s、soffice CPU 74%。现在 worker 有 2.5s 遍历预算 + 节点上限立即中止，主进程 `select` 超时 5s 杀/重启桥；`libreoffice-calc`/`soffice` 自动跳过 a11y 并按 pid 熔断，直接走 OCR。`read_a11y` 19.6ms 返回 skipped；关闭确认框点击从 2595ms 降到 379ms。
+- **OCR 编号折叠匹配（防错行）**：小字号单元格 OCR 常读成 `(ORD-1001`、`oRD-1oo5`、`JORD-1015`，旧模糊匹配把 `ORD-1001` 误配到 `JORD-1015`（matched `ORD-101`，score 0.933）。含数字查询新增形近字折叠（o→0、l/i→1、s→5、b→8、z→2、g→6）+ 等长精确子串；模糊兜底禁止短窗且要求 ≥0.9。实测 `ORD-1001`→row2 score 0.95，`JORD-1015` 不再误配 `ORD-1001`，`ORD-1001..1030` 全部可定位。
+- **实测延迟（MCP stdio 端到端）**：打开 xlsx 到窗口 1.0–2.2s；`ensure_window` 18–65ms；`desktop_state` 15–33ms；`window_state` 13–17ms；`maximize_window` 331–337ms；`read_a11y`（跳过）20ms；`read_ocr` 整窗首次/刷新 2.2–3.1s、同屏缓存 122–127ms、裁到表格区域 1406ms；`wait_text` 1.1–1.2s；`click_text` 同屏缓存 375–380ms、换屏后 2.2–2.3s；`type` 12 字符 517–529ms；`key enter` 167ms；`batch` 点击+输入+回车 2.05–2.10s；`screenshot` 120ms；Ctrl+Q 关闭 298ms；不保存对话框 379ms。
+- **验证方式**：输入 `LMCP-EDIT-OK`/`LMCP-BATCH-OK`/`LMCP-SHEET2-OK` 后按 Up + Ctrl+C，`wl-paste` 精确匹配三个值；切换「说明」sheet 后 OCR 命中 `TARGET-CELL`/`STATUS:READY`。
+- **边界**：本机 WPS 表格（`et`）依赖 Qt xcb，当前 `DISPLAY=:3` 无可用 X socket/auth，启动即退出/段错误，未能实测 WPS；本次数据为 LibreOffice Calc。`read_ocr` 默认 `limit=120` 可能截断大表行，大表建议传 `region` + 更大 `limit`（实测区域 OCR 1.4s、213 行）。
+
 ### Electron / DSH 内置浏览器控制要点
 
 - DSH 桌面版的「内置浏览器」是 Electron 内嵌 webview，不在 Hyprland 窗口列表里；
@@ -174,6 +183,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.0**：对齐上游 Windows-MCP Custom 1.5.0（精确点击/模板匹配/maximize_window/hover/on_error skip/verify_effect/焦点守卫/状态增量）+ DSH 控制电脑专项优化（旧 Hyprland 签名自愈、活动窗口 a11y 快路径、OCR 归一化/低置信兜底、真实步间节拍、拖拽修复、屏外窗口拉回、急停提速）
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
+- [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
 - [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
 
 ## 快视觉小脑（可选，零侵入）

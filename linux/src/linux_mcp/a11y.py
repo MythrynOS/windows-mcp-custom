@@ -20,6 +20,7 @@ import difflib
 import json
 import re
 import subprocess
+import time
 import threading
 import unicodedata
 
@@ -88,8 +89,18 @@ def _worker_call(req: dict, timeout: float = 15.0) -> dict:
                 raise RuntimeError("a11y worker 启动失败（系统 python3 缺 PyGObject？）")
             _worker["p"] = p
         try:
+            import select
             p.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             p.stdin.flush()
+            ready, _, _ = select.select([p.stdout.fileno()], [], [], float(timeout))
+            if not ready:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+                _worker["p"] = None
+                return {"ok": False, "timeout": True,
+                        "error": f"a11y 桥超时（{timeout:.1f}s 无响应），已重启桥进程"}
             line = p.stdout.readline()
             if not line:
                 raise RuntimeError("worker 无响应")
@@ -262,15 +273,53 @@ def _quality(r: dict, bounds: list[int] | None = None) -> dict:
     return r
 
 
-def _collect(match: str | None, region=None, pid: int | None = None) -> dict:
+_A11Y_BREAKER_TTL = 120.0
+_A11Y_BREAKER: dict[str, tuple[float, dict]] = {}
+# LibreOffice Calc 的 AT-SPI 表格树极大（实测 2.5s 仍超过 5000 节点上限，遍历时 soffice
+# 飙到 70%+ CPU）；自动路径直接跳过走 OCR，避免每次读屏/找字先白等 2.5s。
+_A11Y_HEAVY_CLASSES = ("libreoffice-calc", "soffice")
+
+
+def _a11y_skip_reason(match: str | None, pid: int | None, force: bool) -> dict | None:
+    key = str(pid or match or "active")
+    now = time.monotonic()
+    if not force:
+        ent = _A11Y_BREAKER.get(key)
+        if ent and now - ent[0] < _A11Y_BREAKER_TTL:
+            remain = int(_A11Y_BREAKER_TTL - (now - ent[0]))
+            return {"ok": False, "truncated": True, "circuit_open": True, "elapsed_ms": 0.0,
+                    "error": (f"a11y 最近一次遍历超时/截断，已熔断（剩余 {remain}s）；"
+                              "自动回退 OCR（read_ocr/click_text 直接走 OCR）")}
+        win = find_window(match) if match else active_window()
+        cls = (win.get("class") or "").lower() if win else ""
+        if any(k in cls for k in _A11Y_HEAVY_CLASSES):
+            r = {"ok": False, "skipped": True, "elapsed_ms": 0.0,
+                 "error": (f"目标应用 {cls!r} 的表格 a11y 树过大，自动跳过 a11y；"
+                           "read_ocr/click_text 直接走 OCR")}
+            # 同一进程的保存/确认对话框（class=soffice）也继承熔断，避免每次再等 2.5s
+            _A11Y_BREAKER[key] = (now, r)
+            return r
+    return None
+
+
+def _collect(match: str | None, region=None, pid: int | None = None,
+             force: bool = False) -> dict:
     match, pid = _resolve_match(match, pid)
     bounds = _target_bounds(match, region)
     pid = _target_pid(match, pid)
+    skip = _a11y_skip_reason(match, pid, force)
+    if skip is not None:
+        return skip
     if _has_gi():
         r = _inproc_texts(match, bounds=bounds, pid=pid)
     else:
         r = _worker_call({"cmd": "texts", "match": _match_app_hint(match),
-                          "pid": pid, "bounds": bounds})
+                          "pid": pid, "bounds": bounds, "max_ms": 2500}, timeout=5.0)
+    key = str(pid or match or "active")
+    if isinstance(r, dict) and (r.get("truncated") or r.get("timeout")):
+        _A11Y_BREAKER[key] = (time.monotonic(), r)
+    elif isinstance(r, dict) and r.get("ok"):
+        _A11Y_BREAKER.pop(key, None)
     r = _enrich_offline(r, match)
     if r.get("ok"):
         r["_bounds"] = bounds
@@ -311,15 +360,16 @@ def _pick_best(lines: list[dict], query: str, min_score: float,
     return best, best_score
 
 
-def a11y_texts(match: str | None = None, region=None, pid: int | None = None) -> dict:
-    r = _collect(match, region=region, pid=pid)
+def a11y_texts(match: str | None = None, region=None, pid: int | None = None,
+               force: bool = False) -> dict:
+    r = _collect(match, region=region, pid=pid, force=force)
     bounds = r.pop("_bounds", None)
     return _quality(r, bounds)
 
 
 def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=None,
-              pid: int | None = None, exact: bool = False) -> dict:
-    r = _collect(match, region=region, pid=pid)
+              pid: int | None = None, exact: bool = False, force: bool = False) -> dict:
+    r = _collect(match, region=region, pid=pid, force=force)
     bounds = r.pop("_bounds", None)
     r = _quality(r, bounds)
     if not r.get("ok"):
@@ -347,8 +397,9 @@ def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=Non
             "content_count": r.get("content_count"), "elapsed_ms": r.get("elapsed_ms")}
 
 
-def a11y_clickable(match: str | None = None, region=None, pid: int | None = None) -> dict:
-    r = _collect(match, region=region, pid=pid)
+def a11y_clickable(match: str | None = None, region=None, pid: int | None = None,
+                   force: bool = False) -> dict:
+    r = _collect(match, region=region, pid=pid, force=force)
     bounds = r.pop("_bounds", None)
     r = _quality(r, bounds)
     if not r.get("ok"):

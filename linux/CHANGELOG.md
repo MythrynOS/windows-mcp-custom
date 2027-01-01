@@ -3,6 +3,47 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.3 · 2027-01-01（Excel/LibreOffice Calc 真机延迟测试：a11y 大表卡死修复 + OCR 编号折叠匹配）
+
+按用户要求生成 `~/Downloads/lmcp_excel_latency_test_*.xlsx`（2 sheet、30 行数据 + 公式）并用 LibreOffice Calc 26.8.3 真机打开操作、测完删除；用 MCP stdio 客户端（与 Capy/DSH 同一服务器协议）逐项计时。发现并修复两个新 bug：
+
+### 一、根因与修复
+
+1. **LibreOffice Calc a11y 查询卡死（>90s，soffice CPU 74%）**：旧 `a11y._worker_call(req, timeout=15)` 的 `timeout` 参数从未生效（`p.stdout.readline()` 无限阻塞）；`a11y_worker.node_texts` 对 `get_child_count()` 极大的表格节点只让递归空转，仍对每个子节点发 D-Bus 调用（超过 MAXNODES=5000 也不中断）；实测 `read_a11y`/`read_ocr(auto)` 卡住 90s+，强制 kill 才退出。
+   - 修复：worker 加 `DEFAULT_MAX_MS=2500` 遍历预算，命中 deadline 或节点上限立即抛 `_BudgetExceeded` 退出整棵循环；主进程 `select.select` 真正执行 5s 超时并杀/重启 worker；`libreoffice-calc`/`soffice` 加入 `_A11Y_HEAVY_CLASSES` 自动跳过 a11y，并按 pid 记录 120s 熔断（同一 LO 进程的保存对话框也跳过）；`force=True` 仍可显式强制尝试。
+   - 实测：修复前 >90s 卡死；修复后 `read_a11y` 19.6–21.6ms 返回 `skipped=true`；`read_ocr` auto 不再等 a11y，直接 OCR；关闭保存对话框 `click_text("Don't Save")` 2595ms → 378.7ms。
+2. **OCR 编号模糊匹配错行（Excel 单元格误点）**：小字号单元格 OCR 读成 `(ORD-1001`、`oRD-1oo5`、`JORD-1015` 等；旧 `_match_line` 模糊兜底允许短窗（delta=-1/-2），`find_text("ORD-1001")` 命中 `JORD-1015` 的 `ORD-101`（score 0.933），会点到别的行；而 `ORD-1002` 因前缀 `J` 等无法精确匹配。
+   - 修复：含数字且长度 ≥4 的查询先做形近字符折叠（o→0、l/i→1、s→5、b→8、z→2、g→6，1:1 保持长度）的精确子串匹配；模糊兜底对编号类禁止短窗且要求 ratio ≥0.9。实测 `ORD-1001..ORD-1030` 全部可定位（score 0.95，行坐标正确）；`JORD-1015` 不再误配 `ORD-1001`；`oRD-1oo5`→`ORD-1005`、`oORD-1002`→`ORD-1002` 精确命中。
+
+### 二、v1.5.3 真机延迟数据（LibreOffice Calc 26.8.3，1886×1030 最大化，MCP stdio 端到端）
+
+| 操作 | 实测延迟 |
+| --- | --- |
+| 启动 `libreoffice --calc <xlsx>` → 窗口出现 | 0.96–2.16s（多次运行 958.6 / 1227.5 / 1406 / 2158ms；热启动曾 640ms） |
+| `ensure_window` | 18.0–65.0ms |
+| `desktop_state` / `window_state` | 15.0–32.9ms / 13.4–16.5ms |
+| `maximize_window`（batch） | 330.8–339.5ms（917×1030 → 1886×1030） |
+| `read_a11y`（Calc 自动跳过） | 19.6–21.6ms（修复前 >90s 卡死） |
+| `read_ocr` 整窗（auto 首次/换屏刷新） | 2269.9–3067.7ms（冷 OCR 模型/截图）；同屏重复 121.6–126.8ms（截图哈希缓存） |
+| `read_ocr` 裁到表格区域（`region=17,168,1400,900`, limit=300） | 1406.0ms，213 行，含 `ORD-1001` |
+| `wait_text("ORD-1001")` | 1096.2–1194.2ms |
+| `click_text("ORD-1001")` | 375.3–380.2ms（同屏 OCR 缓存命中，命中 `(ORD-1001` score 0.95）；换屏后 `click_text("说明")` 2187.3–2299.3ms |
+| `type` 12 字符（`LMCP-EDIT-OK`，auto → ydotool type） | 517.2–529.0ms |
+| `key enter` | 167.3–167.4ms |
+| `batch`：`click_text("ORD-1002")` + `type` + `Enter` | 2045.1–2097.3ms（三步全 ok） |
+| 验证单元格值：Up + Ctrl+C 读剪贴板 | 447.9–462.9ms；精确得到 `LMCP-EDIT-OK` / `LMCP-BATCH-OK` / `LMCP-SHEET2-OK` |
+| `shortcut ["ctrl+home"]` | 303.1–310.7ms |
+| 切 sheet：`click_text("说明")` | 2187.3–2299.3ms（命中 score 1.0）；随后 `read_ocr` 1133.7–1246.5ms，命中 `TARGET-CELL`、`STATUS:READY` |
+| `click_text("TARGET-CELL")` | 807.7–892.8ms（score 0.95） |
+| `edit_sheet2`：type + Enter | 729.1–734.9ms |
+| `screenshot` | 116.8–119.8ms |
+| Ctrl+Q 关闭 | 297.6–301.6ms |
+| 关闭确认框点击 `Don't Save` | 378.7ms（修复熔断前 2595.4ms） |
+
+- 整个自动化脚本（启动、最大化、读取、编辑两处、切 sheet、验证、关闭）总耗时约 30–35s，其中大部分是多次全窗 OCR 与验证等待；单次状态/键盘/输入操作 0.1–0.5s，OCR 类 1.1–3.1s，带 OCR 的点击 0.4–2.3s（取决于是否命中同屏 OCR 缓存）。
+- **边界**：本机 WPS 表格（`/usr/bin/et`）只带 Qt xcb 插件，当前 `DISPLAY=:3` 无可用 X socket/auth，启动即退出（强制 wayland 段错误），本次未能测 WPS；数据均来自 LibreOffice Calc 打开同一个 `.xlsx`。`read_ocr` 默认 `limit=120` 可能截断大表行（整窗 281 行只回 120 行）；大表建议 `region` + `limit=300`（实测 1.4s 返回 213 行）。测试文件已在测完关闭窗口后从 `~/Downloads` 删除。
+- selftest **17/17 PASS**（新增 OCR 编号折叠匹配、a11y 大表跳过与熔断检查）。
+
 ## linux-v1.5.2 · 2027-01-01（输入/全选/快捷键真机审计：选中高亮 OCR 盲区 / 组合键原子发送 / 急停误中止 / 绑定滚轮）
 
 针对「选中/全选是否真的全选、左键/右键/滚轮是否正常、快捷键是否正常」逐项真机实测（临时 Chrome 暗色无 a11y `--app` 窗口模拟 Capy，页面把点击/右键菜单/双击/中键/滚动/选中/输入/按键事件实时写进窗口标题与剪贴板；真实右键菜单用像素差分验证），发现并修复 4 个真实缺陷：

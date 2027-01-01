@@ -242,6 +242,45 @@ def _estop_filters_v152():
 
 check("Esc 急停过滤合成设备", _estop_filters_v152)
 
+def _ocr_code_fold_v153():
+    line = {"text": "JORD-1015", "left": 50, "top": 450, "w": 80, "h": 14, "conf": 90,
+            "words": [{"t": "JORD-1015", "x": 50, "y": 450, "w": 80, "h": 14, "conf": 90}]}
+    assert ocr._match_line(line, ocr._normalize_text("ORD-1001"), 0.55, False) == [], "错行误配 ORD-1001→JORD-1015"
+    line2 = {"text": "oRD-1oo5", "left": 50, "top": 250, "w": 80, "h": 14, "conf": 90,
+             "words": [{"t": "oRD-1oo5", "x": 50, "y": 250, "w": 80, "h": 14, "conf": 90}]}
+    c2 = ocr._match_line(line2, ocr._normalize_text("ORD-1005"), 0.55, False)
+    assert c2 and c2[0]["score"] >= 0.95 and abs(c2[0]["x"] - 90) <= 2, c2
+    line3 = {"text": "oORD-1002", "left": 50, "top": 200, "w": 80, "h": 14, "conf": 90,
+             "words": [{"t": "oORD-1002", "x": 50, "y": 200, "w": 80, "h": 14, "conf": 90}]}
+    c3 = ocr._match_line(line3, ocr._normalize_text("ORD-1002"), 0.55, False)
+    assert c3 and c3[0]["score"] >= 0.95 and "ord-1002" in c3[0]["matched"].lower(), c3
+    return "JORD-1015 不再误配 ORD-1001；oRD-1oo5/oORD-1002 形近字折叠精确命中"
+
+
+check("OCR 编号折叠匹配（防错行）", _ocr_code_fold_v153)
+
+
+def _a11y_heavy_skip_v153():
+    orig_fw = a11y.find_window
+    orig_breaker = dict(a11y._A11Y_BREAKER)
+    try:
+        a11y._A11Y_BREAKER.clear()
+        a11y.find_window = lambda m: {"class": "libreoffice-calc", "pid": 424242}
+        r = a11y._a11y_skip_reason("calc", 424242, False)
+        assert r and r.get("skipped"), r
+        a11y.find_window = lambda m: {"class": "soffice", "pid": 424242}
+        r2 = a11y._a11y_skip_reason("Save Document?", 424242, False)
+        assert r2 and (r2.get("skipped") or r2.get("circuit_open")), r2
+        assert a11y._a11y_skip_reason("Save Document?", 424242, True) is None
+        return "LibreOffice Calc 大表跳过 + 同 pid 对话框熔断，force 可强制尝试"
+    finally:
+        a11y.find_window = orig_fw
+        a11y._A11Y_BREAKER.clear()
+        a11y._A11Y_BREAKER.update(orig_breaker)
+
+
+check("a11y 大表跳过与熔断", _a11y_heavy_skip_v153)
+
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{'PASS' if not failed else 'FAIL'}: {len(results) - len(failed)}/{len(results)}" + (f"  失败: {failed}" if failed else ""))
