@@ -1,21 +1,44 @@
-"""桌面状态层：Hyprland 窗口清单（增量状态回传的数据源）与光标位置。"""
+"""桌面状态层：Hyprland 窗口清单（增量状态回传的数据源）与光标位置。
+
+★ v1.5.0 关键修复：环境变量 HYPRLAND_INSTANCE_SIGNATURE 可能是重启前的旧签名
+（DSH 进程继承旧会话环境时实测必现：hyprctl 报 Couldn't connect to ...socket），
+因此每次调用都校验 socket 是否存在，失效时自动发现当前存活实例。
+"""
 
 import json
 import os
 import subprocess
+import time
 
-from .config import HYPRLAND_SIG, XDG_RUNTIME_DIR
+from .config import XDG_RUNTIME_DIR
+
+
+def hyprland_sig() -> str:
+    """返回当前可用的 Hyprland 实例签名：环境变量有效则用，失效自动发现。"""
+    base = os.path.join(XDG_RUNTIME_DIR, "hypr")
+    env_sig = (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip()
+    if env_sig:
+        if os.path.exists(os.path.join(base, env_sig, ".socket.sock")):
+            return env_sig
+    cands = []
+    if os.path.isdir(base):
+        for name in os.listdir(base):
+            sock = os.path.join(base, name, ".socket.sock")
+            if os.path.exists(sock):
+                try:
+                    cands.append((os.path.getmtime(sock), name))
+                except OSError:
+                    cands.append((0, name))
+    if cands:
+        cands.sort(reverse=True)
+        return cands[0][1]
+    if env_sig:
+        return env_sig
+    raise RuntimeError("未找到 Hyprland 实例签名（设置 HYPRLAND_INSTANCE_SIGNATURE）")
 
 
 def _sig() -> str:
-    if HYPRLAND_SIG:
-        return HYPRLAND_SIG
-    base = os.path.join(XDG_RUNTIME_DIR, "hypr")
-    if os.path.isdir(base):
-        for name in sorted(os.listdir(base)):
-            if os.path.exists(os.path.join(base, name, ".socket.sock")):
-                return name
-    raise RuntimeError("未找到 Hyprland 实例签名（设置 HYPRLAND_INSTANCE_SIGNATURE）")
+    return hyprland_sig()
 
 
 def _hyprctl(args: list[str], timeout: float = 6.0) -> str:
@@ -26,12 +49,63 @@ def _hyprctl(args: list[str], timeout: float = 6.0) -> str:
     return r.stdout
 
 
+def _dispatch(expr: str) -> str:
+    """执行 Hyprland 0.56 Lua dispatcher 表达式（裸参数会被当 Lua 解析报错）。"""
+    return _hyprctl(["dispatch", expr]).strip()
+
+
+def monitors() -> list[dict]:
+    """当前显示器逻辑矩形列表。"""
+    try:
+        data = json.loads(_hyprctl(["monitors", "-j"]))
+    except (RuntimeError, json.JSONDecodeError):
+        return []
+    out = []
+    for m in data:
+        try:
+            out.append({
+                "name": m.get("name") or "",
+                "x": int(m.get("x", 0)), "y": int(m.get("y", 0)),
+                "width": int(m.get("width", 1920)), "height": int(m.get("height", 1080)),
+                "scale": float(m.get("scale") or 1),
+                "ws": (m.get("activeWorkspace") or {}).get("id"),
+                "focused": bool(m.get("focused")),
+            })
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def active_window() -> dict:
+    """当前活动窗口（精简字段）；无活动窗口返回 {}。"""
+    try:
+        c = json.loads(_hyprctl(["activewindow", "-j"]))
+    except (RuntimeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(c, dict) or not c.get("address"):
+        return {}
+    ws = c.get("workspace")
+    return {
+        "address": c.get("address"),
+        "class": c.get("class") or "",
+        "title": (c.get("title") or "")[:80],
+        "pid": c.get("pid"),
+        "at": c.get("at"),
+        "size": c.get("size"),
+        "fullscreen": c.get("fullscreen", 0),
+        "floating": c.get("floating", False),
+        "ws": ws.get("id") if isinstance(ws, dict) else ws,
+    }
+
+
 def state(max_windows: int = 12) -> dict:
     """精简桌面状态：焦点窗口 + 窗口清单（标题截断，控制回传体量）。"""
     try:
         data = json.loads(_hyprctl(["clients", "-j"]))
     except (RuntimeError, json.JSONDecodeError) as exc:
         return {"error": str(exc)}
+    active = active_window()
+    focus_addr = active.get("address") or ""
     wins = []
     for c in data:
         if not c.get("mapped") or c.get("hidden"):
@@ -41,18 +115,17 @@ def state(max_windows: int = 12) -> dict:
             "class": c.get("class") or "",
             "ws": c.get("workspace", {}).get("id") if isinstance(c.get("workspace"), dict) else c.get("workspace"),
             "at": c.get("at"), "size": c.get("size"),
-            "focus": bool(c.get("focusHistoryID") is not None and c.get("focusHistoryID") == 0)
-                      or c.get("address") == _focus_address(),
+            "focus": c.get("address") == focus_addr,
         })
-    return {"windows": wins[:max_windows], "count": len(wins)}
+    out = {"windows": wins[:max_windows], "count": len(wins)}
+    if active:
+        out["active"] = {"class": active.get("class"), "title": active.get("title"),
+                         "ws": active.get("ws")}
+    return out
 
 
 def _focus_address() -> str:
-    try:
-        cur = json.loads(_hyprctl(["activewindow", "-j"]))
-        return cur.get("address") or ""
-    except Exception:
-        return ""
+    return active_window().get("address") or ""
 
 
 def cursor() -> dict:
@@ -64,11 +137,26 @@ def cursor() -> dict:
         return {"raw": out}
 
 
+def _client_by_address(addr: str) -> dict | None:
+    try:
+        data = json.loads(_hyprctl(["clients", "-j"]))
+    except (RuntimeError, json.JSONDecodeError):
+        return None
+    for c in data:
+        if (c.get("address") or "").lower() == addr.lower():
+            return c
+    return None
+
+
 def find_window(match: str) -> dict | None:
-    """跨全部工作区按 class/title 子串找窗口（大小写不敏感）。"""
-    m = (match or "").lower()
+    """跨全部工作区按 address/class/title 子串找窗口（大小写不敏感）。"""
+    m = (match or "").strip().lower()
     if not m:
         return None
+    if m.startswith("0x"):
+        c = _client_by_address(match.strip())
+        if c:
+            return c
     try:
         data = json.loads(_hyprctl(["clients", "-j"]))
     except (RuntimeError, json.JSONDecodeError):
@@ -81,36 +169,90 @@ def find_window(match: str) -> dict | None:
     return None
 
 
+def _clamp_to_monitor(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
+    mons = monitors()
+    if not mons:
+        return x, y, w, h
+    # 选交集最大的显示器（无交集选焦点显示器/第一个）
+    best = None
+    best_area = 0
+    for m in mons:
+        ix = max(0, min(x + w, m["x"] + m["width"]) - max(x, m["x"]))
+        iy = max(0, min(y + h, m["y"] + m["height"]) - max(y, m["y"]))
+        area = ix * iy
+        if area > best_area:
+            best, best_area = m, area
+    if best is None:
+        best = next((m for m in mons if m.get("focused")), mons[0])
+    mx, my, mw, mh = best["x"], best["y"], best["width"], best["height"]
+    x = max(mx, min(x, mx + mw - 1))
+    y = max(my, min(y, my + mh - 1))
+    w = max(1, min(w, mx + mw - x))
+    h = max(1, min(h, my + mh - y))
+    return x, y, w, h
+
+
 def window_region(c: dict, margin: int = 4) -> str:
-    """窗口 → grim 区域串 'x,y,w,h'（带少量边距，clamp 到屏幕内）。
+    """窗口 → 区域串 'x,y,w,h'（带少量边距，clamp 到显示器内）。"""
+    try:
+        x, y = int(c.get("at", [0, 0])[0]), int(c.get("at", [0, 0])[1])
+        w, h = int(c.get("size", [1920, 1080])[0]), int(c.get("size", [1920, 1080])[1])
+    except (TypeError, ValueError, IndexError):
+        x, y, w, h = 0, 0, 1920, 1080
+    x = max(0, x - margin)
+    y = max(0, y - margin)
+    w += 2 * margin
+    h += 2 * margin
+    x, y, w, h = _clamp_to_monitor(x, y, w, h)
+    return f"{x},{y},{w},{h}"
 
-    OCR/视觉把识别范围从全屏裁到窗口：识别面积最小可降 80%+，是延迟优化的主要手段。
-    """
-    x, y = c.get("at", [0, 0])
-    w, h = c.get("size", [1920, 1080])
-    x = max(0, x - margin); y = max(0, y - margin)
-    return f"{x},{y},{w + 2 * margin},{h + 2 * margin}"
+
+def _intersects_any_monitor(x: int, y: int, w: int, h: int) -> bool:
+    for m in monitors():
+        if x < m["x"] + m["width"] and x + w > m["x"] and y < m["y"] + m["height"] and y + h > m["y"]:
+            return True
+    return False
 
 
-def ensure_window(match: str) -> dict:
+def ensure_window(match: str, bring_into_view: bool = True) -> dict:
     """把目标窗口切到前台（切工作区+聚焦），使 grim/OCR/视觉可见。
 
     对齐上游 ensure_window：视觉工具的「目标在别的工作区」盲区由这一步消除。
+    v1.5.0 增强：窗口完全落在显示器外（Hyprland scrolling 布局实测会把窗口放到
+    x=2739 之类的屏外坐标）时，自动浮动并移回焦点显示器内，避免「聚焦了但看不见」。
     """
-    import time
-
     c = find_window(match)
     if not c:
         return {"ok": False, "error": f"全部工作区均无匹配窗口: {match!r}"}
     ws = c.get("workspace")
     wsid = ws.get("id") if isinstance(ws, dict) else ws
     addr = c.get("address")
+    moved = False
+    if bring_into_view:
+        try:
+            x, y = int(c.get("at", [0, 0])[0]), int(c.get("at", [0, 0])[1])
+            w, h = int(c.get("size", [0, 0])[0]), int(c.get("size", [0, 0])[1])
+            if w > 0 and h > 0 and not _intersects_any_monitor(x, y, w, h):
+                mons = monitors()
+                mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+                if mon:
+                    if not c.get("floating"):
+                        _dispatch(f'hl.dsp.window.float({{ window = "address:{addr}" }})')
+                        time.sleep(0.15)
+                    tx = mon["x"] + max(10, (mon["width"] - w) // 2)
+                    ty = mon["y"] + max(10, (mon["height"] - h) // 2)
+                    _dispatch(f'hl.dsp.window.move({{ window = "address:{addr}", x = {tx}, y = {ty} }})')
+                    time.sleep(0.15)
+                    moved = True
+                    c = _client_by_address(addr) or c
+        except Exception:
+            pass
     # Hyprland 0.56：dispatch 裸参数会被当 Lua 解析报 ')' expected，
     # 必须用 hl.dsp.focus({ window = ... })——聚焦跨工作区窗口会一并切过去。
     # dispatch 是异步的，短等待后焦点可能还没落位 → 重试确认（实测竞态踩过）。
     ok = False
-    for attempt in range(3):
-        _hyprctl(["dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'])
+    for attempt in range(4):
+        _dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
         time.sleep(0.35 if attempt else 0.25)
         try:
             cur = json.loads(_hyprctl(["activewindow", "-j"]))
@@ -121,12 +263,44 @@ def ensure_window(match: str) -> dict:
             break
     return {
         "ok": ok,
+        "address": addr,
+        "pid": c.get("pid"),
         "class": c.get("class"),
         "title": (c.get("title") or "")[:50],
         "ws": wsid,
         "at": c.get("at"),
         "size": c.get("size"),
+        "moved": moved,
     }
+
+
+def maximize_window(match: str) -> dict:
+    """最大化窗口（Hyprland fullscreen mode=1 = 铺满工作区，非独占全屏）。
+
+    与上游 1.5.0 同语义：已最大化时返回 already_maximized，不重复切换导致还原。
+    """
+    c = find_window(match)
+    if not c:
+        return {"ok": False, "error": f"全部工作区均无匹配窗口: {match!r}"}
+    addr = c.get("address")
+    cur_fs = c.get("fullscreen", 0)
+    if cur_fs in (1, 2):
+        return {"ok": True, "address": addr, "class": c.get("class"),
+                "title": (c.get("title") or "")[:50], "maximized": True,
+                "already_maximized": True, "fullscreen": cur_fs,
+                "at": c.get("at"), "size": c.get("size")}
+    # 先聚焦确保窗口在当前工作区
+    ens = ensure_window(match, bring_into_view=True)
+    if ens.get("ok") and ens.get("address"):
+        addr = ens["address"]
+    _dispatch(f'hl.dsp.window.fullscreen({{ window = "address:{addr}", mode = 1 }})')
+    time.sleep(0.3)
+    c2 = _client_by_address(addr) or find_window(addr) or c
+    ok = c2.get("fullscreen") == 1
+    return {"ok": ok, "address": addr, "pid": c2.get("pid"), "class": c2.get("class"),
+            "title": (c2.get("title") or "")[:50], "maximized": ok,
+            "already_maximized": False, "fullscreen": c2.get("fullscreen", 0),
+            "at": c2.get("at"), "size": c2.get("size")}
 
 
 def visible_hint() -> str:

@@ -1,7 +1,70 @@
 # Linux-MCP Custom · 变更记录（linux/ 目录）
 
-> 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.4.1。
+> 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
+
+## linux-v1.5.0 · 2027-01-01（对齐上游 Windows-MCP Custom 1.5.0 + DSH 控制电脑专项优化）
+
+上游 `custom` 分支 97e19147 / `custom-v1.5.0`（2027-01-01 发布）同步移植，并把 DSH 真实使用中暴露的控制问题一并修复。
+
+### 一、上游 1.5.0 功能移植（Linux 等价实现）
+
+- **精确点击**：`input.click` 从「瞬移 + ydotool 单次 click 0xC0」改为真实轨迹（5 步 mousemove）→ 悬停 40ms → 按下保持 60ms → 松开 → 收尾停留 60ms（参数可配），对自绘/Qt/菜单命中更稳。
+- **真实拖拽 + drag 动作**：修正旧 `_press_and_drag` 把 `0xC0`（left down+up 完整点击）误当「按住」的 bug（实际从未拖动）；现在 down=0x40 / up=0x80，分步移动真实拖动；`batch` 新增 `drag {from,to,duration_ms}`。
+- **模板匹配三件套**（`template.py`，numpy FFT 归一化互相关）：`capture_template` / `wait_template` / `click_template`；模板只存进程内存（最多 8 个、≤512×512、TTL 600s、disk=0），大图半分辨率粗搜+全分辨率细化；低分（默认阈值 0.9）不点击。
+- **新 Batch 动作**：`maximize_window`（Hyprland fullscreen mode=1 铺满工作区；已最大化返回 already_maximized 不误还原）、`hover {x,y|loc|name,duration_ms}`、`state_mode`（auto/diff/full/none）。
+- **步骤级 `on_error: "skip"`**：失败步跳过继续，下一步前校验前台仍属于绑定窗口（否则 `[SKIP_STATE_INVALID]` 暂停整批）；`abort`/默认中止。
+- **焦点守卫 / 模态对话框拦截**：batch 顶层 `window=...` 或 `ensure_window` 绑定窗口后，盲输入步（click/type/paste/key/scroll/drag/hover/click_template）遇到活动窗口变为同应用弹窗 → `[MODAL_DIALOG]`，变为其他程序 → `[FOCUS_CHANGED]`；具名步 click_text/visual_click 可直接处理对话框；步骤 `allow_dialog:true` 或显式 `window=...` 放行。
+- **`verify_effect`**：点击前后 280×200 区域灰度差分，无可见变化返回 `[CLICK_NO_EFFECT]`（不假装成功）。
+- **`visual_click` refine**：`refine=true` 时全屏定位后裁 360×360 小图复核（上游 1.5.0 精确点击；Linux 默认关闭以省一次远程识图调用，按需开启）。
+- **状态增量回传**：`batch` 返回的 state 默认 auto——首调全量（含 active 活动窗口），后续只回 added/removed/changed/unchanged diff，DSH 多轮调用显著省 token。
+
+### 二、DSH 控制电脑专项优化（真实使用问题 → 根因 → 修复）
+
+1. **DSH 继承旧 Hyprland 签名导致全部控制失效**（本机实测：DSH 进程与 MCP 子进程环境为 `efb509…`，实际存活实例是 `11cbc6c5…`，`desktop_state` 直接报 `Couldn't connect to /run/user/1000/hypr/efb509…/.socket.sock`）。
+   - 修复：`dstate.hyprland_sig()` 每次校验 `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock` 是否存在，失效自动发现存活实例（按 socket mtime 选最新）；`screen.wayland_env()` 同样校验旧 `WAYLAND_DISPLAY`，失效自动探测最新 `wayland-*`。
+   - 实测：以旧签名 + 失效 `WAYLAND_DISPLAY=wayland-stale-99` 启动 MCP stdio 服务器，`desktop_state` 正常返回 10 窗口（15.5ms）。
+2. **DSH 控制慢：`read_ocr`/`click_text` 无 window 时只走全屏 OCR（实测 3.8-5.5s）**。
+   - 修复：活动窗口自动尝试 AT-SPI 控件树（`a11y_texts(None)` / `a11y_find(None)`），a11y 有内容即返回 `source:"a11y"`；只有 a11y 无内容（如 Capy 仅暴露标题 1 行）才回退 OCR。
+   - 实测：`read_ocr(window="deepseek-ai-dsh-desktop")` a11y 190.6ms（旧全屏 OCR ~5.5s）；`read_a11y()` 活动窗口 30-65ms；Capy 活动窗口 a11y 仅 1 行时正确回退 OCR。
+3. **中文 OCR 字间空格导致 click_text 漏命中 / 细体英文 conf=0 返回 0 行**。
+   - 修复：OCR 与 a11y 匹配统一 NFKC+小写+去空白归一化；整图无高置信度词时降级接受低置信度结果。
+   - 实测：Tk 测试窗按钮 `CLICKME-LMCP`（OCR 读成 `CLICKHE-LICP`，conf=0）修复前 0 行、修复后 score=0.833 定位并真实点击（Tk 回调日志 `BUTTON_PRESSED`）。
+4. **Batch 步间零间隔**（旧文档写「已内置步间稳态节奏」，代码实际无 sleep；DSH 实测 ctrl+l 后立即 type 打偏/丢字）。
+   - 修复：真实步间 `STEP_DELAY_MS=120ms`（`pause_ms` 可覆盖）；实测两步 30ms sleep 端到端 180.6ms。
+5. **Esc 急停每次 batch 收尾卡 ~370ms**（disarm 要等线程打开 26 个 `/dev/input/event*`）。
+   - 修复：只打开声明 KEY_ESC 能力的 4 个键盘设备，fd 跨 batch 常驻复用，设备失效自动重开；实测 arm/disarm 0.7ms（原 370ms）。
+6. **屏外窗口「聚焦了但看不见」**：Hyprland scrolling 布局把窗口放到 x=2739（屏宽 1920）时 `ensure_window` 只聚焦不移动。
+   - 修复：检测窗口矩形与所有显示器无交集时，自动 `float` + `window.move` 到焦点显示器中央；实测窗口 [2500,80] → [610,290]，moved=true。
+7. **ydotoold 静默死亡 / ydotool type 参数错误**：`_run` 遇到 connection refused 自动尝试 `systemctl --user start ydotoold` 重试一次；`type_text` 改用官方 `--key-delay`（旧 `--delay` 是未识别参数）。
+8. **tessdata 缓存断链自愈**：旧缓存目录里的软链指向失效路径时，`_merged_tessdata` / `_fast_tessdata` 现在会清掉断链重建，不再抛 FileExistsError。
+9. **read_ocr/click_text 活动窗口区域裁剪**：OCR 回退路径裁到活动窗口/指定窗口区域，减少识别面积。
+
+### 三、v1.5.0 真机实测数据（本机 2027-01-01）
+
+| 项 | 结果 |
+| --- | --- |
+| selftest（只读 9 项：socket/Hyprland/旧签名自愈/grim/OCR/定位/模板/急停/节拍） | **9/9 PASS** |
+| 旧 Hyprland 签名 + 失效 WAYLAND_DISPLAY 下 MCP stdio 端到端 | `desktop_state` 10 窗口 PASS；`read_a11y` 35.8ms；模板 capture+wait PASS |
+| DSH 窗口 a11y 读屏 | 190.6ms / 8 行（全屏 OCR 3.8-5.5s） |
+| 精确点击（Tk 按钮 OCR 定位→点击） | PASS，回调 `BUTTON_PRESSED`，score 0.833 |
+| 真实拖拽（Tk 画布） | PASS，`CANVAS_DOWN → 8×CANVAS_MOVE → CANVAS_UP` 连续坐标递增 |
+| hover | PASS，光标精确到目标 (650,350) |
+| 模板匹配 | capture 180×80；wait_template score=1.0 / 19-24ms；click_template 命中并触发按钮回调 |
+| maximize_window | PASS，fullscreen=1、尺寸 917×1030 → 1886×1030；二次调用 already_maximized=true |
+| 屏外窗口拉回 | PASS，[2500,80] → [610,290] moved=true |
+| verify_effect | 空白区域点击 → `[CLICK_NO_EFFECT]` diff=0.0000；有变化场景返回 effect_diff |
+| 焦点守卫 | 同窗 None；切到其他程序返回 `[FOCUS_CHANGED]` |
+| 步间节拍 | 两步 30ms sleep = 180.6ms（含 120ms 节拍） |
+| Esc 急停 arm/disarm | 0.7ms（旧 370ms） |
+| type / paste（Tk Entry） | type `abc123-XY` 完整上屏；paste `PASTE-789` 完整贴入 |
+
+### 四、已知边界
+
+- 上游 Windows 的「协作 HUD / 自动续跑（cooperative auto-resume）」依赖 Win32 全局输入钩子；Linux 版等价保障为 evdev Esc 急停 + 焦点守卫，未做 HUD 浮层。
+- `maximize_window` 对应 Hyprland 最大化（fullscreen mode=1，铺满工作区非独占全屏）；已最大化时返回 already_maximized 不执行还原。
+- 模板匹配需要 numpy（`uv sync` 已写入依赖）；未安装时返回明确提示。
+- 全屏 OCR 中文仍是 tesseract CPU 推理成本（~2-5s），应优先用 `window=` 或活动窗口 a11y 快路径。
 
 ## linux-v1.4.8 · 2026-12-29（DSH 内置浏览器真机验证：a11y pid 对齐/深度修复 + scroll 方向 + batch key 别名/区域参数）
 

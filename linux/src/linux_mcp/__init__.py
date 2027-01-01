@@ -1,3 +1,3 @@
-"""linux_mcp — Windows-MCP Custom 的 Linux 移植（Batch-First + OCR 定位 + ydotool 输入）。"""
+"""linux-desktop-mcp — Linux-MCP Custom (Wayland/Hyprland)."""
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"

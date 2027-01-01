@@ -8,8 +8,10 @@ import csv
 import difflib
 import io
 import os
+import re
 import subprocess
 import threading
+import unicodedata
 import pathlib
 from dataclasses import dataclass
 
@@ -45,6 +47,11 @@ def _merged_tessdata() -> str | None:
     dst.mkdir(exist_ok=True)
     for name, f in files.items():
         link = dst / name
+        if link.is_symlink() and not link.exists():
+            try:
+                link.unlink()
+            except OSError:
+                pass
         if not link.exists():
             try:
                 os.symlink(f, link)
@@ -54,6 +61,11 @@ def _merged_tessdata() -> str | None:
     # TESSDATA_PREFIX 换目录后，tsv 等输出配置也从 <dir>/configs/ 找 —— 必须一并链入
     cfg_link = dst / "configs"
     sys_cfg = __import__("pathlib").Path(SYSTEM_TESSDATA) / "configs"
+    if cfg_link.is_symlink() and not cfg_link.exists():
+        try:
+            cfg_link.unlink()
+        except OSError:
+            pass
     if sys_cfg.is_dir() and not cfg_link.exists():
         try:
             os.symlink(sys_cfg, cfg_link)
@@ -100,6 +112,11 @@ def _fast_tessdata() -> str | None:
     for name, src in (("chi_sim.traineddata", TESSDATA / "chi_sim.traineddata"),
                       ("eng.traineddata", eng_fast)):
         link = dst / name
+        if link.is_symlink() and not link.exists():
+            try:
+                link.unlink()
+            except OSError:
+                pass
         if not link.exists() and src.exists():
             try:
                 os.symlink(src, link)
@@ -108,6 +125,11 @@ def _fast_tessdata() -> str | None:
                 shutil.copy2(src, link)
     cfg = dst / "configs"
     sys_cfg = pathlib.Path(SYSTEM_TESSDATA) / "configs"
+    if cfg.is_symlink() and not cfg.exists():
+        try:
+            cfg.unlink()
+        except OSError:
+            pass
     if not cfg.exists() and sys_cfg.is_dir():
         try:
             os.symlink(sys_cfg, cfg)
@@ -207,38 +229,47 @@ def ocr_lines(png_path: str | None = None, region: str | None = None) -> list[di
     if first != "level":
         tsv_text = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n" + tsv_text
     rows = list(csv.DictReader(io.StringIO(tsv_text), delimiter="\t", quoting=csv.QUOTE_NONE))
-    # 解析词级（level 5）——psm 11 稀疏模式不保证输出行级记录，自行按行聚合才稳
-    groups: dict[tuple, list[dict]] = {}
-    for row in rows:
-        if row.get("level") != "5":  # level 5 = 词
-            continue
-        try:
-            conf = float(row["conf"])
-        except ValueError:
-            continue
-        text = (row.get("text") or "").strip()
-        if conf < 30 or not text:
-            continue
-        key = (int(row["page_num"]), int(row["block_num"]), int(row["par_num"]), int(row["line_num"]))
-        groups.setdefault(key, []).append({
-            "text": text,
-            "left": int(row["left"]),
-            "top": int(row["top"]),
-            "w": int(row["width"]),
-            "h": int(row["height"]),
-        })
-    out = []
-    for words in groups.values():
-        words.sort(key=lambda w: w["left"])
-        left = min(w["left"] for w in words)
-        top = min(w["top"] for w in words)
-        right = max(w["left"] + w["w"] for w in words)
-        bottom = max(w["top"] + w["h"] for w in words)
-        out.append({
-            "text": " ".join(w["text"] for w in words),
-            "left": left, "top": top,
-            "w": right - left, "h": bottom - top,
-        })
+
+    def _aggregate(min_conf: float) -> list[dict]:
+        # 解析词级（level 5）——psm 11 稀疏模式不保证输出行级记录，自行按行聚合才稳
+        groups: dict[tuple, list[dict]] = {}
+        for row in rows:
+            if row.get("level") != "5":  # level 5 = 词
+                continue
+            try:
+                conf = float(row["conf"])
+            except ValueError:
+                continue
+            text = (row.get("text") or "").strip()
+            if conf < min_conf or not text:
+                continue
+            key = (int(row["page_num"]), int(row["block_num"]), int(row["par_num"]), int(row["line_num"]))
+            groups.setdefault(key, []).append({
+                "text": text,
+                "left": int(row["left"]),
+                "top": int(row["top"]),
+                "w": int(row["width"]),
+                "h": int(row["height"]),
+            })
+        res = []
+        for words in groups.values():
+            words.sort(key=lambda w: w["left"])
+            left = min(w["left"] for w in words)
+            top = min(w["top"] for w in words)
+            right = max(w["left"] + w["w"] for w in words)
+            bottom = max(w["top"] + w["h"] for w in words)
+            res.append({
+                "text": " ".join(w["text"] for w in words),
+                "left": left, "top": top,
+                "w": right - left, "h": bottom - top,
+            })
+        return res
+
+    # 置信度 >=30 过滤噪声；若整张图一个词都没有（小字号英文/细体字实测 conf=0），
+    # 降级接受低置信度结果，避免「画面明明有字却返回 0 行」。
+    out = _aggregate(30.0)
+    if not out:
+        out = _aggregate(0.0)
     # 区域截图时坐标是区域内的，换算回屏幕
     if region and not png_path:
         try:
@@ -251,13 +282,23 @@ def ocr_lines(png_path: str | None = None, region: str | None = None) -> list[di
     return out
 
 
+def _norm_cmp(s: str) -> str:
+    """匹配归一化：NFKC + 小写 + 去空白。
+
+    tesseract 中文结果会在字间插空格（「打开 岗位 审阅」），不去空白
+    时 `打开岗位审阅` 既不是子串、SequenceMatcher 分数也偏低（DSH 实测漏命中）。
+    """
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"\s+", "", s)
+
+
 def find_text(query: str, png_path: str | None = None, region: str | None = None,
               min_score: float = 0.55) -> TextHit | None:
     """在屏幕上模糊定位一段文字，返回最像一行的中心坐标。"""
     best: TextHit | None = None
-    q = query.strip().lower()
+    q = _norm_cmp(query)
     for item in ocr_lines(png_path, region):
-        t = item["text"].lower()
+        t = _norm_cmp(item["text"])
         score = difflib.SequenceMatcher(None, q, t).ratio()
         if q and q in t:
             score = max(score, 0.95)

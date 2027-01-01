@@ -180,10 +180,18 @@ CLICKABLE = {"push button", "toggle button", "check box", "radio button",
              "menu item", "menu", "link", "page tab", "combo box", "switch"}
 
 
+def _norm_cmp(s):
+    import re
+    import unicodedata
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"\s+", "", s)
+
+
 def _pick_best(lines, q, min_score):
     best, best_score = None, 0.0
+    q = _norm_cmp(q)
     for line in lines:
-        t = line["text"].lower()
+        t = _norm_cmp(line["text"])
         if not t:
             continue
         score = difflib.SequenceMatcher(None, q, t).ratio()

@@ -3,10 +3,23 @@
 import os
 from pathlib import Path
 
+
+def _uid() -> int:
+    return os.getuid()
+
+
+def _runtime_dir() -> str:
+    cand = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{_uid()}"
+    if os.path.isdir(cand):
+        return cand
+    fallback = f"/run/user/{_uid()}"
+    return fallback if os.path.isdir(fallback) else cand
+
+
 # ydotool 坐标缩放：本机实测 ydotool 传参 = 目标屏幕逻辑坐标 × SCALE（默认 0.5，即 2x 缩放屏）
 INPUT_SCALE = float(os.environ.get("LINUX_MCP_INPUT_SCALE", "0.5"))
 YDOTOOL_SOCKET = os.environ.get(
-    "YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket"
+    "YDOTOOL_SOCKET", f"/run/user/{_uid()}/.ydotool_socket"
 )
 
 # 截图缓存目录 + 保留张数（自动清理，不留垃圾）
@@ -18,9 +31,26 @@ PROJECT_TESSDATA = Path(__file__).resolve().parent.parent.parent / "assets" / "t
 TESSDATA = Path(os.environ.get("LINUX_MCP_TESSDATA", PROJECT_TESSDATA))
 OCR_LANGS = os.environ.get("LINUX_MCP_OCR_LANGS", "")  # 空则自动检测
 
-# Hyprland socket 签名（留空自动探测）
+# Hyprland socket 签名：环境变量可能来自重启前的旧会话（实测 DSH 进程继承旧签名导致
+# hyprctl 全部连不上）；dstate 每次调用会校验环境变量对应 socket 是否存在，失效时自动
+# 发现 /run/user/$UID/hypr/ 下当前存活的实例。这里保留配置项兼容旧代码。
 HYPRLAND_SIG = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-XDG_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+XDG_RUNTIME_DIR = _runtime_dir()
+
+# Batch 步间稳态节奏（v1.5.0）：上游 Windows 默认 120ms；Linux 之前声明「已内置步间节奏」
+# 但实际零间隔，DSH 实测 ctrl+l 后立刻 type 会丢字/打偏，这里补上真实节拍。
+STEP_DELAY_MS = int(os.environ.get("LINUX_MCP_STEP_DELAY_MS", "120"))
+
+# 精确点击：真实轨迹 + 悬停 + 按下保持 + 松开停留（上游 1.5.0 transient_click 同构）
+CLICK_TRAJECTORY_STEPS = int(os.environ.get("LINUX_MCP_CLICK_TRAJECTORY_STEPS", "5"))
+CLICK_STEP_GAP_MS = int(os.environ.get("LINUX_MCP_CLICK_STEP_GAP_MS", "8"))
+CLICK_DWELL_MS = int(os.environ.get("LINUX_MCP_CLICK_DWELL_MS", "40"))
+CLICK_HOLD_MS = int(os.environ.get("LINUX_MCP_CLICK_HOLD_MS", "60"))
+CLICK_SETTLE_MS = int(os.environ.get("LINUX_MCP_CLICK_SETTLE_MS", "60"))
+
+# 模板匹配（只存进程内存，不落盘；对齐上游 1.5.0）
+TEMPLATE_MAX = int(os.environ.get("LINUX_MCP_TEMPLATE_MAX", "8"))
+TEMPLATE_TTL = float(os.environ.get("LINUX_MCP_TEMPLATE_TTL", "600"))
 
 
 def ensure_cache() -> Path:

@@ -15,10 +15,12 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
+import unicodedata
 
-from .dstate import find_window
+from .dstate import active_window, find_window
 
 _worker_lock = threading.Lock()
 _worker: dict = {"p": None}  # {"p": Popen, "w": stdin text wrapper}
@@ -111,13 +113,38 @@ def _parse_region(region) -> list[int] | None:
     return vals
 
 
-def _target_bounds(match: str, region=None) -> list[int] | None:
+def _norm_cmp(s: str) -> str:
+    """a11y 文字匹配归一化：NFKC + 小写 + 去空白（中文 OCR/AT-SPI 文本常带空格）。"""
+    s = unicodedata.normalize("NFKC", s or "").lower()
+    return re.sub(r"\s+", "", s)
+
+
+def _resolve_match(match: str | None, pid: int | None = None) -> tuple[str, int | None]:
+    """match 为空时回退到当前活动窗口（class/title + pid）。"""
+    if match:
+        return match, pid
+    aw = active_window()
+    if aw:
+        return (aw.get("class") or aw.get("title") or ""), (pid or aw.get("pid"))
+    return "", pid
+
+
+def _target_bounds(match: str | None, region=None) -> list[int] | None:
     """a11y 可见性裁剪范围：显式 region 优先，否则取匹配窗口的屏幕矩形。"""
     parsed = _parse_region(region)
     if parsed is not None:
         return parsed
-    win = find_window(match)
+    win = find_window(match) if match else None
     if not win:
+        aw = active_window()
+        if aw and aw.get("at") and aw.get("size"):
+            try:
+                x, y = int(aw["at"][0]), int(aw["at"][1])
+                w, h = int(aw["size"][0]), int(aw["size"][1])
+                if w > 0 and h > 0:
+                    return [x, y, w, h]
+            except (TypeError, ValueError, IndexError):
+                pass
         return None
     try:
         x, y = int(win["at"][0]), int(win["at"][1])
@@ -129,8 +156,16 @@ def _target_bounds(match: str, region=None) -> list[int] | None:
     return [x, y, w, h]
 
 
-def _target_pid(match: str) -> int | None:
+def _target_pid(match: str | None, pid: int | None = None) -> int | None:
     """窗口 pid：Hyprland client 与 AT-SPI 应用按 pid 对齐最可靠。"""
+    if pid:
+        return int(pid)
+    if not match:
+        aw = active_window()
+        try:
+            return int(aw.get("pid") or 0) or None
+        except (TypeError, ValueError):
+            return None
     win = find_window(match)
     if not win:
         return None
@@ -157,8 +192,10 @@ _CHROMIUM_CLASSES = ("chrome", "chromium", "electron", "qq", "chatgpt", "code", 
 def _diagnose_offline(match: str) -> str | None:
     """目标不在 a11y 总线时的针对性诊断，区分三种情况：
     ①应用没跑 / 匹配不到窗口；②chromium 系在跑但缺双启动条件；③自绘应用本就不暴露 a11y。"""
-    win = find_window(match)
+    win = find_window(match) if match else None
     if win is None:
+        if not match:
+            return "当前活动窗口没有匹配到 a11y 应用（或桌面无活动窗口）；可用 read_ocr 走 OCR 兜底"
         return (f"未找到匹配 {match!r} 的窗口（应用未运行，或窗口 class/title 不同——"
                 f"先用 desktop_state 查真实 class 再重试）")
     cls = (win.get("class") or "").lower()
@@ -181,9 +218,10 @@ def _enrich_offline(r: dict, match: str) -> dict:
     return r
 
 
-def a11y_texts(match: str, region=None) -> dict:
+def a11y_texts(match: str | None = None, region=None, pid: int | None = None) -> dict:
+    match, pid = _resolve_match(match, pid)
     bounds = _target_bounds(match, region)
-    pid = _target_pid(match)
+    pid = _target_pid(match, pid)
     if _has_gi():
         return _enrich_offline(_inproc_texts(match, bounds=bounds, pid=pid), match)
     return _enrich_offline(
@@ -191,21 +229,23 @@ def a11y_texts(match: str, region=None) -> dict:
                       "pid": pid, "bounds": bounds}), match)
 
 
-def a11y_find(match: str, query: str, min_score: float = 0.55, region=None) -> dict:
+def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=None,
+              pid: int | None = None) -> dict:
+    match, pid = _resolve_match(match, pid)
     bounds = _target_bounds(match, region)
-    pid = _target_pid(match)
+    pid = _target_pid(match, pid)
     if _has_gi():
         # 进程内：复用 worker 的匹配逻辑代价高，直接本地实现
         import difflib
         r = _inproc_texts(match, bounds=bounds, pid=pid)
         if not r.get("ok"):
             return _enrich_offline(r, match)
-        q = (query or "").strip().lower()
+        q = _norm_cmp(query)
         best, best_score = None, 0.0
         clickable_roles = {"push button", "toggle button", "check box", "radio button",
                            "menu item", "menu", "link", "page tab", "combo box", "switch"}
         for line in r["lines"]:
-            t = line["text"].lower()
+            t = _norm_cmp(line["text"])
             if not t:
                 continue
             score = difflib.SequenceMatcher(None, q, t).ratio()
@@ -231,9 +271,10 @@ def a11y_find(match: str, query: str, min_score: float = 0.55, region=None) -> d
                       "pid": pid, "bounds": bounds}), match)
 
 
-def a11y_clickable(match: str, region=None) -> dict:
+def a11y_clickable(match: str | None = None, region=None, pid: int | None = None) -> dict:
+    match, pid = _resolve_match(match, pid)
     bounds = _target_bounds(match, region)
-    pid = _target_pid(match)
+    pid = _target_pid(match, pid)
     if _has_gi():
         r = _inproc_texts(match, bounds=bounds, pid=pid)
         if not r.get("ok"):

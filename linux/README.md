@@ -1,28 +1,33 @@
 # linux-desktop-mcp · Linux 版（Wayland/Hyprland）
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
-**Batch-First 架构 + OCR 文字定位**，物理输入与截图换成 Linux 原生通道。
+**Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.0**。
 
 ## 架构映射（Windows → Linux）
 
 | Windows 版 | 本版 |
 | --- | --- |
-| UIA a11y 树 / IA2 | AT-SPI（走 agent-desktop）+ Hyprland 窗口状态（hyprctl） |
+| UIA a11y 树 / IA2 | **AT-SPI**（常驻桥；按窗口 pid 对齐；活动窗口自动优先，毫秒级） |
 | SendInput 物理输入 | **ydotool**（uinput；坐标缩放服务端处理，默认 ÷2 适配 2x 缩放屏） |
-| dxcam 截屏 | **grim**（Wayland 原生，自动探测 Wayland 会话环境） |
-| Windows 系统 OCR | **tesseract**（chi_sim+eng，TSV 词级行聚合，模糊匹配） |
-| Batch 工具面 | 同构：一次调用串多动作 + 增量状态回传（`batch.py`） |
-| **快视觉小脑 1.4.x** | **同构移植（`vision.py`）**：visual_click / visual_drag / visual_check |
-| Esc 急停 | `batch` 支持 `key: esc`；watchdog 规划中 |
+| dxcam 截屏 | **grim**（Wayland 原生；自动探测/校验 Wayland 会话环境；支持内存抓图） |
+| Windows 系统 OCR | **tesserocr 常驻 API**（chi_sim+eng fast，TSV 词级行聚合、CJK 去空白归一化） |
+| Batch 工具面 | 同构：一次调用串多动作 + 增量状态回传 + 真实步间节拍（120ms） |
+| **快视觉小脑 1.4.x** | 同构移植（`vision.py`）：visual_click / visual_drag / visual_check |
+| **1.5.0 精确点击** | 真实轨迹 5 步 + 悬停 40ms + 按下保持 60ms + 松开停留 60ms（`input.click`） |
+| **1.5.0 模板匹配** | `capture_template` / `wait_template` / `click_template`（只存内存，numpy FFT 互相关） |
+| **1.5.0 新 Batch 能力** | `maximize_window` / `hover` / `drag` / `on_error:"skip"` / `allow_dialog` / `verify_effect` / `state_mode` |
+| **1.5.0 弹窗拦截** | 绑定窗口后的焦点守卫：盲输入步遇到模态对话框/焦点切换返回 `[MODAL_DIALOG]` / `[FOCUS_CHANGED]` |
+| Esc 急停 | `estop.py`：evdev 守望仅 batch 期间布防（只开 KEY_ESC 键盘设备 + fd 常驻复用，arm/disarm <1ms） |
 
 ## 环境要求
 
 - Linux + Hyprland（其他 Wayland 合成器只需给 grim/hyprctl 的对应实现）
-- `ydotool` + 运行中的 `ydotoold`（socket 默认 `/run/user/$UID/.ydotool_socket`）
-- `grim`、`tesseract`
-- [uv](https://docs.astral.sh/uv/)
+- `ydotool` + 运行中的 `ydotoold`（socket 默认 `/run/user/$UID/.ydotool_socket`；死亡时自动尝试 `systemctl --user start ydotoold`）
+- `grim`、`tesseract`（系统 tessdata 需有 eng；chi_sim 随仓库携带）
+- [uv](https://docs.astral.sh/uv/)（模板匹配依赖 numpy，已在 pyproject.toml）
 
-中文 OCR 数据已随仓库携带（`assets/tessdata/chi_sim.traineddata`，
+中文 OCR 数据已随仓库携带（`assets/tessdata/chi_sim.traineddata` 与 `assets/tessdata-fast/eng.traineddata`，
 来自 [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast)，Apache-2.0）。
 
 ## 安装与自测
@@ -30,13 +35,13 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路：socket/Hyprland/grim/OCR/定位回查
+uv run python selftest.py   # 只读链路：socket/Hyprland/旧签名自愈/grim/OCR/模板/急停/节拍
 ~~~
 
 ## 作为 MCP 服务器运行
 
 ~~~bash
-uv run linux-desktop-mcp     # stdio transport
+.venv/bin/linux-desktop-mcp     # stdio transport（比 uv run 每次重建快 5-10s）
 ~~~
 
 ### 注册进 DSH
@@ -45,41 +50,71 @@ uv run linux-desktop-mcp     # stdio transport
 
 ~~~yaml
 - insert:
-    - id: linux-desktop-bridge
+    - id: mcp-linux-desktop
+      name: '@deepseek-ai/dsh-mcp-client'
       config:
-        command: uv
-        args:
-          - --directory
-          - /path/to/windows-mcp-custom/linux
-          - run
-          - linux-desktop-mcp
+        serverName: linux-desktop
+        transport: stdio
+        command: /path/to/windows-mcp-custom/linux/.venv/bin/linux-desktop-mcp
+        args: []
+        failOnStartupError: false
 ~~~
+
+### 接入 Capy（MCP 服务器）
+
+Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用 Capy 的 MCP 设置卡添加：
+
+- **Command**：`/path/to/windows-mcp-custom/linux/.venv/bin/linux-desktop-mcp`
+- **Arguments**：无
+- **Working directory**：`/path/to/windows-mcp-custom/linux`
+- 环境变量无需填写（Hyprland 旧签名、Wayland 环境、ydotoold 均由服务端自愈）
 
 ## 工具面（Batch-First）
 
 | 工具 | 用途 |
 | --- | --- |
-| `batch` | 批量动作（click/click_text/move/type/paste/key/scroll/ensure_window/wait_text/sleep/state/visual_click/visual_drag）+ 增量状态回传 |
-| `ensure_window` | 跨工作区按 class/title 聚焦目标窗口 |
+| `batch` | 批量动作 + 增量状态回传。动作：click/click_text/move/type/paste/key/scroll/drag/hover/ensure_window/maximize_window/wait_text/sleep/state/visual_click/visual_drag/visual_check/capture_template/wait_template/click_template |
+| `ensure_window` | 跨工作区按 class/title 聚焦目标窗口；完全在屏外的窗口自动浮动并移回可见区 |
 | `click_text` | a11y 优先 / OCR 兜底，定位文字并点击中心；支持 `window` + `region` |
-| `wait_text` | 轮询 OCR 等待文字出现（支持 `window` + `region`） |
-| `read_ocr` | 读可见屏幕文字；a11y 可用时按窗口/区域过滤离屏 DOM，支持 `limit` |
-| `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（毫秒级） |
-| `desktop_state` | 窗口清单 + 光标位置（精简回传，控 token 体量） |
+| `wait_text` | 轮询等待文字出现（a11y 优先 / OCR 兜底，支持 `window` + `region`） |
+| `read_ocr` | 读屏幕文字；活动窗口或 `window=` 在 AT-SPI 总线上时自动走 a11y（毫秒级），否则 OCR 兜底 |
+| `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（`match` 省略时读当前活动窗口） |
+| `desktop_state` | 窗口清单 + 活动窗口 + 光标位置（精简回传，控 token 体量） |
 | `window_state` | 窗口状态增量化（首帧全量，后续 diff） |
 | `screenshot` | 截屏返回路径 |
-| `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收 |
+| `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine=true` 可选裁剪复核） |
 | `vision_status` | 快视觉配置与连通性 |
+
+### Batch 关键语义（v1.5.0）
+
+- **步间节拍**：默认每步之间 120ms（`LINUX_MCP_STEP_DELAY_MS` 可调），修正旧版「声明有节拍但实际零间隔」导致 DSH 里 ctrl+l 后立刻 type 丢字/打偏的问题。
+- **顶层 `window=`**：自动 `ensure_window` 并绑定目标窗口；后续盲输入步若活动窗口变成别的程序/模态对话框，返回 `[MODAL_DIALOG]`/`[FOCUS_CHANGED]` 并暂停派发（具名步 click_text/visual_click 仍可操作对话框；给该步标 `allow_dialog:true` 或显式 `window=...` 放行）。
+- **`state_mode`**：`auto`（默认，首调全量、后续只回 diff）/ `diff` / `full` / `none`。
+- **`verify_effect: true`**：点击前后 280x200 区域灰度差分，无可见变化返回 `[CLICK_NO_EFFECT]`，不假装成功。
+- **`on_error: "skip"`**：单步失败跳过并继续；下一步派发前校验前台仍属于绑定窗口（否则 `[SKIP_STATE_INVALID]` 暂停整批）。
+- **`capture_template`**：`region=[left,top,right,bottom]`（4–512px，只存内存，最多 8 个 / TTL 600s）；`wait_template` / `click_template` 默认阈值 0.9、超时 3s，低分不点击。
+- **别名兼容**：click/move/hover 支持 `x,y` 或 `loc:[x,y]`；key 支持 `name` 或 `key`；click_text/wait_text 支持 `text`/`target`；ensure_window 支持 `match`/`name`/`window`；drag 支持 `from`/`to`；sleep 支持 `ms` 或 `duration`（秒）。
+
+### DSH 控制电脑专项优化（v1.5.0）
+
+- **旧 Hyprland 签名自愈**：DSH 进程继承重启前的 `HYPRLAND_INSTANCE_SIGNATURE` 时，旧版所有 hyprctl 调用直接失败（`Couldn't connect to ...socket`）；现在每次调用校验 socket，失效自动发现 `/run/user/$UID/hypr/` 下存活实例。
+- **活动窗口 a11y 快路径**：`read_ocr` / `click_text` / `wait_text` 不传 `window` 时也会先试当前活动窗口的 AT-SPI 树；DSH 窗口实测 190ms（旧版全屏 OCR ~5.5s），只有 a11y 无内容（如 Capy 仅暴露标题 1 行）才回退 OCR。
+- **中文 OCR 归一化 + 低置信度兜底**：OCR 结果字间空格不再导致 `click_text` 漏命中；细体/小字号英文整图 conf=0 时降级接受，不再返回 0 行。
+- **真实步间节奏 + 增量状态**：降低 DSH 每轮工具调用的 token 与失败率。
+- **精确点击 / 真实拖拽**：修正旧 `_press_and_drag` 把 `0xC0`（完整点击）误当按住的 bug；现在 down=0x40/up=0x80 真实拖拽（Tk 画布实测连续 B1-Motion）。
+- **屏外窗口拉回**：Hyprland scrolling 布局把窗口放到 x=2739 时，`ensure_window` 自动浮动+移回焦点显示器内。
+- **急停开销**：旧版每次 batch disarm 要等打开 26 个 event 设备（~370ms）；现在只开 4 个带 KEY_ESC 的键盘设备并常驻复用，实测 arm/disarm 0.7ms。
+- **ydotoold 自愈 + type 参数修正**：ydotoold 静默死亡时尝试拉起已启用的用户单元；`ydotool type` 改用官方 `--key-delay`（旧 `--delay` 是未识别参数）。
 
 ### Electron / DSH 内置浏览器控制要点
 
 - DSH 桌面版的「内置浏览器」是 Electron 内嵌 webview，不在 Hyprland 窗口列表里；
   用 `window="deepseek-ai-dsh-desktop"` 聚焦 DSH 窗口，再用 `region="x,y,w,h"` 裁到浏览器面板。
 - a11y 匹配按 **窗口 pid** 对齐 AT-SPI 应用（窗口 class `deepseek-ai-dsh-desktop`
-  ↔ 总线应用名 `open-deepseek-harness-desktop` 名字不同，v1.4.8 修复）；可用时
-  `read_ocr` / `click_text` 走 a11y（~0.6-1.0s、带精确坐标），不可用时回退 OCR。
+  ↔ 总线应用名 `open-deepseek-harness-desktop` 名字不同）；可用时
+  `read_ocr` / `click_text` 走 a11y（~0.2-1.0s、带精确坐标），不可用时回退 OCR。
 - 输入框/地址栏文本优先用 `batch` 的 `paste`（`wl-copy` + Ctrl+V）；ydotool `type`
-  在 Electron 输入框实测会丢字符/串字符。`key` 动作用 `name`（或 `key`）字段。
+  在 Electron 输入框实测会丢字符/串字符（可用 `type` 的 `method:"paste"` 等价）。
 - 滚轮 `dy>0` 向下、`dy<0` 向上；`batch` 里可传 `x,y` 先移过去再滚，避免滚到别的滚动容器。
 
 ## 配置（环境变量，全部可选）
@@ -91,16 +126,19 @@ uv run linux-desktop-mcp     # stdio transport
 | `LINUX_MCP_CACHE` | `~/.cache/linux-mcp` | 截图缓存（自动只留最近 12 张） |
 | `LINUX_MCP_TESSDATA` | `linux/assets/tessdata` | |
 | `LINUX_MCP_OCR_LANGS` | 自动（chi_sim+eng） | |
-| `HYPRLAND_INSTANCE_SIGNATURE` | 自动探测 | |
+| `LINUX_MCP_STEP_DELAY_MS` | `120` | Batch 步间节奏 |
+| `LINUX_MCP_CLICK_DWELL_MS` / `HOLD_MS` / `SETTLE_MS` | `40` / `60` / `60` | 精确点击各阶段时长 |
+| `LINUX_MCP_TEMPLATE_MAX` / `TEMPLATE_TTL` | `8` / `600` | 内存模板数量 / TTL（秒） |
+| `HYPRLAND_INSTANCE_SIGNATURE` | 自动探测 | 环境变量失效时自动发现当前存活实例 |
 
 ## 状态
 
 - [x] 0.1.0：只读链路真机自测通过（grim / OCR / 定位 / Hyprland 状态 / socket 探测）
-- [x] 0.2.0：物理输入真机验证通过（mousemove 精确落点与往返 ±1px）；grim 自动探测 Wayland 会话环境（WAYLAND_DISPLAY / XDG_RUNTIME_DIR），不依赖宿主进程环境；已注册进 DSH（mcp-client 热生效）
-- [x] 0.3.0：快视觉小脑移植（visual_click / visual_drag / visual_check / vision_status，对齐上游 1.4.1）；mock 端点全链路 PASS（grim 实拍→压缩→请求→三级容错解析→坐标换算 (500,500)→(960,540) 分毫不差）
-- [x] 1.4.x：a11y（AT-SPI + pid 对齐）、scroll 方向/能力位、组合键间隔、Batch/视觉小脑/急停全部落地；1.4.8 真机验证控制 DSH 内置浏览器（JobPilot 页面点击/滚动/粘贴导航/读屏）。
+- [x] 0.2.0：物理输入真机验证通过；grim 自动探测 Wayland 会话环境；已注册进 DSH
+- [x] 0.3.0：快视觉小脑移植（visual_click / visual_drag / visual_check / vision_status）
+- [x] 1.4.x：a11y（AT-SPI + pid 对齐）、scroll 方向/能力位、组合键间隔、Batch/视觉小脑/急停全部落地；1.4.8 真机验证控制 DSH 内置浏览器
+- [x] **1.5.0**：对齐上游 Windows-MCP Custom 1.5.0（精确点击/模板匹配/maximize_window/hover/on_error skip/verify_effect/焦点守卫/状态增量）+ DSH 控制电脑专项优化（旧 Hyprland 签名自愈、活动窗口 a11y 快路径、OCR 归一化/低置信兜底、真实步间节拍、拖拽修复、屏外窗口拉回、急停提速）
 - [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
-- [ ] Esc 急停 watchdog（v1.4.1 已实现 estop.py，待补文档化回归）
 
 ## 快视觉小脑（可选，零侵入）
 
@@ -118,9 +156,9 @@ fallback_models = ["Qwen/Qwen4-35B-A3B"]               # 可选热备（429 自�
 ~~~
 
 或环境变量 `LINUX_MCP_VISION_BASE_URL / API_KEY / MODEL / FALLBACK_MODELS / TIMEOUT`。
-上游韧性细节全部保留：`found=false` 防误点约束、JSON 三级容错解析（代码块 / 尾逗号 /
-无引号键名 / 正则兜底）、429/502 热备切换、`enable_thinking` 400 自动剥离、启动时自动
-向全局 instructions 注入视觉优先策略。验证连通：调 `vision_status`（发 64x64 测试图）。
+上游韧性细节全部保留：`found=false` 防误点约束、JSON 三级容错解析、429/502 热备切换、
+`enable_thinking` 400 自动剥离、启动时自动向全局 instructions 注入视觉优先策略。
+验证连通：调 `vision_status`（发 64x64 测试图）。
 
 ## Credits
 
