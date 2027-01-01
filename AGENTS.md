@@ -16,4 +16,4 @@ if ((Get-FileHash -LiteralPath .\Windows-MCP-Custom.zip -Algorithm SHA256).Hash 
 
 开发和回归测试使用独立的 dev 工作目录与虚拟环境。custom 是默认稳定分支，main 保留上游基线。开发时不要把日常客户端切换到测试目录。合并或发布前先完成测试并确认发布范围。
 
-连接后验证 `tools/list` 有 `WindowState` 和 `Batch`，再只读检查目标窗口。看到 `[ESC_ABORT]` 立即停手。切换窗口后重新观察。操作细节见 [SKILL.md](custom/skill/windows-desktop-fast/SKILL.md)。
+1.5.0 起默认 6 工具且协作显示默认开启（settings.json 已带 CONTROL=true + COOPERATIVE=1）；不要裸启动 serve（旧版 23 工具界面），旧配置必须重新导出替换。连接后验证 `tools/list` 只有 6 个工具且含 `WindowState` 和 `Batch`，再只读检查目标窗口。看到 `[ESC_ABORT]` 立即停手。切换窗口后重新观察。操作细节见 [SKILL.md](custom/skill/windows-desktop-fast/SKILL.md)。

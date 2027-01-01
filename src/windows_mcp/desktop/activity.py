@@ -7,7 +7,7 @@ import unicodedata
 
 ENABLED = os.getenv("WINDOWS_MCP_COOPERATIVE") == "1"
 # Bridge ordinary client reasoning gaps without extending any in-flight call.
-IDLE_RELEASE_SECONDS = 30
+IDLE_RELEASE_SECONDS = max(5, int(os.getenv("WINDOWS_MCP_CONTROL_IDLE_RELEASE", "30")))
 _lock = threading.Lock()
 _task = None
 _start = 0.0

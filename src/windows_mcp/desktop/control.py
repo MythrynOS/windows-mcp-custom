@@ -69,6 +69,7 @@ class ControlCoordinator:
         self.after_cancel_input = False
         self.checked_epoch = 0
         self._last_end = 0.0
+        self._auto_resumes = 0  # cooperative interruptions resumed in-place
         self.mouse_takeover_units = mouse_takeover_units
         self.mouse_takeover_pixels = mouse_takeover_pixels  # Legacy config; no pixel fallback.
         # Set once by the server lifespan before any tools or hooks start.
@@ -234,6 +235,7 @@ class ControlCoordinator:
             "enabled": self.enabled,
             "policy": self.policy,
             "idle_timeout_seconds": self.idle_timeout_seconds,
+            "auto_resumes": self._auto_resumes,
             **({"cooperative": True, "interrupt_key": "Esc", "idle_release_seconds": activity.IDLE_RELEASE_SECONDS}
                if self.cooperative and self.enabled else {}),
             **(
@@ -528,8 +530,53 @@ class ControlCoordinator:
                 status = self._snapshot_locked(time.monotonic())
                 status.update(executed_steps=get_step_count(), reason=reason)
             if not self._wait_transition(reason, attempt):
-                raise ControlBlocked("CONTROL_PREEMPTED", status)
+                # Cooperative auto-resume: brief user activity should not abort
+                # the whole batch (model re-planning is the expensive part).
+                # Wait for the user to go idle, then re-acquire in place.
+                # Esc / fast takeover / emergency never resume.
+                if not self._try_auto_resume(token):
+                    raise ControlBlocked("CONTROL_PREEMPTED", status)
+                return
             attempt += 1
+
+    def _try_auto_resume(self, token: int) -> bool:
+        """Wait out brief user activity and re-acquire control for this call.
+
+        Only in cooperative mode, only when the user merely touched the
+        desktop (state user/ready), never after Esc or a fast takeover.
+        Bounded wait so a user who keeps working still gets the desktop.
+        """
+        import os
+        if not self.cooperative or os.environ.get("WINDOWS_MCP_AUTO_RESUME", "1") == "0":
+            return False
+        deadline = time.monotonic() + float(os.environ.get("WINDOWS_MCP_AUTO_RESUME_WAIT", "25"))
+        while time.monotonic() < deadline:
+            with self._lock:
+                if (self.esc_paused or self._emergency or self._stop.is_set()
+                        or self._fast_takeover or self._fast_pending
+                        or self._active_calls != 1):
+                    return False
+                now = time.monotonic()
+                self._tick_locked(now)
+                if self._state == "ready" and not self._blocking_hold():
+                    try:
+                        self.input_ledger.enable()
+                    except RuntimeError:
+                        return False
+                    changed = self._set_locked("ai")
+                    self._active_call_since = now
+                    self._auto_resumes += 1
+                    current_token.set(self._generation)
+                    result = self._snapshot_locked(now)
+                    break
+                if self._state not in ("user", "ready"):
+                    return False
+            time.sleep(0.25)
+        else:
+            return False
+        if changed:
+            self._notify(result)
+        return True
 
     def checkpoint_current(self) -> None:
         """Validate each desktop input step inside a guarded MCP call."""

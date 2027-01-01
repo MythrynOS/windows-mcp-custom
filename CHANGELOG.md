@@ -1,5 +1,15 @@
 # Windows-MCP Custom
 
+## 1.5.0 · 通用稳定性与精确点击升级
+
+[最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)
+
+- 协作控制显示默认开启：`custom/settings.json` 默认 `WINDOWS_MCP_CONTROL=true` + `WINDOWS_MCP_COOPERATIVE=1` 并随 `Install.cmd` 生成的配置片段导出；默认 6 工具。裸启动 `serve` 仍是旧版 23 工具界面，请勿使用，旧配置需重新导出替换。
+- 中断自动续跑（等待空闲后从断点继续，Esc 绝不恢复）、控制空闲释放可配置（`WINDOWS_MCP_CONTROL_IDLE_RELEASE`，默认导出 120 秒）。
+- 精确点击：真实点击轨迹与停留、菜单项真实点击、`visual_click` 裁剪复核、`verify_effect` 点击后验证、UIA 命中名称校验（填充/字体颜色、最大化/还原、色盘颜色）。
+- 新 Batch 能力：`maximize_window`、模板匹配三件套（`capture_template`/`wait_template`/`click_template`，只存内存）、`hover`、步骤级 `on_error: "skip"`。
+- 通用修复：弹出层先关、裸字母守卫、前台检测误判、模态对话框拦截（`allow_dialog`）、skip 状态校验、折叠组/广告面板恢复指引。
+
 ## 1.4.1 · 视觉优先自动引导补丁
 
 [最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)

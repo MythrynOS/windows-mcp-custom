@@ -4,12 +4,21 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
+### 1.5.0 更新（通用稳定性与精确点击）
+
+> **装出新版界面的关键**：请用官方安装方式 `Install.cmd --standard`（普通权限）或双击 `Install.cmd`（管理员模式），再合并生成的 `client-config` 片段。默认只暴露 6 个工具（`Batch`、`WindowState`、`Screenshot`、`Clipboard`、`DisplayInventory` + 自动保留的 `ControlStatus`），且协作控制显示默认开启（`WINDOWS_MCP_CONTROL=true` + `WINDOWS_MCP_COOPERATIVE=1`，已写进 `custom/settings.json` 并随配置片段导出）。**不要裸启动 `serve`**（如直接运行 `windows-mcp serve` 不带 `--tools` 限制）：那会暴露旧版 23 个工具和旧控制浮层，不是本版界面。已有旧配置必须重新导出、替换对应条目并重连，旧条目不会自动变更。
+
+- **中断自动续跑**：协作模式下被用户短暂操作打断时，服务端等待空闲（默认最多 25 秒，`WINDOWS_MCP_AUTO_RESUME_WAIT` 可调、`WINDOWS_MCP_AUTO_RESUME=0` 可关）后从断点步继续，不再整批打回；实体 Esc 急停绝不自动恢复。控制空闲释放默认 120 秒（`WINDOWS_MCP_CONTROL_IDLE_RELEASE` 可调），模型思考久一点提示条不再消失重连。
+- **精确点击**：真实点击带移动轨迹、按下保持与松手停留；菜单项一律真实点击（不再 UIA 直调）；`visual_click` 全屏定位后自动裁小图复核坐标；新增 `verify_effect` 点击后验证，无变化报 `[CLICK_NO_EFFECT]`；命中控件 UIA 名称校验，点错填充/字体颜色、最大化/还原、色盘颜色时拦截报错。
+- **新 Batch 能力**：`maximize_window`（已最大化自动跳过，不用点标题栏按钮或 Win+方向键）、`capture_template` / `wait_template` / `click_template` 本地模板匹配（模板只存内存、自动清理、不占磁盘）、`hover` 悬停触发瞬时菜单、步骤级 `on_error: "skip"`。
+- **通用修复**：弹出层/下拉未关时先关闭再执行回主窗口的步骤；裸字母 keytip 误入编辑框拦截；前台窗口瞬时误判（贴靠助手、Progman、NULL 前台）修复；模态对话框拦截盲输入（`allow_dialog=true` 可放行预期对话框）；skip 后状态校验；折叠功能区与广告面板反复弹出的恢复指引内置进服务端指令。
+
 ### 1.4.1 更新
 
 - **已配置视觉小脑时自动注入“视觉优先”策略**：当检测到本机已启用快视觉小脑（`~/.windows-mcp/vision.toml` 或环境变量）时，MCP 启动会自动向全局 `instructions` 与 `Batch` 描述注入双语优先引导，确保任意客户端（Codex / Antigravity / Cursor / Claude / DSH）换新会话也能自动优先用 `visual_click` / `visual_drag` / `visual_check` 处理自绘图标、色盘、画布与画面验收（标准控件仍走 UIA、表格仍走 `paste_grid`/`read_cells`）；未配置时零改动、完全不干扰默认纯本地模式。
 - **延续 1.4.0 全部核心升级**：`Setup-Vision.cmd` 10 秒免费视觉配置向导（默认魔搭 `Qwen/Qwen3.8-Flash-Next` + `Qwen/Qwen4-35B-A3B` 自动热备）、`120ms` 步间与 `0.25s` 扫描提速，以及同窗切页改标题、`select_cell` 跨表前缀、表格 `paste`、自绘终端粘贴与同名多窗口死锁修复。
 
-安装器沿用原来的桌面输入配置。如需协作模式，在客户端的 Windows-MCP 环境变量中设置 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，然后重新连接。按实体 Esc 可随时停止控制。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
+1.5.0 起协作模式默认开启：生成的配置片段已带 `WINDOWS_MCP_CONTROL=true` 和 `WINDOWS_MCP_COOPERATIVE=1`，操作时顶部浮条显示状态，按实体 Esc 可随时停止控制。不想要浮条时把这两项改回 `false` / 删除后重连。详见[操作指南](custom/skill/windows-desktop-fast/SKILL.md)。
 
 ### 适合什么任务
 

@@ -809,15 +809,16 @@ class Desktop:
 
             was_minimized = uia.IsIconic(target_handle)
             self.bring_window_to_top(target_handle)
-            # Windows can deny activation without raising; verify the foreground HWND.
-            deadline = perf_counter() + 1.0
-            while win32gui.GetForegroundWindow() != target_handle:
-                if perf_counter() >= deadline:
+            # Snap Assist / shell overlays can hold foreground briefly after
+            # win+arrow, and the app may surface a same-process window first.
+            # Accept either, retry activation once, allow more time.
+            if not self._wait_until_foreground(target_handle, timeout=1.5):
+                self.bring_window_to_top(target_handle)
+                if not self._wait_until_foreground(target_handle, timeout=2.0):
                     return (
-                        f"Failed to bring {window.name} to the foreground within 1 second.",
+                        f"Failed to bring {window.name} to the foreground.",
                         1,
                     )
-                sleep(0.05)
             if was_minimized:
                 content = f"Restored {window.name.title()} from minimized and switched to it."
             else:
@@ -1779,7 +1780,7 @@ class Desktop:
     # transitions, app launches, and notification overlays — three
     # attempts at 100 ms each covers the typical race without
     # noticeably slowing the snapshot path when state is steady.
-    _UIA_RETRIES = 3
+    _UIA_RETRIES = 6
     _UIA_RETRY_SLEEP_MS = 100
 
     def get_active_window(self, windows: list[Window] | None = None) -> Window | None:
@@ -1803,6 +1804,11 @@ class Desktop:
                     sleep(self._UIA_RETRY_SLEEP_MS / 1000.0)
                     continue
                 if active_window.ClassName == "Progman":
+                    # Shell overlay (desktop/snap assist) holding foreground
+                    # does not mean no app window: fall back to topmost.
+                    for window in windows:
+                        if window.handle != active_window.NativeWindowHandle:
+                            return window
                     return None
                 active_window_handle = active_window.NativeWindowHandle
                 for window in windows:

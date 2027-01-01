@@ -41,11 +41,11 @@
 
 直接调用 setup.ps1 且省略 -ExportClients 时会沿用旧模式，写入 Antigravity 配置和技能，默认也申请管理员权限。只使用导出片段时请保留 -ExportClients。已有虚拟环境可直接运行 export-clients.ps1 并指定 -OutputDir。开发者同步脚本 sync-upstream.ps1 仅限维护者在 Git 工作区使用。
 
-## 可选的协作指针（dev）
+## 协作指针（1.5.0 起默认开启）
 
-在客户端的 windows-mcp 环境变量中同时设置 WINDOWS_MCP_CONTROL=true 和 WINDOWS_MCP_COOPERATIVE=1，重载 MCP。可选 WINDOWS_MCP_CONTROL_IDLE_TIMEOUT=1.5 控制按下 Esc 后的空闲时间。沿用现有权限和授权选项。删除协作变量并恢复原配置可回退。
+`custom/settings.json` 默认带 WINDOWS_MCP_CONTROL=true 和 WINDOWS_MCP_COOPERATIVE=1，Install.cmd 生成的配置片段会自动带上，装好即是新版协作界面（顶部浮条 + 6 工具）。不要裸启动 serve，那是旧版 23 工具界面。旧配置需重新导出、替换条目并重连。可选 WINDOWS_MCP_CONTROL_IDLE_TIMEOUT=4（用户活动判定）、WINDOWS_MCP_CONTROL_IDLE_RELEASE=120（空闲释放秒数）、WINDOWS_MCP_AUTO_RESUME_WAIT=25（中断自动续跑等待）。不想要浮条时把 CONTROL 改回 false 并删除 COOPERATIVE 后重连。
 
-协作时，顶部浮条显示操作、等待、共用鼠标与本次状态计时。工具可通过 Batch 的 progress 参数提供公开短句。不会读取聊天记录。协作模式中，调用间隔显示“AI 等待下一步”，连续 30 秒没有受控调用后自动释放。任务结束仍应立即 release。单纯观察截图不占用控制权。浮条不出现在 MCP 的截图里。
+协作时，顶部浮条显示操作、等待、共用鼠标与本次状态计时。工具可通过 Batch 的 progress 参数提供公开短句。不会读取聊天记录。协作模式中，调用间隔显示“AI 等待下一步”，连续 120 秒（WINDOWS_MCP_CONTROL_IDLE_RELEASE 可调）没有受控调用后自动释放。任务结束仍应立即 release。单纯观察截图不占用控制权。浮条不出现在 MCP 的截图里。
 
 蓝色 AI 指针独立绘制。原生单击和表格输入允许用户继续移动鼠标。协作模式只把实体 Esc 作为用户急停。移动、点击、滚轮、普通按键都正常传给应用，不触发接管。用户仍能改变选区、输入焦点或窗口，焦点或选区可能变化时，Batch 可返回 [AUTO_RECOVER]、步骤号和可用的原窗口状态，供模型重新定位并继续。不会自动重放已发送的输入。协作模式下，Click 与 Batch 的默认单击仅对前台可见控件执行原生操作。动画从上次 AI 位置或首次目标附近起步。move 和 point 仅移动 AI 标记，不会悬停。带坐标的文本输入要求可核实的编辑焦点，不能靠坐标设置插入点。滚动需要可用的 ScrollPattern。缺少对应能力、双击、右击、拖动或多选时会提示 [VIRTUAL_UNSUPPORTED]，不会自动切换到系统鼠标。优先用键盘或原生控件。经用户明确同意才可在 Batch 的 click、click_text、click_idx、move、drag、scroll 中显式传 pointer="system" 共用鼠标，此时系统指针可能被用户移动干扰。独立授权的高权限指针通道也使用系统鼠标。动画与输入异步，快速操作会合并中间动画。
 

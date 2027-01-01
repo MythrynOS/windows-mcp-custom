@@ -798,24 +798,31 @@ def transient_click(owner, hwnd, x, y, *, button: str = "left", clicks: int = 1,
     except Exception:
         pass
     dbl_wait = uia.GetDoubleClickTime() / 2000.0
+    _down = {"left": uia.MouseEventFlag.LeftDown, "right": uia.MouseEventFlag.RightDown,
+             "middle": uia.MouseEventFlag.MiddleDown}[button]
+    _up = {"left": uia.MouseEventFlag.LeftUp, "right": uia.MouseEventFlag.RightUp,
+           "middle": uia.MouseEventFlag.MiddleUp}[button]
     try:
-        # 悬停 20ms 覆盖 60Hz 一帧，确保目标软件捕获悬停与命中态再按下，避免首击落空
-        uia.SetCursorPos(x, y)
-        uia.AbsoluteMouseEvent(0, x, y)
-        _sleep_guard(0.02)
+        # 通用真实光标轨迹：分步移动产生 WM_MOUSEMOVE 序列（自绘/Qt 菜单靠
+        # hover/enter 判定命中，瞬移+立即按下会被当作无悬停的合成点击丢弃），
+        # 到达后悬停、按下保持、松手停留，再归还光标。总增时 <200ms。
+        sx, sy = saved
+        for k in range(1, 6):
+            mx = sx + round((x - sx) * k / 5)
+            my = sy + round((y - sy) * k / 5)
+            uia.SetCursorPos(mx, my)
+            uia.AbsoluteMouseEvent(0, mx, my)
+            _sleep_guard(0.008)
+        _sleep_guard(0.04)
         for i in range(max(1, clicks)):
             _assert_transient_safe(owner, hwnd, x, y)
-            if button == "left":
-                uia.Click(x, y, waitTime=0)
-            elif button == "right":
-                uia.RightClick(x, y, waitTime=0)
-            else:
-                uia.MiddleClick(x, y, waitTime=0)
+            uia.AbsoluteMouseEvent(_down, x, y)
+            _sleep_guard(0.06)
+            uia.AbsoluteMouseEvent(_up, x, y)
             owner.record_step_current()
             if i < clicks - 1:
                 _sleep_guard(dbl_wait)
-        # 松手后停 25ms 再抽走光标，避免目标软件在 WM_LBUTTONUP 回调里读不到目标坐标
-        _sleep_guard(0.025)
+        _sleep_guard(0.06)
     finally:
         # 无论成功还是急停，立即将物理光标归还给用户原位置
         try:
@@ -952,7 +959,7 @@ def click(owner, x, y, hwnd, *, allow_transient: bool = False):
     # ListItem/TabItem/TreeItem（Qt/eNSP 图标栏、Office 模板卡片、Electron 侧栏等）的 SelectionItem.Select 往往只改高亮不触发业务回调，
     # 与画布/自绘/图形控件统一走 transient_click（悬停+真点击+收尾+原位归还光标），既不抢鼠标又确保 100% 触发回调！
     safe_uia_types = {
-        "ButtonControl", "MenuItemControl",
+        "ButtonControl",
         "CheckBoxControl", "RadioButtonControl", "HyperlinkControl",
         "SplitButtonControl",
     }

@@ -285,7 +285,7 @@ def _aliases(item):
         item.setdefault("button", "right")
     op = item["op"]
     # 兼容 x, y 分离写法（如 {"op":"click","x":100,"y":200}）
-    if op in ("click", "move", "scroll", "type", "paste") and "loc" not in item and "x" in item and "y" in item:
+    if op in ("click", "move", "scroll", "type", "paste", "hover") and "loc" not in item and "x" in item and "y" in item:
         item["loc"] = [item.pop("x"), item.pop("y")]
     # drag 兼容常见自然写法：from/start -> from_loc，to/end/end_loc -> loc；若同时传 loc 和 to，自动视 loc 为起点
     if op == "drag":
@@ -311,6 +311,7 @@ def _aliases(item):
         "shortcut": ("shortcut", "keys", "sequence", "key"),
         "ensure_window": ("name", "title", "app"),
         "switch": ("name", "title"),
+        "maximize_window": ("name", "title"),
         "select_cell": ("cell", "range", "address"),
         "paste_grid": ("rows", "data"),
         "read_cells": ("cells", "addresses"),
@@ -352,7 +353,7 @@ def _aliases(item):
                 item["cells"] = _expand_cell_range(rng)
         elif isinstance(item.get("cells"), str) and item["cells"].strip():
             item["cells"] = _expand_cell_range(item["cells"])
-    if op in ("ensure_window", "switch") and "name" not in item and "window" in item:
+    if op in ("ensure_window", "switch", "maximize_window") and "name" not in item and "window" in item:
         item["name"] = item["window"]
 
 
@@ -421,6 +422,88 @@ def _blocking_dialog(parent):
     if fg == _foreground_root() and owned_by(parent, fg):
         return (f"[COMMIT_BLOCKED] [OWNED_POPUP] 出现所属弹窗 {title!r}，按钮 {labels!r}。"
                 "提交未核实。请先读取提示，勿自动确认、覆盖或重发。")
+    return None
+
+
+# Blind input ops must never be dispatched while a modal dialog blocks the
+# bound window: the keystrokes/paste land in the dialog instead (sparkline
+# incident). Named-control ops (click_text/visual_click/invoke_text/fill/
+# activate/verify) search the foreground surface and fail cleanly when the
+# target is not in the dialog, so they stay allowed for handling the dialog.
+_BLIND_INPUT_OPS = frozenset({
+    "shortcut", "type", "paste", "paste_grid", "select_cell", "read_cells",
+    "click", "click_idx", "drag", "scroll", "move", "set_value", "set_number",
+    "point", "graphic", "hover", "click_template",
+})
+
+
+def _modal_dialog(parent, fg):
+    """Return the modal dialog title blocking `parent`, or None.
+
+    Modal proof: fg is an owned popup of parent and either parent is
+    disabled (classic modal) or fg is a #32770 dialog class. Menus, color
+    palettes and dropdowns never disable the parent and are not #32770,
+    so they are not reported.
+    """
+    if not parent or not fg or fg == parent:
+        return None
+    try:
+        if not owned_by(parent, fg) or menu_of(parent, fg):
+            return None
+        api = ctypes.windll.user32
+        cls_buf = ctypes.create_unicode_buffer(256)
+        api.GetClassNameW(fg, cls_buf, 256)
+        if api.IsWindowEnabled(parent) and cls_buf.value != "#32770":
+            return None
+        return surface_title(fg) or cls_buf.value or "(无标题对话框)"
+    except Exception:
+        return None
+
+
+def _modal_block(cfg, step, idx, parent, fg):
+    """[MODAL_DIALOG] reason if this step must not dispatch, else None."""
+    if step["op"] not in _BLIND_INPUT_OPS:
+        return None
+    if step.get("allow_dialog") is True:
+        return None
+    title = _modal_dialog(parent, fg)
+    if title is None:
+        return None
+    child = step.get("window")
+    if child and child == title:
+        return None
+    bound = cfg.get("bound_dialog")
+    if bound and bound[1] == fg:
+        return None
+    return (f"[MODAL_DIALOG] 第 {idx} 步 ({step['op']}) 未派发：模态对话框 {title!r} "
+            f"正在阻塞绑定窗口，已完成 {idx - 1} 步。先处理对话框：具名控件步"
+            f"(click_text/visual_click/invoke_text)可直接点对话框内控件；盲输入步"
+            f"(shortcut/type/paste/select_cell 等)需标 allow_dialog=true 或 "
+            f"window={title!r} 才放行。勿继续向主窗口派发输入。")
+
+
+def _skip_state_invalid(cfg, step):
+    """After an on_error=skip, verify foreground still belongs to the bound
+    app before dispatching the next step; return a reason or None."""
+    if not cfg.pop("skip_pending_state_check", None):
+        return None
+    if step["op"] in ("switch", "ensure_window", "await_window",
+                      "maximize_window", "wait"):
+        return None
+    bound = cfg.get("last_input_hwnd")
+    if not bound:
+        root = cfg.get("default_window")
+        if root:
+            matches = find_matching_windows(root)
+            if len(matches) == 1:
+                bound = matches[0]["hwnd"]
+    if not bound:
+        return None
+    fg = _foreground_root()
+    if fg and not _same_app(bound, fg):
+        return (f"[SKIP_STATE_INVALID] 上一步 on_error=skip 后前台已切至其他程序"
+                f"({surface_title(fg)!r})，与绑定窗口不一致，整批暂停未派发本步。"
+                f"先核对最新状态再决定，不要在错误状态下继续。")
     return None
 
 
@@ -557,6 +640,8 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
                         or set(check) - {"role","text","selected","value"}):
                     raise ValueError("await_window.check 只接受只读 verify 字段。")
                 _validate_input_steps([dict(check, op="verify")], depth+1)
+        if op in ("capture_template", "click_template", "wait_template", "hover"):
+            _validate_template_step(step, i)
         if op == "wait":
             _parse_wait(step.get("duration"), 0.2)
         if op == "ensure_window" and "timeout" in step:
@@ -568,6 +653,10 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
                 raise ValueError("close_menu 仅支持以 Enter 结束的菜单序列和布尔值。")
             if "interval" in step and not 0.025 <= _parse_wait(step["interval"]) <= 0.5:
                 raise ValueError("shortcut.interval 需要 0.025 到 0.5 秒。")
+        if "on_error" in step and step["on_error"] not in ("skip", "abort"):
+            raise ValueError(f"第 {i} 步 on_error 仅支持 'skip' 或 'abort'。")
+        if "allow_dialog" in step and type(step["allow_dialog"]) is not bool:
+            raise ValueError(f"第 {i} 步 allow_dialog 仅支持布尔值。")
         if "window" in step and not (isinstance(step["window"], str) and step["window"].strip()):
             raise ValueError("步骤 window 需要非空标题。")
         if op in ("ensure_window", "switch") and not str(step.get("name") or step.get("window") or "").strip():
@@ -639,7 +728,7 @@ def _validate_input_steps(steps: list[dict[str, Any]], depth: int = 0) -> None:
         if op in ("point", "click", "graphic"):
             _parse_point(step.get("loc"), "loc")
         if "pointer" in step and (
-            op not in ("click", "click_idx", "click_text", "visual_click", "visual_drag", "drag", "move", "scroll")
+            op not in ("click", "click_idx", "click_text", "visual_click", "visual_drag", "drag", "move", "scroll", "click_template")
             or step["pointer"] not in ("auto", "virtual", "transient", "system")
         ):
             raise ValueError("点击可选 pointer=auto/virtual/transient/system。")
@@ -719,6 +808,11 @@ def _foreground_root() -> int:
     """UIA can activate a child HWND. GA_ROOT never follows a modal owner."""
     api = ctypes.windll.user32
     hwnd = int(api.GetForegroundWindow() or 0)
+    for _ in range(5):  # snap/focus transitions briefly report NULL
+        if hwnd:
+            break
+        time.sleep(0.04)
+        hwnd = int(api.GetForegroundWindow() or 0)
     if hwnd and hasattr(api, "GetAncestor"):
         root = api.GetAncestor(hwnd, 2)
         if type(root) is int and root:
@@ -1056,6 +1150,9 @@ def _step_guard(cfg, step, idx, owner):
             # One-shot binding to this exact step. Never cache across a dispatch.
             cfg["_resolved_step"] = (step, parent, root)
         return None
+    modal_err = _modal_block(cfg, step, idx, parent, fg)
+    if modal_err:
+        return modal_err
     allowed = False
     if child and child != root:
         # 显式指定了子弹窗标题时，确认该子弹窗已出现
@@ -1254,6 +1351,26 @@ def _fresh_target(owner, cfg, step):
         owner.checked_epoch = epoch
         return True
 
+
+
+def _click_effect_check(step, x, y, do_click):
+    """Optional generic post-click verification: diff a small region around
+    the point before/after; report [CLICK_NO_EFFECT] instead of fake success."""
+    if not step.get("verify_effect"):
+        return do_click()
+    region = (max(0, x - 140), max(0, y - 100), x + 140, y + 100)
+    before, _, _ = _grab_gray(region)
+    out = do_click()
+    _sleep_interruptible(0.25)
+    after, _, _ = _grab_gray(region)
+    import numpy as np
+    ratio = float((np.abs(after - before) > 12).mean()) if before.shape == after.shape else 1.0
+    if ratio < 0.001:
+        raise RuntimeError(
+            f"[CLICK_NO_EFFECT] 点击 ({x},{y}) 后目标区域无可见变化 "
+            f"(diff={ratio:.4f})，可能未命中或目标不响应合成点击；"
+            "换 pointer='system'、hover 后再点、或核对坐标后重试，勿盲目重放。")
+    return f"{out}, effect_diff={ratio:.3f}"
 
 def _fast_click(desktop: Any, owner: Any, step: dict[str, Any], wait_after: float) -> str:
     """低延迟点击实现：保留边界校验、移动对齐与控制权检查，支持自定义 wait_after。"""
@@ -1886,13 +2003,24 @@ def _run_nested_steps(
     for s_idx, sub in enumerate(steps, start=1):
         escape_guard.check()
         owner.checkpoint_current()
+        skip_err = _skip_state_invalid(ctx_cfg, sub)
+        if skip_err:
+            raise _BatchYield(f"{skip_err} ({label})")
         if sub["op"] != "switch":
             err = _step_guard(ctx_cfg, sub, s_idx, owner)
             if err:
                 if _cooperating(owner) and err.startswith("[FOCUS_CHANGED]"):
                     raise _BatchYield(f"{err} ({label})")
                 raise RuntimeError(f"{label}: {err}")
-        summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
+        try:
+            summary = _run_step(desktop, owner, sub, ctx_cfg=ctx_cfg, depth=depth + 1)
+        except (EscapeAbortedError, ControlBlocked, _BatchYield):
+            raise
+        except Exception as exc:
+            if sub.get("on_error") != "skip":
+                raise
+            ctx_cfg["skip_pending_state_check"] = s_idx
+            summary = f"SKIPPED({sub['op']}, on_error=skip): {exc}（下一步派发前校验前台状态）"
         ctx_cfg["last_shortcut"] = sub["op"] == "shortcut"
         results.append(summary)
     return results
@@ -1961,6 +2089,198 @@ def _set_number(desktop, owner, hwnd, step):
     raise _BatchYield("[ACTION_UNCERTAIN] 数字未确认，未提交对话框。")
 
 
+
+# --- Local template matching (self-drawn canvases: eNSP etc.) -------------
+# Templates live ONLY in process memory: max 8, each <=512x512, TTL 600s,
+# purged on access. Nothing is written to disk, so no local space is used.
+_TEMPLATE_STORE: dict[str, tuple[Any, float]] = {}
+_TEMPLATE_TTL = 600.0
+_TEMPLATE_MAX = 8
+
+
+def _template_purge() -> None:
+    now = time.monotonic()
+    for k in [k for k, (_, exp) in _TEMPLATE_STORE.items() if exp <= now]:
+        _TEMPLATE_STORE.pop(k, None)
+    while len(_TEMPLATE_STORE) > _TEMPLATE_MAX:
+        _TEMPLATE_STORE.pop(next(iter(_TEMPLATE_STORE)), None)
+
+
+def _parse_region4(value: Any, name: str = "region") -> tuple[int, int, int, int]:
+    if isinstance(value, str):
+        value = json.loads(value)
+    if (not isinstance(value, (list, tuple)) or len(value) != 4
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in value)):
+        raise ValueError(f"{name} 必须是 [left, top, right, bottom] 整数。")
+    l, t, r, b = value
+    if r <= l or b <= t:
+        raise ValueError(f"{name} 右下角必须大于左上角。")
+    return l, t, r, b
+
+
+def _validate_template_step(step: dict[str, Any], i: int) -> None:
+    op = step["op"]
+    if "region" in step:
+        _parse_region4(step["region"], f"第 {i} 步 {op}.region")
+    if op == "capture_template":
+        l, t, r, b = _parse_region4(step.get("region"), f"第 {i} 步 capture_template.region")
+        if r - l > 512 or b - t > 512 or r - l < 4 or b - t < 4:
+            raise ValueError("capture_template.region 宽高需在 4–512px（模板只存内存）。")
+        if not str(step.get("name") or "template").strip():
+            raise ValueError("capture_template.name 不能为空。")
+    if op in ("click_template", "wait_template", "hover"):
+        if "threshold" in step:
+            th = step["threshold"]
+            if isinstance(th, bool) or not isinstance(th, (int, float)) or not 0.5 <= th <= 1.0:
+                raise ValueError(f"第 {i} 步 {op}.threshold 需在 0.5–1.0。")
+        if "timeout" in step and not 0 <= _parse_wait(step["timeout"]) <= 10:
+            raise ValueError(f"第 {i} 步 {op}.timeout 需在 0–10 秒。")
+        b64 = step.get("template_b64")
+        if b64 is not None and (not isinstance(b64, str) or len(b64) > 350_000):
+            raise ValueError("template_b64 需为 ≤256KB 的 base64 图片字符串。")
+    if op == "hover":
+        if step.get("loc") is not None:
+            _parse_point(step["loc"], f"第 {i} 步 hover.loc")
+        elif not (step.get("name") or step.get("template_b64")):
+            raise ValueError("hover 需要 loc=[x,y] 或模板 name/template_b64。")
+        ms = step.get("duration_ms", 300)
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not 0 <= ms <= 5000:
+            raise ValueError("hover.duration_ms 需在 0–5000。")
+    if op in ("click_template", "wait_template") and not (step.get("name") or step.get("template_b64")):
+        raise ValueError(f"{op} 需要模板 name（先 capture_template）或 template_b64。")
+
+
+def _grab_gray(region: tuple[int, int, int, int] | None):
+    """In-memory screen grab -> (float32 gray array, origin_x, origin_y)."""
+    import numpy as np
+    from PIL import ImageGrab
+    escape_guard.check()
+    if region is not None:
+        img = ImageGrab.grab(bbox=region)
+        ox, oy = region[0], region[1]
+    else:
+        img = ImageGrab.grab()
+        ox, oy = 0, 0
+    return np.asarray(img.convert("L"), dtype=np.float32), ox, oy
+
+
+def _template_array(step: dict[str, Any]):
+    """Resolve template pixels from memory store or inline base64 (no disk)."""
+    import numpy as np
+    b64 = step.get("template_b64")
+    if b64:
+        import base64
+        raw = base64.b64decode(b64, validate=True)
+        if len(raw) > 262_144:
+            raise ValueError("template_b64 解码后超过 256KB。")
+        img = PILImage.open(io.BytesIO(raw))
+        img.load()
+        if img.width > 512 or img.height > 512 or img.width < 4 or img.height < 4:
+            raise ValueError("模板图片宽高需在 4–512px。")
+        return np.asarray(img.convert("L"), dtype=np.float32)
+    _template_purge()
+    name = str(step.get("name") or "template")
+    hit = _TEMPLATE_STORE.get(name)
+    if hit is None:
+        raise RuntimeError(
+            f"[TEMPLATE_MISSING] 内存中没有模板 {name!r}（未 capture 或已过期清理）。"
+            "先 capture_template(name, region=[l,t,r,b]) 再匹配；模板不落盘。")
+    return hit[0]
+
+
+def _match_template(img, tpl) -> tuple[float, int, int]:
+    """Normalized cross-correlation via FFT; returns (score, x, y) top-left.
+
+    Local numpy only, no vision model: full-screen typically tens of ms.
+    """
+    import numpy as np
+    ih, iw = img.shape
+    th, tw = tpl.shape
+    if th > ih or tw > iw:
+        raise ValueError(f"模板 {tw}x{th} 大于搜索区域 {iw}x{ih}。")
+    if iw * ih > 600_000 and th >= 16 and tw >= 16:
+        # Coarse-to-fine: half-res FFT search, then exact full-res refine
+        # in a +-4px window. Keeps full-screen matching in tens of ms.
+        import numpy as np
+        def _half(a):
+            h, w = a.shape[0] // 2 * 2, a.shape[1] // 2 * 2
+            return a[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3)).astype(np.float32)
+        small_img = _half(img)
+        small_tpl = _half(tpl)
+        coarse_score, sx, sy = _match_template(small_img, small_tpl)
+        if coarse_score < 0.7:
+            pass  # fall through to exact full-res FFT below
+        else:
+            best = (-1.0, min(iw - tw, sx * 2), min(ih - th, sy * 2))
+            t = tpl - tpl.mean()
+            t_norm = float(np.sqrt((t * t).sum())) or 1.0
+            for yy in range(max(0, sy * 2 - 4), min(ih - th, sy * 2 + 4) + 1):
+                for xx in range(max(0, sx * 2 - 4), min(iw - tw, sx * 2 + 4) + 1):
+                    patch = img[yy:yy + th, xx:xx + tw]
+                    pc = patch - patch.mean()
+                    denom = float(np.sqrt((pc * pc).sum())) * t_norm
+                    score = float((pc * t).sum() / denom) if denom > 1e-6 else 0.0
+                    if score > best[0]:
+                        best = (score, xx, yy)
+            return best
+    t = tpl - tpl.mean()
+    t_norm = float(np.sqrt((t * t).sum()))
+    if t_norm < 1.0:
+        raise ValueError("模板近乎纯色，无法可靠匹配；请框选带纹理/文字的区域。")
+    fh, fw = ih + th, iw + tw
+    corr = np.fft.irfft2(
+        np.fft.rfft2(img, (fh, fw)) * np.fft.rfft2(t[::-1, ::-1], (fh, fw)), (fh, fw)
+    )[th - 1:ih, tw - 1:iw]
+    # Local window sums via integral image for per-window variance.
+    integ = np.zeros((ih + 1, iw + 1), dtype=np.float64)
+    integ[1:, 1:] = np.cumsum(np.cumsum(img, 0, dtype=np.float64), 1, dtype=np.float64)
+    integ2 = np.zeros((ih + 1, iw + 1), dtype=np.float64)
+    integ2[1:, 1:] = np.cumsum(np.cumsum(img.astype(np.float64) ** 2, 0), 1)
+    def _win(ii):
+        return (ii[th:, tw:] - ii[:-th, tw:] - ii[th:, :-tw] + ii[:-th, :-tw])
+    n = float(th * tw)
+    local_var = _win(integ2) - _win(integ) ** 2 / n
+    np.maximum(local_var, 0.0, out=local_var)
+    denom = np.sqrt(local_var) * t_norm
+    score = np.divide(corr, denom, out=np.zeros_like(corr, dtype=np.float64),
+                      where=denom > 1e-6)
+    idx = int(np.argmax(score))
+    y, x = divmod(idx, score.shape[1])
+    return float(score[y, x]), int(x), int(y)
+
+
+def _wait_template_match(step: dict[str, Any], owner: Any):
+    """Poll local matching until threshold or timeout (default 3s, cap 10s).
+
+    Returns (score, cx, cy, elapsed_ms, tpl_w, tpl_h); raises on timeout
+    with the best score seen so the model can tell 'absent' from 'close'.
+    """
+    tpl = _template_array(step)
+    th, tw = tpl.shape
+    region = _parse_region4(step["region"]) if step.get("region") is not None else None
+    threshold = float(step.get("threshold", 0.9))
+    timeout = min(10.0, _parse_wait(step.get("timeout"), 3.0))
+    start = time.monotonic()
+    deadline = start + timeout
+    best = -1.0
+    while True:
+        escape_guard.check()
+        owner.checkpoint_current()
+        img, ox, oy = _grab_gray(region)
+        score, x, y = _match_template(img, tpl)
+        best = max(best, score)
+        if score >= threshold:
+            return (score, ox + x + tw // 2, oy + y + th // 2,
+                    (time.monotonic() - start) * 1000.0, tw, th)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"[TEMPLATE_NOT_FOUND] {timeout:.1f}s 内未匹配到模板"
+                f"（最佳分数 {best:.3f} < 阈值 {threshold}）。"
+                "目标可能未出现/已变化；可 hover 触发菜单后重试、缩小 region、"
+                "或重新 capture_template。低分不点击。")
+        _sleep_interruptible(0.03)
+
+
 def _run_step(
     desktop: Any,
     owner: Any,
@@ -1986,7 +2306,7 @@ def _run_step(
     _charge_op(cfg, 1)
 
     if op in {"click", "click_idx", "pick_item", "click_text", "invoke_text", "expand_text", "set_value",
-              "verify_path", "verify", "fill", "activate", "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move"}:
+              "verify_path", "verify", "fill", "activate", "graphic", "set_number", "point", "select_cell", "read_cells", "paste_grid", "paste", "type", "shortcut", "scroll", "drag", "move", "hover", "click_template"}:
         bound = step.get("window") or cfg.get("default_window")
         fg = _settled_front(owner) if bound else _foreground_root()
         resolved = cfg.pop("_resolved_step", None)
@@ -2256,18 +2576,89 @@ def _run_step(
                 escape_guard.check()
                 time.sleep(0.025)
 
+    if op == "capture_template":
+        region = _parse_region4(step.get("region"), "capture_template.region")
+        arr, _, _ = _grab_gray(region)
+        if float(arr.std()) < 1.0:
+            raise ValueError("capture_template 框选区域近乎纯色，无法可靠匹配；请框带纹理/文字处。")
+        _template_purge()
+        name = str(step.get("name") or "template")
+        _TEMPLATE_STORE[name] = (arr, time.monotonic() + _TEMPLATE_TTL)
+        _template_purge()
+        return (f"capture_template({name!r}, {arr.shape[1]}x{arr.shape[0]}, "
+                f"memory={arr.nbytes // 1024}KB, ttl={int(_TEMPLATE_TTL)}s, disk=0)")
+
+    if op == "wait_template":
+        score, cx, cy, ms, tw, th = _wait_template_match(step, owner)
+        return f"wait_template(found@({cx},{cy}), score={score:.3f}, {ms:.0f}ms, tpl={tw}x{th})"
+
+    if op == "click_template":
+        score, cx, cy, ms, tw, th = _wait_template_match(step, owner)
+        off = step.get("offset")
+        if off is not None:
+            dx, dy = _parse_point(off, "click_template.offset")
+            cx, cy = cx + dx, cy + dy
+        click_step = {
+            "op": "click", "loc": [cx, cy],
+            "button": step.get("button", "left"),
+            "clicks": step.get("clicks", 1),
+            "pointer": step.get("pointer", "transient"),
+            "_bound_hwnd": _foreground_root_stable(),
+        }
+        out = _click_effect_check(step, cx, cy, lambda: _fast_click(desktop, owner, click_step, wait_after))
+        return f"click_template(@({cx},{cy}), score={score:.3f}, match={ms:.0f}ms, {out})"
+
+    if op == "hover":
+        if step.get("loc") is not None:
+            hx, hy = _parse_point(step["loc"], "hover.loc")
+            note = ""
+        else:
+            score, hx, hy, ms, tw, th = _wait_template_match(step, owner)
+            note = f", score={score:.3f}, match={ms:.0f}ms"
+        desktop._validate_screen_point(hx, hy)
+        _shared(owner)
+        owner.checkpoint_current()
+        activity.update(hit={"x": hx, "y": hy, "pulse": False})
+        uia.SetCursorPos(hx, hy)
+        uia.AbsoluteMouseEvent(0, hx, hy)
+        owner.record_step_current()
+        dwell = min(5000.0, max(0.0, float(step.get("duration_ms", 300)))) / 1000.0
+        if dwell > 0:
+            _sleep_interruptible(dwell)
+        owner.checkpoint_current()
+        return f"hover({hx},{hy}, dwell={int(dwell * 1000)}ms{note})"
+
     if op == "visual_click":
         target = str(step.get("target") or "").strip()
         if not target:
             raise ValueError("visual_click 操作缺少 'target' 目标描述。")
         _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
-        active_hwnd = eff_hwnd or fg or _foreground_root_stable()
+        active_hwnd = eff_hwnd or _foreground_root_stable()
         warning = input_warning(active_hwnd) if active_hwnd else ""
         if warning:
             raise _BatchYield(warning)
         res = vision_cerebellum.locate_target(target, region=eff_region)
         if not res["found"]:
-            raise RuntimeError(f"visual_click 未在画面中找到 {target!r} ({res['note']}, {res['elapsed']}s)。")
+            raise RuntimeError(
+                f"visual_click 未在画面中找到 {target!r} ({res['note']}, {res['elapsed']}s)。"
+                "[VISUAL_RECOVERY] 目标可能在折叠的功能区组/下拉面板里：先 click_text 点开折叠组"
+                "（如 Excel 字体组折叠成单个'字体'按钮）再找；广告/侧边面板遮挡时先关闭；"
+                "或给本步设 on_error='skip' 让整批继续。")
+        _refine_note = ""
+        if eff_region is None and step.get("refine", True):
+            # 全屏截图被压到 1280 宽送视觉模型，坐标误差可达数十像素；
+            # 对首次定位点裁 360x360 小图复核（不降采样），用复核坐标点击。
+            _cx, _cy = res["x"], res["y"]
+            _crop = [max(0, _cx - 180), max(0, _cy - 180), _cx + 180, _cy + 180]
+            try:
+                _r2 = vision_cerebellum.locate_target(target, region=_crop)
+            except Exception:
+                _r2 = None
+            if _r2 and _r2.get("found"):
+                _dx, _dy = _r2["x"] - _cx, _r2["y"] - _cy
+                if abs(_dx) <= 180 and abs(_dy) <= 180:
+                    _refine_note = f", refined=({_cx},{_cy})->({_r2['x']},{_r2['y']})"
+                    res = dict(res, x=_r2["x"], y=_r2["y"])
         click_step = {
             "op": "click",
             "loc": [res["x"], res["y"]],
@@ -2276,8 +2667,39 @@ def _run_step(
             "pointer": step.get("pointer", "transient"),
             "_bound_hwnd": active_hwnd,
         }
-        out = _fast_click(desktop, owner, click_step, wait_after)
-        return f"visual_click({target!r}@{res['x']},{res['y']}, {res['elapsed']}s, {out})"
+        # UIA name check: similar icons (fill vs font color) get confused by
+        # vision; report the hit control's name and warn on semantic clash.
+        hit_name = ""
+        try:
+            _hit = uia.ControlFromPoint(res["x"], res["y"])
+            if _hit is not None:
+                hit_name = str(getattr(_hit, "Name", "") or "").strip()
+                _parent = _hit.GetParentControl()
+                if not hit_name and _parent is not None:
+                    hit_name = str(getattr(_parent, "Name", "") or "").strip()
+        except Exception:
+            hit_name = ""
+        _pairs = (("填充", "字体颜色"), ("字体颜色", "填充"), ("fill", "font color"), ("font color", "fill"),
+                  ("最大化", "还原"), ("maximize", "restore"))
+        _clash = next((b for a, b in _pairs if a in target.lower() and b in hit_name.lower()), "")
+        if not _clash:
+            # Palette cells are dense; vision can be off by one cell
+            # (blue -> yellow). If target names a color and the hit UIA
+            # control names a different color, refuse the click.
+            _colors = {"蓝": "blue", "绿": "green", "橙": "orange", "黄": "yellow",
+                       "红": "red", "白": "white", "黑": "black", "紫": "purple",
+                       "粉": "pink", "灰": "gray", "棕": "brown", "青": "cyan"}
+            _want = {c for c in _colors if c in target} | {c for c, e in _colors.items() if e in target.lower()}
+            _got = {c for c in _colors if c in hit_name} | {c for c, e in _colors.items() if e in hit_name.lower()}
+            if _want and _got and not (_want & _got):
+                _clash = "/".join(sorted(_got))
+        if _clash:
+            raise RuntimeError(
+                f"[VISUAL_MISMATCH] visual_click 目标 {target!r} 命中的 UIA 控件名为 {hit_name!r}，"
+                f"含 {_clash!r}，疑似点混相近图标，已取消点击。核对坐标/改用 click_text 后重试。")
+        out = _click_effect_check(step, res["x"], res["y"], lambda: _fast_click(desktop, owner, click_step, wait_after))
+        _hit_note = f", uia_hit={hit_name!r}" if hit_name else ""
+        return f"visual_click({target!r}@{res['x']},{res['y']}, {res['elapsed']}s{_refine_note}{_hit_note}, {out})"
 
     if op == "visual_drag":
         from_target = str(step.get("from_target") or "").strip()
@@ -2287,7 +2709,7 @@ def _run_step(
         if not (from_target or from_loc_raw) or not (to_target or to_loc_raw):
             raise ValueError("visual_drag 需要起点(from_target/from_loc)与终点(to_target/loc)。")
         _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
-        active_hwnd = eff_hwnd or fg or _foreground_root_stable()
+        active_hwnd = eff_hwnd or _foreground_root_stable()
         warning = input_warning(active_hwnd) if active_hwnd else ""
         if warning:
             raise _BatchYield(warning)
@@ -2333,7 +2755,7 @@ def _run_step(
         key = str(step.get("as") or step.get("name") or "").strip()
         must_pass = _as_bool(step.get("must_pass", False), "must_pass")
         _, eff_hwnd, eff_region = _resolve_step_scope(step, cfg)
-        active_hwnd = eff_hwnd or fg or _foreground_root_stable()
+        active_hwnd = eff_hwnd or _foreground_root_stable()
         warning = input_warning(active_hwnd) if active_hwnd else ""
         if warning:
             raise _BatchYield(warning)
@@ -3325,9 +3747,36 @@ def _run_step(
             _sleep_interruptible(wait_after)
         return f"switch({live_title})"
 
+    if op == "maximize_window":
+        # State-aware maximize: clicking the caption button toggles
+        # restore when already maximized, and win+arrow triggers Snap
+        # Assist. Check IsZoomed first; ShowWindow(SW_MAXIMIZE) otherwise.
+        name = str(step.get("name") or step.get("window") or cfg.get("default_window") or "").strip()
+        owner.checkpoint_current()
+        if name:
+            hwnd, title, _ = resolve_window_hwnd(name)
+        else:
+            hwnd = _foreground_root_stable()
+            title = surface_title(hwnd) if hwnd else ""
+        if not hwnd:
+            raise RuntimeError("maximize_window 未找到目标窗口。")
+        user32 = ctypes.windll.user32
+        if user32.IsZoomed(ctypes.c_void_p(int(hwnd))):
+            owner.record_step_current()
+            return f"maximize_window({title or name}, already_maximized)"
+        _activate_document(desktop, owner, hwnd, name or title, cfg, 0.5)
+        user32.ShowWindow(ctypes.c_void_p(int(hwnd)), 3)  # SW_MAXIMIZE
+        _sleep_interruptible(0.3)
+        owner.record_step_current()
+        live_title = surface_title(hwnd) or title or name
+        cfg["default_window"] = live_title
+        cfg["last_input_hwnd"] = hwnd
+        zoomed = bool(user32.IsZoomed(ctypes.c_void_p(int(hwnd))))
+        return f"maximize_window({live_title}, maximized={zoomed})"
+
     raise ValueError(
-        f"不支持的操作类型 op={op!r}，可选: ensure_window/expect/read/yield/click/click_idx/click_text/"
-        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/point/type/paste/paste_grid/select_cell/read_cells/shortcut/scroll/wait/switch。"
+        f"不支持的操作类型 op={op!r}，可选: ensure_window/maximize_window/expect/read/yield/click/click_idx/click_text/"
+        "wait_text/invoke_text/expand_text/set_value/if_text/while_not_text/drag/move/point/type/paste/paste_grid/select_cell/read_cells/shortcut/scroll/wait/switch/capture_template/wait_template/click_template/hover。"
     )
 
 
@@ -3505,11 +3954,11 @@ def register(mcp, *, get_desktop, get_analytics):
             "Bind the full window title via window, use return_state=True and wait_settled=True for UIA diffs, "
             "and use screenshot_after=True on demand (~64KB 2x preview by default; pass inline_max_bytes=0 or region=[l,t,r,b] for full-res inspection).\n"
             "Core steps=[{\"op\": ...}]:\n"
-            "- Window & wait: ensure_window(name,launch=True), switch(name), await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
+            "- Window & wait: ensure_window(name,launch=True), switch(name), maximize_window(name) [state-aware: skips if already maximized; never click the caption maximize button or use win+arrow], await_window(name,owned,check), wait_text(text), expect(text/absent), wait(duration)\n"
             "- Semantic UIA: invoke_text(text), click_idx(index,rev), click_text(text), activate(role,text), fill(text,value), verify(role,text[,value,selected]), set_value(text/index,value), pick_item(text)\n"
             "- Tiered pointer & input (UIA-first zero cursor interference; safe transient cursor with instant restore for canvases/drags; pointer='virtual' forbids physical cursor): "
             "click(loc,button,clicks), drag(from_loc,loc,duration), scroll(loc,direction,wheel_times), move(loc), paste(text,clear,press_enter), shortcut(keys='ctrl+s' or ['alt','h','b','a']), type(loc,text)\n"
-            "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text readout, visual_click(target)/visual_drag(from_target,to_target)/visual_check(question) (optional vision API), if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
+            "- Read & flow: read(as,section,scroll_if_missing), read_ocr(region,with_coords,as) for plain-text readout, visual_click(target)/visual_drag(from_target,to_target)/visual_check(question) (optional vision API); any step may set on_error=skip to continue past its failure (default abort; foreground state is re-validated before the next step), blind-input steps (shortcut/type/paste/select_cell) are blocked with [MODAL_DIALOG] while a modal dialog blocks the bound window - handle the dialog with named-control steps or mark the step allow_dialog=true, if_text, while_not_text, yield; tables: select_cell(cell,sheet), paste_grid(start,rows,sheet), read_cells(cells/range,sheet); graphics: graphic.\n"
             "- Safety: elevated/UIPI windows require human approval via reviewed_pointer or pointer_begin/pointer_send/pointer_end. "
             "Set release_after=True on the final Batch. Stop immediately on [ESC_ABORT]; verify state before retrying on [ACTION_UNCERTAIN]."
         ),
@@ -3647,6 +4096,7 @@ def register(mcp, *, get_desktop, get_analytics):
         aborted_reason: str | None = None
         yielded_reason: str | None = None
         failed_count = 0
+        skipped_steps: list[int] = []
         esc_aborted = False
 
         # 清理历史 Esc 低位状态与粘性取消标志；如当前正按住 Esc 则直接退出控制
@@ -3751,7 +4201,11 @@ def register(mcp, *, get_desktop, get_analytics):
                     and isinstance(raw_sc, str)
                     and raw_sc.strip().lower().startswith("win+")
                 )
-                if not dialog_probe and not is_win_global_shortcut and step["op"] not in ("switch", "ensure_window", "await_window"):
+                skip_err = _skip_state_invalid(ctx_cfg, step)
+                if skip_err:
+                    aborted_reason = skip_err
+                    break
+                if not dialog_probe and not is_win_global_shortcut and step["op"] not in ("switch", "ensure_window", "await_window", "maximize_window"):
                     try:
                         err = _step_guard(ctx_cfg, step, idx, owner)
                     except (EscapeAbortedError, ControlBlocked, _BatchYield):
@@ -3791,8 +4245,47 @@ def register(mcp, *, get_desktop, get_analytics):
                 ctx_cfg["opens_dialog"] = (step["op"] == "activate" and step.get("role") == "Button"
                                            and following.get("op") == "await_window" and bool(following.get("check")))
                 fg_before_step = _foreground_root()
+                # Popup hygiene: a leftover dropdown/palette eats the next
+                # click (first click only closes it). For steps that clearly
+                # target the main window, close a verified owned menu first.
+                popup_note = ""
                 try:
-                    summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0)
+                    bound_hwnd = ctx_cfg.get("last_input_hwnd")
+                    if (bound_hwnd and fg_before_step and fg_before_step != bound_hwnd
+                            and menu_of(bound_hwnd, fg_before_step)
+                            and step["op"] in ("select_cell", "paste_grid", "read_cells")):
+                        desktop.shortcut("escape")
+                        _sleep_interruptible(0.15)
+                        popup_note = " [popup_closed_first]"
+                except Exception:
+                    pass
+                # Bare-letter shortcut guard: alt,h,f,c split across steps
+                # gets typed into the cell when focus is an editor and no
+                # keytip/menu is active. Refuse instead of corrupting data.
+                if step["op"] == "shortcut":
+                    _keys = step.get("keys") or step.get("shortcut") or ""
+                    if isinstance(_keys, str) and len(_keys.strip()) == 1 and _keys.strip().isalpha():
+                        try:
+                            _focus = uia.GetFocusedControl()
+                            _ftype = _focus.ControlTypeName if _focus else ""
+                        except Exception:
+                            _ftype = ""
+                        _menu_open = bool(fg_before_step and ctx_cfg.get("last_input_hwnd")
+                                          and fg_before_step != ctx_cfg.get("last_input_hwnd")
+                                          and menu_of(ctx_cfg["last_input_hwnd"], fg_before_step))
+                        if _ftype in ("EditControl", "DocumentControl") and not _menu_open:
+                            raise _BatchYield(
+                                "[BARE_KEY_GUARD] 焦点在编辑控件且无菜单/keytip 激活，"
+                                f"裸字母快捷键 {_keys!r} 会被打进内容，已拦截。"
+                                "改用 invoke_text/click_text，或先确认功能区 keytip 已激活再发序列。")
+                if not ctx_cfg.get("default_window"):
+                    modal_err = _modal_block(ctx_cfg, step, idx,
+                                             ctx_cfg.get("last_input_hwnd"),
+                                             _foreground_root())
+                    if modal_err:
+                        raise _BatchYield(modal_err)
+                try:
+                    summary = _run_step(desktop, owner, step, ctx_cfg=ctx_cfg, depth=0) + popup_note
                 except _BatchYield as exc:
                     # Some native providers block Invoke until a modal is dismissed.
                     # Only advance to a final, explicitly requested read-only assertion.
@@ -3841,6 +4334,11 @@ def register(mcp, *, get_desktop, get_analytics):
             except ControlBlocked:
                 raise
             except Exception as exc:
+                if step.get("on_error") == "skip":
+                    skipped_steps.append(idx)
+                    ctx_cfg["skip_pending_state_check"] = idx
+                    done_summaries.append(f"{idx}. SKIPPED({step['op']}, on_error=skip): {exc}（下一步派发前校验前台状态）")
+                    continue
                 failed_count += 1
                 msg = f"第 {idx} 步 ({step['op']}) 失败: {exc}"
                 done_summaries.append(f"{idx}. FAILED({step['op']}): {exc}")
@@ -3853,7 +4351,7 @@ def register(mcp, *, get_desktop, get_analytics):
             esc_aborted = True
 
         # 只有零中止、零失败、零暂停且无 Esc 急停才算真正成功（严禁部分失败误覆盖好配方！）
-        succeeded = (aborted_reason is None) and (failed_count == 0) and (yielded_reason is None) and (not esc_aborted)
+        succeeded = (aborted_reason is None) and (failed_count == 0) and (not skipped_steps) and (yielded_reason is None) and (not esc_aborted)
 
         # 若触发物理 Esc 急停，跳过一切后续状态抓取、截图和配方写入，立即返回
         if esc_aborted:
@@ -4072,6 +4570,8 @@ def register(mcp, *, get_desktop, get_analytics):
                 base = f"Batch 部分失败 ({failed_count} 步失败, {len(done_summaries)}/{len(parsed_steps)} 步, {timing})"
             else:
                 base = f"Batch 完成 ({len(done_summaries)}/{len(parsed_steps)} 步, {timing})"
+            if skipped_steps:
+                base += f" [skipped_steps={skipped_steps}]"
             if ctx_cfg.get("submission_observed"):
                 base += "\n[VERIFY_RESULT] 已见目标窗口，仍需核对实际内容。保存时用 verify_path 验证目录与文件名，勿重复提交。"
             if succeeded and ctx_cfg.get("submitted_hwnd"):
