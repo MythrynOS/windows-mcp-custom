@@ -3,6 +3,38 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.4 · 2027-01-01（QQ Ctrl+C 崩溃根因修复 + X11 socket 守护 + AT-SPI 语义动作 / 剪贴板 / 应用启动）
+
+按用户反馈「修改 QQ 操作后复制或按 Ctrl+C，QQ 界面断开、整个桌面受影响、QQ 进程被关」先取证再修复，同时补强 QQ / 浏览器 / Linux 系统 / 其他软件的操控能力。
+
+### 一、QQ Ctrl+C 崩溃根因（已定位到指令级并真机验证）
+
+1. **崩溃现场**：`~/.cache/linuxqq-wayland-fix/crash/` 2026-12-26 / 12-29 / 12-31 的 tombstone 全部是同一签名：`wrapper.node+0x667676f`，`SIGSEGV (SEGV_MAPERR) fault addr=0xe8`；Crashpad 12-26 两次同样。
+2. **反汇编定位**：对 `~/.local/opt/qq/app/resources/app/wrapper.node` 0x6676750 处反汇编：`push...; call XInitThreads; call XOpenDisplay(NULL); mov %rax,%r14; mov 0xe8(%rax),%rax`——`XOpenDisplay(NULL)` 返回 NULL 后直接解引用 0xe8 崩溃。即 QQ 剪贴板仍是 X11 实现（`qq-fixed --doctor` 也确认 `XSetSelectionOwner`），复制/Ctrl+C 时起的 X11 剪贴板线程拿不到 display。
+3. **为什么拿不到 display**：本机 Hyprland rootless Xwayland 只发布 `/tmp/.X11-unix/X3_`；`/usr/lib/tmpfiles.d/x11.conf` 的 `D /tmp/.X11-unix 1777 root root 1h` 会清理超过 1 小时的非 live socket 条目（live socket 跳过，**符号链接不跳过**）。`qq-fixed` 只在启动瞬间建 `X3 -> X3_`；链接被清理或外部删除后，QQ 运行一段时间再复制即崩。12-29、12-31 的崩溃都在 X11 模式启动数小时后；今天 14:37 启动的 QQ 在 22:34 前 `X3` 链接也处于缺失状态，是本次能复现/验证的关键。此前 qq-fixed 注释把根因归到 Wayland + clipbridge，属于误判（崩点不在 clipbridge 而在 QQ 自己的 `XOpenDisplay`）。
+4. **修复**：
+   - `~/.local/bin/qq-fixed`（备份 `~/.local/bin/qq-fixed.bak-x11socket-20270101-224105`）：`fix_x_socket` 处理断链；新增 `watch_x_socket`，`exec` 后以 `$$`（即 QQ 主进程 PID）为生命周期，每 2s 补齐链接；更新根因注释；`--doctor` 修正 X11 模式「没有注入」误报（X11 模式按设计跳过 wl-portal/clipbridge），新增 X11 socket 可连接检查。
+   - 新增用户级 systemd 服务 `xwayland-x11-socket-link.service`（`~/.local/bin/xwayland-x11-socket-link`，已 enable --now）：每 2s 仅为当前 UID 的 `X*_` socket 维护 `Xn -> Xn_`；即使 QQ 未启动也保护 WPS/其他 X11 应用。
+   - MCP 新增 `x11socket.py`：`input.key` / `input.paste` 发送前自动 `ensure_display_socket()`；`desktop_state` 返回 `x11_socket` 并在缺失时自动补齐。
+5. **真机验证**：
+   - `qq-fixed --doctor`：19 通过 / 6 提醒 / 0 失败（原失败项消除）；删除 `/tmp/.X11-unix/X3` 后服务 1s 内重建，`xdpyinfo -display :3` 正常。
+   - 通过 MCP 在 QQ 搜索框：`click_text("搜索")` → `type("lmcp-copy-test", method=paste)` → `ctrl+a` → `ctrl+c`；`wl-paste` 精确得到 `lmcp-copy-test`；QQ PID 135177 存活、窗口仍映射、a11y 正常、tombstone 仍为 13 条（无新增）。测试后清空搜索框、QQ 移回工作区 2、焦点恢复 Capy。
+   - 附带发现：QQ 主窗口按 `Esc` 会把主窗口隐藏/取消映射（实测，非崩溃）；操作 QQ 时不要用 `key esc` 关弹窗；被隐藏可用 `DISPLAY=:3 xdotool windowmap <window-id>` 恢复（本次已恢复）。
+
+### 二、新增/加强的操控能力
+
+1. **AT-SPI 语义动作（QQ / DSH / GTK / Qt / LibreOffice 等）**：新增 `a11y_invoke(text, match?, action?, min_score?, region?, exact?)`、`a11y_set_text(text, value, match?, ...)`，batch 支持 `invoke_text` / `set_text`。worker 支持 `Atspi.Action.do_action`（优先 press/click/activate/open/select/check/uncheck/toggle/doDefault，跳过 showContextMenu）与 `Atspi.EditableText.set_text_contents`（回读验证）；修复 `_dedupe` 误删同名可编辑节点（GTK label 与 text entry 同名重叠时保留 text entry）、无 extents 节点被丢弃、`_target_bounds` 指定 match 找不到窗口时误用活动窗口 bounds 的问题；`node_texts`/`set_text` 改用 `Atspi.Text.*` 正确 API。
+   - 实测：`zenity --entry`：`a11y_set_text("hello", "lmcp-set-ok")` → `verified: true`；`a11y_invoke("OK")` 触发 `click`，zenity stdout 输出 `lmcp-set-ok`；batch `set_text`+`invoke_text` 同样成功；QQ `a11y_invoke("搜索", action="activate")` 成功（action=activate）；QQ/DSH a11y 仍正常（129/255 行，~300ms）。
+2. **剪贴板读写**：新增 `clipboard_get(max_chars?)` / `clipboard_set(text)`（wl-paste / wl-copy；`wl-copy` 用 `start_new_session` 驻留，跨命令保持；写入确认已持有）。`input.paste` 复用同一实现。
+3. **应用启动**：新增 `launch_app(command, wait_window?, timeout?)`：字符串按 `shlex` 拆分（不经 shell）、单个 `.desktop` 走 `gtk-launch`，可选轮询等待窗口出现；实测启动 zenity 到窗口出现 218ms。
+4. **浏览器**：当前用户 Chrome 未带 `--force-renderer-accessibility`，AT-SPI 只有 frame，`read_ocr`/`click_text` 自动回退 OCR；键盘快捷键与 OCR 路径正常；需要语义 a11y 时可带该参数重启或 `launch_app` 启动新实例。
+5. **Linux 系统**：X11 socket 守护 + 剪贴板 + 启动应用 + 原有窗口/工作区/输入/截图/OCR/a11y 能力组合；未移植的仍是上游协作 HUD/自动续跑/if_text/while_not_text/graphic/verify_path/await_window 等。
+
+### 三、自测
+
+- `selftest` **21/21 PASS**（原 17 项 + X11 socket 自愈守护 / Batch 1.5.4 语义动作归一化 / 剪贴板读取接口 / a11y 目标窗口 bounds 判定）。
+- 注意：测试期间曾临时覆盖系统剪贴板，原剪贴板文本（一段关于 Muse 的文字）在恢复时因 `wl-copy` 子进程随命令退出未能保留；当前剪贴板已清空。
+
 ## linux-v1.5.3 · 2027-01-01（Excel/LibreOffice Calc 真机延迟测试：a11y 大表卡死修复 + OCR 编号折叠匹配）
 
 按用户要求生成 `~/Downloads/lmcp_excel_latency_test_*.xlsx`（2 sheet、30 行数据 + 公式）并用 LibreOffice Calc 26.8.3 真机打开操作、测完删除；用 MCP stdio 客户端（与 Capy/DSH 同一服务器协议）逐项计时。发现并修复两个新 bug：

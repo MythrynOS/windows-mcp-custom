@@ -24,8 +24,8 @@ _BLIND_INPUT_OPS = frozenset({
 })
 _NO_GUARD_OPS = frozenset({
     "ensure_window", "maximize_window", "switch", "sleep", "wait", "state",
-    "click_text", "wait_text", "visual_click", "visual_drag", "visual_check",
-    "capture_template", "wait_template",
+    "click_text", "invoke_text", "set_text", "wait_text", "visual_click", "visual_drag",
+    "visual_check", "capture_template", "wait_template",
 })
 
 _LAST_SNAP: dict = {"snap": None}
@@ -59,6 +59,10 @@ def _normalize(act: dict) -> dict:
     op = str(a.get("op") or a.get("action") or "").strip().lower()
     if op in ("hotkey", "press"):
         op = "shortcut"
+    if op in ("invoke", "invoke_text", "a11y_invoke"):
+        op = "invoke_text"
+    elif op in ("set_text", "a11y_set_text", "set_value"):
+        op = "set_text"
     if op in ("double_click", "dblclick"):
         op = "click"
         a.setdefault("count", 2)
@@ -100,6 +104,25 @@ def _normalize(act: dict) -> dict:
                     break
         if not a.get("window") and a.get("match"):
             a["window"] = a["match"]
+    elif op == "invoke_text":
+        if not a.get("text"):
+            for k in ("target", "query", "content", "name"):
+                if a.get(k):
+                    a["text"] = a[k]
+                    break
+    elif op == "set_text":
+        if not a.get("text"):
+            for k in ("target", "query", "content", "name"):
+                if a.get(k):
+                    a["text"] = a[k]
+                    break
+        if "value" not in a:
+            for k in ("new_text", "new_value", "content"):
+                if k in a:
+                    a["value"] = a[k]
+                    break
+        if "value" not in a:
+            a["value"] = ""
     elif op == "type":
         if "text" not in a:
             a["text"] = a.get("value", "")
@@ -333,8 +356,9 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
         continue_on_error: bool = False, window: str | None = None,
         state_mode: str = "auto") -> dict:
     """执行动作列表。动作字典支持（别名兼容）：
-    click {x,y|loc,button?,count?} / click_text {text,min_score?,window?,region?} / move {x,y}
-    type {text,delay_ms?,method?:type|paste,modifier?} / paste {text,modifier?}
+    click {x,y|loc,button?,count?} / click_text {text,min_score?,window?,region?}
+    / invoke_text {text,window?,match?,action?,min_score?,exact?} / set_text {text,value,window?,match?}
+    / move {x,y} / type {text,delay_ms?,method?:type|paste,modifier?} / paste {text,modifier?}
     key {name|key} / scroll {dy,dx?,x?,y?,window?} / drag {from,to,button?,duration_ms?}
     hover {x,y|loc|name,duration_ms?} / ensure_window {match|name|window}
     maximize_window {name|window} / wait_text {text,timeout?,interval?,window?,region?}
@@ -423,6 +447,22 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                     step["source"] = res.get("source", "ocr")
                     if res.get("effect_diff") is not None:
                         step["effect_diff"] = res.get("effect_diff")
+                elif op in ("invoke_text", "set_text"):
+                    from . import server as _server
+                    eff_match = act.get("match") or act.get("window") or _bound_match(bound)
+                    if op == "invoke_text":
+                        res = _server.a11y_invoke(
+                            act["text"], match=eff_match, action=act.get("action"),
+                            min_score=act.get("min_score", 0.55),
+                            region=act.get("region"), exact=act.get("exact", False))
+                    else:
+                        res = _server.a11y_set_text(
+                            act["text"], act.get("value", ""), match=eff_match,
+                            min_score=act.get("min_score", 0.55),
+                            region=act.get("region"), exact=act.get("exact", False))
+                    if not res.get("ok"):
+                        raise RuntimeError(res.get("error") or f"{op} 失败")
+                    step["result"] = res
                 elif op == "ensure_window":
                     ens = dstate.ensure_window(act["match"])
                     if not ens.get("ok"):

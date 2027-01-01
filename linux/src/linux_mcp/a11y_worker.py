@@ -104,9 +104,9 @@ def node_texts(node, out, depth=0, deadline=None):
     text = name
     try:
         if not text:
-            n = node.get_character_count()
+            n = Atspi.Text.get_character_count(node)
             if n:
-                text = node.get_text(0, n) or ""
+                text = Atspi.Text.get_text(node, 0, n) or ""
     except Exception:
         pass
     if text.strip() and role not in ("root pane", "application"):
@@ -144,14 +144,17 @@ def extents(node):
 
 def _dedupe(lines):
     """同一节点常被父 link/button 与子 static 各报一次同名文字；
-    文本相同且矩形重叠 ≥60% 时只保留先出现的父节点（保留可点击 role）。"""
+    文本相同且矩形重叠 ≥60% 时只保留一个：可交互/可编辑节点优先于静态标签
+    （GTK 的 label 与 text entry 常同名且重叠，旧版会误删 text entry）。"""
     out = []
     for line in lines:
         text = line["text"]
         x, y, w, h = line["left"], line["top"], line["w"], line["h"]
         area = w * h
+        replaced = False
         dup = False
-        for prev in out[-120:]:
+        for idx in range(len(out) - 1, max(-1, len(out) - 121), -1):
+            prev = out[idx]
             if prev["text"] != text:
                 continue
             px, py, pw, ph = prev["left"], prev["top"], prev["w"], prev["h"]
@@ -159,14 +162,17 @@ def _dedupe(lines):
             iy = max(0, min(py + ph, y + h) - max(py, y))
             inter = ix * iy
             if inter > 0 and inter >= 0.6 * min(pw * ph, area):
+                if line.get("_interactive") and not prev.get("_interactive"):
+                    out[idx] = line
+                    replaced = True
                 dup = True
                 break
-        if not dup:
+        if not dup or (replaced and line not in out):
             out.append(line)
     return out
 
 
-def collect(match, pid=None, bounds=None, max_ms=None):
+def collect(match, pid=None, bounds=None, max_ms=None, with_nodes=False):
     t0 = time.perf_counter()
     max_ms = DEFAULT_MAX_MS if max_ms is None else max(50, int(max_ms))
     deadline = time.monotonic() + max_ms / 1000.0
@@ -195,13 +201,24 @@ def collect(match, pid=None, bounds=None, max_ms=None):
             truncated = True
             break
         ext = extents(node)
-        if ext is None:
-            continue
-        x, y, w, h = ext
+        no_extent = ext is None
+        if no_extent:
+            if not with_nodes:
+                continue
+            x = y = w = h = 0
+        else:
+            x, y, w, h = ext
         line = {"text": text.strip()[:400], "role": role,
                 "left": x, "top": y, "w": w, "h": h}
-        if not _in_bounds(line, bounds):
+        if not no_extent and not _in_bounds(line, bounds):
             continue
+        role_l = (role or "").lower()
+        line["_interactive"] = (role_l in CLICKABLE
+                                or role_l in ("text", "entry", "password text", "combo box"))
+        if with_nodes:
+            line["_node"] = node
+            if no_extent:
+                line["_no_extent"] = True
         lines.append(line)
     elapsed = round((time.perf_counter() - t0) * 1000, 1)
     if truncated:
@@ -224,16 +241,21 @@ def _norm_cmp(s):
     return re.sub(r"\s+", "", s)
 
 
-def _pick_best(lines, q, min_score):
+def _pick_best(lines, q, min_score, exact=False):
     best, best_score = None, 0.0
     q = _norm_cmp(q)
     for line in lines:
         t = _norm_cmp(line["text"])
         if not t:
             continue
-        score = difflib.SequenceMatcher(None, q, t).ratio()
-        if q and q in t:
-            score = max(score, 0.95)
+        if exact:
+            if t != q:
+                continue
+            score = 1.0
+        else:
+            score = difflib.SequenceMatcher(None, q, t).ratio()
+            if q and q in t:
+                score = max(score, 0.95)
         if score < min_score:
             continue
         if (score > best_score + 0.001
@@ -243,16 +265,106 @@ def _pick_best(lines, q, min_score):
     return best, best_score
 
 
+_NON_CONTENT = {
+    "frame", "window", "root pane", "application", "filler", "panel",
+    "scroll pane", "viewport", "document web", "document frame",
+    "internal frame", "desktop frame", "layered pane", "glass pane",
+    "split pane", "tab list", "list", "tree", "table", "tool bar",
+}
+_ACTION_PRIORITY = (
+    "press", "click", "activate", "open", "select", "check", "uncheck",
+    "toggle", "dodefault", "clickancestor",
+)
+
+
+def _action_names(node):
+    try:
+        if node.get_action_iface() is None:
+            return []
+        n = Atspi.Action.get_n_actions(node)
+        return [Atspi.Action.get_action_name(node, i) for i in range(n)]
+    except Exception:
+        return []
+
+
+def _choose_action(actions, requested=None):
+    if not actions:
+        return None
+    if requested:
+        for a in actions:
+            if a.lower() == str(requested).strip().lower():
+                return a
+        return None
+    low = [a.lower() for a in actions]
+    for want in _ACTION_PRIORITY:
+        if want in low:
+            return actions[low.index(want)]
+    for a in actions:
+        if a.lower() not in ("showcontextmenu",):
+            return a
+    return None
+
+
+def _find_node(req):
+    q = (req.get("query") or "").strip().lower()
+    min_score = req.get("min_score", 0.55)
+    exact = bool(req.get("exact"))
+    cmd = req.get("cmd")
+    attempts = [req.get("bounds")]
+    if req.get("bounds"):
+        # 某些 Wayland/GTK 应用（如 zenity）AT-SPI extents 为 0，按窗口 bounds 过滤会全空；
+        # 语义动作不依赖坐标，带 bounds 找不到时回退到全树再找一次。
+        attempts.append(None)
+    last_r = None
+    for bounds in attempts:
+        r = collect(req.get("match", ""), req.get("pid"), bounds,
+                    req.get("max_ms"), with_nodes=True)
+        if not r.get("ok"):
+            return None, r
+        last_r = r
+        lines = [ln for ln in r.get("lines", []) if ln.get("role", "").lower() not in _NON_CONTENT]
+        if cmd == "set_text":
+            editable = []
+            for ln in lines:
+                try:
+                    if ln.get("_node") is not None and ln["_node"].get_editable_text_iface() is not None:
+                        editable.append(ln)
+                except Exception:
+                    pass
+            if editable:
+                lines = editable
+        elif cmd == "invoke":
+            actionable = []
+            for ln in lines:
+                acts = _action_names(ln.get("_node"))
+                if any(a.lower() != "showcontextmenu" for a in acts):
+                    actionable.append(ln)
+            if actionable:
+                lines = actionable
+        best, best_score = _pick_best(lines, q, min_score, exact=exact)
+        if best is not None:
+            return best, r
+    return None, {"ok": False, "error": f"a11y 树中未找到可操作节点: {q!r}",
+                  "elapsed_ms": last_r.get("elapsed_ms") if last_r else None}
+
+def _public(lines):
+    return [{k: v for k, v in ln.items() if not k.startswith("_")} for ln in lines]
+
+
 def handle(req):
     cmd = req.get("cmd")
     if cmd == "apps":
         return {"ok": True, "apps": [n for n, _ in desktop_apps()]}
     if cmd == "texts":
-        return collect(req.get("match", ""), req.get("pid"), req.get("bounds"), req.get("max_ms"))
+        r = collect(req.get("match", ""), req.get("pid"), req.get("bounds"), req.get("max_ms"))
+        if isinstance(r, dict) and r.get("ok"):
+            r["lines"] = _public(r.get("lines", []))
+        return r
     if cmd == "find":
         r = collect(req.get("match", ""), req.get("pid"), req.get("bounds"), req.get("max_ms"))
         if not r.get("ok"):
             return r
+        r["lines"] = _public(r.get("lines", []))
         q = (req.get("query") or "").strip().lower()
         min_score = req.get("min_score", 0.55)
         best, best_score = _pick_best(r["lines"], q, min_score)
@@ -269,7 +381,59 @@ def handle(req):
         if not r.get("ok"):
             return r
         return {"ok": True, "app": r["app"],
-                "items": [l for l in r["lines"] if l["role"] in CLICKABLE]}
+                "items": _public([l for l in r["lines"] if l["role"] in CLICKABLE])}
+    if cmd == "invoke":
+        best, r = _find_node(req)
+        if best is None:
+            return r
+        node = best.pop("_node")
+        actions = _action_names(node)
+        chosen = _choose_action(actions, req.get("action"))
+        if not chosen:
+            hint = (f"可用动作: {actions}" if actions else "节点没有 Action 接口")
+            return {"ok": False, "error": f"节点无法执行动作（{hint}）",
+                    "text": best["text"], "role": best["role"], "actions": actions,
+                    "elapsed_ms": r.get("elapsed_ms")}
+        idx = [a.lower() for a in actions].index(chosen.lower())
+        try:
+            ok = bool(Atspi.Action.do_action(node, idx))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"AT-SPI 动作执行失败: {exc}",
+                    "text": best["text"], "role": best["role"], "action": chosen,
+                    "actions": actions}
+        return {"ok": ok, "action": chosen, "actions": actions,
+                "text": best["text"], "role": best["role"],
+                "x": best["left"] + best["w"] // 2, "y": best["top"] + best["h"] // 2,
+                "app": r.get("app"), "elapsed_ms": r.get("elapsed_ms")}
+    if cmd == "set_text":
+        best, r = _find_node(req)
+        if best is None:
+            return r
+        node = best.pop("_node")
+        value = req.get("value", "")
+        try:
+            editable = node.get_editable_text_iface() is not None
+        except Exception:
+            editable = False
+        if not editable:
+            return {"ok": False, "error": "节点不支持 EditableText 接口（可改用 click_text + type/paste）",
+                    "text": best["text"], "role": best["role"],
+                    "elapsed_ms": r.get("elapsed_ms")}
+        try:
+            Atspi.EditableText.set_text_contents(node, value)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"AT-SPI 设置文本失败: {exc}",
+                    "text": best["text"], "role": best["role"]}
+        actual = None
+        try:
+            actual = Atspi.Text.get_text(node, 0, Atspi.Text.get_character_count(node))
+        except Exception:
+            pass
+        return {"ok": True, "text": best["text"], "role": best["role"],
+                "value": actual if actual is not None else value,
+                "verified": (actual == value) if actual is not None else None,
+                "x": best["left"] + best["w"] // 2, "y": best["top"] + best["h"] // 2,
+                "app": r.get("app"), "elapsed_ms": r.get("elapsed_ms")}
     return {"ok": False, "error": f"未知命令: {cmd!r}"}
 
 

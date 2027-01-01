@@ -8,7 +8,7 @@ from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
 
 from . import batch as batch_mod
-from . import dstate, input, ocr, vision
+from . import apps, clipboard, dstate, input, ocr, vision, x11socket
 from . import window_state as winstate
 from . import a11y as a11y_mod
 from .screen import shoot
@@ -49,9 +49,12 @@ mcp = FastMCP(
         "自动回退 OCR。文字目标用 click_text（a11y/OCR 词盒精确子串定位）；"
         "图标/画布/自绘界面用 visual_click（默认 refine 裁剪复核，verify=true 可加双帧校验）；"
         "核验结果优先 read_ocr 或 screenshot。\n"
-        "- batch 常用动作：click / click_text / move / type / paste / key / scroll / drag / hover / "
-        "ensure_window / maximize_window / wait_text / sleep / state / visual_click / visual_drag / "
-        "capture_template / wait_template / click_template。"
+        "- batch 常用动作：click / click_text / invoke_text / set_text / move / type / paste / key / "
+        "scroll / drag / hover / ensure_window / maximize_window / wait_text / sleep / state / "
+        "visual_click / visual_drag / capture_template / wait_template / click_template。"
+        "控件有 AT-SPI Action/EditableText 时可优先用 a11y_invoke / a11y_set_text（或 batch 的 "
+        "invoke_text / set_text），比坐标点击更稳；clipboard_get / clipboard_set 读写系统剪贴板；"
+        "launch_app 可按命令或 .desktop 启动应用并等待窗口。"
         "文本输入在 Electron/DSH 内置浏览器请用 paste（或 type 的 method='paste'）；"
         "key 动作用 {\"op\":\"key\",\"name\":\"ctrl+l\"}（兼容 \"key\" 字段）；"
         "点击可用 verify_effect=true 验证点击后区域有可见变化。\n"
@@ -71,6 +74,7 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
           window: str | None = None, state_mode: str = "auto") -> dict:
     """批量执行桌面动作并回传增量状态。actions 每项 {op:..., ...}：
     click {x,y|loc,button?,count?,verify_effect?} / click_text {text,min_score?,window?,region?}
+    / invoke_text {text,window?,match?,action?,min_score?,exact?} / set_text {text,value,window?,match?}
     / move {x,y} / type {text,delay_ms?,method?:type|paste,modifier?} / paste {text,modifier?}
     / key {name|key} / scroll {dy,dx?,x?,y?,window?} / drag {from,to,button?,duration_ms?}
     / hover {x,y|loc|name,duration_ms?} / ensure_window {match}
@@ -242,10 +246,53 @@ def read_a11y(match: str | None = None, clickable: bool = False,
 
 @mcp.tool(output_schema=None)
 def desktop_state(max_windows: int = 12) -> dict:
-    """当前桌面状态：窗口清单（class/title/位置/焦点）、活动窗口与光标位置。"""
+    """当前桌面状态：窗口清单（class/title/位置/焦点）、活动窗口与光标位置；
+    同时检查 rootless Xwayland 的 X11 socket 链接并在缺失时自动补齐。"""
     s = dstate.state(max_windows)
     s["cursor"] = dstate.cursor()
+    s["x11_socket"] = x11socket.ensure_display_socket()
     return s
+
+
+@mcp.tool(output_schema=None)
+def a11y_invoke(text: str, match: str | None = None, action: str | None = None,
+                min_score: float = 0.55, region: str | None = None,
+                exact: bool = False) -> dict:
+    """通过 AT-SPI Action 接口触发控件默认动作（press/click/activate/select 等）。
+    适用 GTK/Qt/Electron-with-a11y（QQ、DSH 按钮实测有 press/click/activate）；
+    action 省略时自动选最合适的动作（跳过 showContextMenu）。"""
+    return a11y_mod.a11y_invoke(match, text, action=action, min_score=min_score,
+                                 region=region, exact=exact)
+
+
+@mcp.tool(output_schema=None)
+def a11y_set_text(text: str, value: str, match: str | None = None,
+                  min_score: float = 0.55, region: str | None = None,
+                  exact: bool = False) -> dict:
+    """通过 AT-SPI EditableText 接口直接设置文本控件内容（GTK/Qt 等支持的应用）。
+    不支持 EditableText 的控件（如 Electron 输入框）会返回错误，可改用 click_text + type/paste。"""
+    return a11y_mod.a11y_set_text(match, text, value, min_score=min_score,
+                                   region=region, exact=exact)
+
+
+@mcp.tool(output_schema=None)
+def launch_app(command: str | list[str], wait_window: str | None = None,
+               timeout: float = 5.0) -> dict:
+    """启动应用/命令（不经 shell；字符串按 shlex 拆分；单个 .desktop 走 gtk-launch）。
+    可选 wait_window=class/title 子串：轮询等待窗口出现（最多 30s），返回 pid/窗口信息。"""
+    return apps.launch(command, wait_window=wait_window, timeout=timeout)
+
+
+@mcp.tool(output_schema=None)
+def clipboard_get(max_chars: int = 4000) -> dict:
+    """读取系统剪贴板文本（wl-paste）；剪贴板里只有图片/文件等非文本类型时返回 types。"""
+    return clipboard.get_text(max_chars=max(1, min(int(max_chars), 20000)))
+
+
+@mcp.tool(output_schema=None)
+def clipboard_set(text: str) -> dict:
+    """写入系统剪贴板文本（wl-copy），并确认剪贴板已持有内容。"""
+    return clipboard.set_text(text)
 
 
 @mcp.tool(output_schema=None)

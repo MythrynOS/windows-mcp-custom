@@ -222,28 +222,13 @@ def paste(text: str, modifier: str = "ctrl") -> None:
     走系统剪贴板 wl-copy + ctrl+v。wl-copy 需要 Wayland 环境。
     ★ wl-copy 会 fork 驻留（作为剪贴板 owner），父进程必须 fire-and-forget：
     用 subprocess.run 会因驻留子进程继承 pipe 而卡到超时（实测踩过）。"""
-    import subprocess
-    from .screen import wayland_env
-    wenv = wayland_env()
-    subprocess.Popen(
-        ["wl-copy", text],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, env=wenv, start_new_session=True,
-    )
-    # 轮询确认剪贴板已真正持有文本再发 Ctrl+V（固定 0.3s 在 Chrome/Electron 忙时偶发丢粘贴）
-    confirmed = False
-    deadline = time.monotonic() + 1.2
-    while time.monotonic() < deadline:
-        try:
-            r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True,
-                               text=True, timeout=0.35, env=wenv)
-            if r.returncode == 0 and r.stdout == text:
-                confirmed = True
-                break
-        except Exception:
-            pass
-        time.sleep(0.05)
-    if not confirmed:
+    from . import clipboard
+    from .x11socket import ensure_display_socket
+    ensure_display_socket()
+    res = clipboard.set_text(text)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error") or "wl-copy 写入剪贴板失败")
+    if not res.get("confirmed"):
         time.sleep(0.15)
     seq = PASTE_MODIFIERS.get(modifier)
     if seq is None:
@@ -339,6 +324,10 @@ def key(name: str) -> None:
     seq = _key_sequence(name)
     if not seq:
         return
+    # QQ 的剪贴板仍是 X11 实现：复制/Ctrl+C 前保证 rootless Xwayland 的 Xn
+    # 符号链接可用，否则 XOpenDisplay(NULL) 返回 NULL，QQ wrapper.node 在 0xe8 崩溃。
+    from .x11socket import ensure_display_socket
+    ensure_display_socket()
     if len(seq) == 2:
         _run(["key", *seq])  # 单键 down/up 零间隔是标准形态，实测正常
     else:

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
-from linux_mcp import a11y, batch, dstate, estop, input as inp, ocr, template  # noqa: E402
+from linux_mcp import a11y, batch, clipboard, dstate, estop, input as inp, ocr, template, x11socket  # noqa: E402
 from linux_mcp.screen import shoot  # noqa: E402
 
 results = []
@@ -280,6 +280,51 @@ def _a11y_heavy_skip_v153():
 
 
 check("a11y 大表跳过与熔断", _a11y_heavy_skip_v153)
+
+def _x11_socket_guard_v154():
+    assert x11socket.display_number(":3") == 3, x11socket.display_number(":3")
+    assert x11socket.display_number("unix:12.0") == 12
+    st = x11socket.ensure_display_socket()
+    assert st.get("ok"), st
+    return f"display={st.get('display')} ok={st.get('ok')} repaired={st.get('repaired', False)}"
+
+
+check("X11 socket 自愈守护", _x11_socket_guard_v154)
+
+
+def _batch_normalize_v154():
+    inv = batch._normalize({"op": "a11y_invoke", "target": "OK", "action": "click"})
+    assert inv["op"] == "invoke_text" and inv["text"] == "OK" and inv["action"] == "click", inv
+    st = batch._normalize({"op": "set_value", "text": "hello", "value": "x"})
+    assert st["op"] == "set_text" and st["value"] == "x", st
+    return "a11y_invoke→invoke_text / set_value→set_text 归一化正确"
+
+
+check("Batch 1.5.4 语义动作归一化", _batch_normalize_v154)
+
+
+def _clipboard_readonly_v154():
+    r = clipboard.get_text(max_chars=50)
+    assert isinstance(r, dict) and "ok" in r, r
+    return f"clipboard_get ok={r.get('ok')} types={r.get('types', [])}"
+
+
+check("剪贴板读取接口", _clipboard_readonly_v154)
+
+
+def _a11y_bounds_v154():
+    orig_fw, orig_aw = a11y.find_window, a11y.active_window
+    try:
+        a11y.find_window = lambda m: None
+        a11y.active_window = lambda: {"at": [10, 20], "size": [300, 200]}
+        assert a11y._target_bounds("missing-app", None) is None, "指定应用找不到窗口时不应回退活动窗口"
+        assert a11y._target_bounds(None, None) == [10, 20, 300, 200]
+        return "match 找不到窗口不误裁；match 省略才回退活动窗口"
+    finally:
+        a11y.find_window, a11y.active_window = orig_fw, orig_aw
+
+
+check("a11y 目标窗口 bounds 判定", _a11y_bounds_v154)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]

@@ -165,6 +165,8 @@ def _target_bounds(match: str | None, region=None) -> list[int] | None:
         return parsed
     win = find_window(match) if match else None
     if not win:
+        if match:
+            return None  # 指定了应用但 Hyprland 找不到窗口时不要误裁成当前活动窗口
         aw = active_window()
         if aw and aw.get("at") and aw.get("size"):
             try:
@@ -395,6 +397,49 @@ def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=Non
             "left": best["left"], "top": best["top"], "w": best["w"], "h": best["h"],
             "app": r["app"], "tree": r.get("tree"),
             "content_count": r.get("content_count"), "elapsed_ms": r.get("elapsed_ms")}
+
+
+def _node_action(match: str | None, cmd: str, query: str, *, action=None, value=None,
+                 min_score: float = 0.55, region=None, pid: int | None = None,
+                 exact: bool = False) -> dict:
+    """语义动作（AT-SPI Action / EditableText）：走常驻 worker，按 pid 对齐。"""
+    match, pid = _resolve_match(match, pid)
+    bounds = _target_bounds(match, region)
+    pid = _target_pid(match, pid)
+    skip = _a11y_skip_reason(match, pid, force=False)
+    if skip is not None:
+        return skip
+    req = {"cmd": cmd, "match": _match_app_hint(match), "pid": pid,
+           "bounds": bounds, "query": query, "min_score": min_score,
+           "exact": exact, "max_ms": 2500}
+    if action is not None:
+        req["action"] = action
+    if value is not None:
+        req["value"] = value
+    r = _worker_call(req, timeout=5.0)
+    key = str(pid or match or "active")
+    if isinstance(r, dict) and (r.get("truncated") or r.get("timeout")):
+        _A11Y_BREAKER[key] = (time.monotonic(), r)
+    elif isinstance(r, dict) and r.get("ok"):
+        _A11Y_BREAKER.pop(key, None)
+    r = _enrich_offline(r, match)
+    return r
+
+
+def a11y_invoke(match: str | None, query: str, action: str | None = None,
+                min_score: float = 0.55, region=None, pid: int | None = None,
+                exact: bool = False) -> dict:
+    """通过 AT-SPI Action 接口执行控件默认动作（如 press/click/activate/select）。"""
+    return _node_action(match, "invoke", query, action=action, min_score=min_score,
+                        region=region, pid=pid, exact=exact)
+
+
+def a11y_set_text(match: str | None, query: str, value: str,
+                  min_score: float = 0.55, region=None, pid: int | None = None,
+                  exact: bool = False) -> dict:
+    """通过 AT-SPI EditableText 接口直接设置文本控件内容。"""
+    return _node_action(match, "set_text", query, value=value, min_score=min_score,
+                        region=region, pid=pid, exact=exact)
 
 
 def a11y_clickable(match: str | None = None, region=None, pid: int | None = None,

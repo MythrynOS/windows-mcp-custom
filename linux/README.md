@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 17 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过
+uv run python selftest.py   # 只读链路 21 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -73,13 +73,17 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 
 | 工具 | 用途 |
 | --- | --- |
-| `batch` | 批量动作 + 增量状态回传。动作：click/click_text/move/type/paste/key/scroll/drag/hover/ensure_window/maximize_window/wait_text/sleep/state/visual_click/visual_drag/visual_check/capture_template/wait_template/click_template |
+| `batch` | 批量动作 + 增量状态回传。动作：click/click_text/invoke_text/set_text/move/type/paste/key/scroll/drag/hover/ensure_window/maximize_window/wait_text/sleep/state/visual_click/visual_drag/visual_check/capture_template/wait_template/click_template |
 | `ensure_window` | 跨工作区按 class/title 聚焦目标窗口；完全在屏外的窗口自动浮动并移回可见区 |
 | `click_text` | a11y 优先 / OCR 兜底，按匹配字词并集中心点击（非整行中心）；支持 `window` + `region` + `exact` + `verify_effect` |
 | `wait_text` | 轮询等待文字出现（a11y 优先 / 只有 frame 时自动 OCR，支持 `window` + `region` + `exact`） |
 | `read_ocr` | 读屏幕文字；a11y 有实际内容节点时走 a11y（毫秒级），只有顶层 frame 或不在总线时自动回退 OCR；可传 `source=ocr` 强制 OCR |
 | `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（`match` 省略时读当前活动窗口） |
-| `desktop_state` | 窗口清单 + 活动窗口 + 光标位置（精简回传，控 token 体量） |
+| `a11y_invoke` | 通过 AT-SPI Action 接口触发控件默认动作（press/click/activate/select 等；QQ/DSH 按钮可用） |
+| `a11y_set_text` | 通过 AT-SPI EditableText 接口直接设置文本控件（GTK/Qt 等；不支持时返回错误） |
+| `clipboard_get` / `clipboard_set` | 读取/写入系统剪贴板文本（wl-paste / wl-copy，写入会确认已持有） |
+| `launch_app` | 按命令或 `.desktop` 启动应用，可选 `wait_window` 等窗口出现 |
+| `desktop_state` | 窗口清单 + 活动窗口 + 光标位置 + X11 socket 自愈状态（精简回传，控 token 体量） |
 | `window_state` | 窗口状态增量化（首帧全量，后续 diff） |
 | `screenshot` | 截屏返回路径 |
 | `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine` 默认开启裁剪复核；a11y 命中语义防混 `[VISUAL_MISMATCH]`） |
@@ -149,6 +153,25 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **验证方式**：输入 `LMCP-EDIT-OK`/`LMCP-BATCH-OK`/`LMCP-SHEET2-OK` 后按 Up + Ctrl+C，`wl-paste` 精确匹配三个值；切换「说明」sheet 后 OCR 命中 `TARGET-CELL`/`STATUS:READY`。
 - **边界**：本机 WPS 表格（`et`）依赖 Qt xcb，当前 `DISPLAY=:3` 无可用 X socket/auth，启动即退出/段错误，未能实测 WPS；本次数据为 LibreOffice Calc。`read_ocr` 默认 `limit=120` 可能截断大表行，大表建议传 `region` + 更大 `limit`（实测区域 OCR 1.4s、213 行）。
 
+### QQ 操作与 Ctrl+C 崩溃根因（v1.5.4）
+
+- **崩溃根因（已定位到指令级）**：2026-12-26/29/31 的 QQ 崩溃 tombstone 全部相同：`wrapper.node+0x667676f`，`SIGSEGV fault addr=0xe8`。反汇编 `wrapper.node` 0x6676750 处：`XInitThreads()` → `XOpenDisplay(NULL)` → `mov 0xe8(%rax),%rax`；`XOpenDisplay` 返回 NULL 时直接崩在 0xe8。QQ 剪贴板仍是 X11 实现，复制/Ctrl+C 时会起这个 X11 剪贴板线程。
+- **为什么链接会丢**：rootless Xwayland 只提供 `/tmp/.X11-unix/X3_`；`systemd-tmpfiles` 的 `D /tmp/.X11-unix 1777 root root 1h` 会清理超过 1 小时的条目（live socket 会跳过，**符号链接不会**）。QQ 启动时 `qq-fixed` 建的 `X3 -> X3_` 链接丢失后，运行一段时间再复制就崩；12/29、12/31 的崩溃都发生在 X11 模式启动数小时后，并非 clipbridge 的内容 bug。
+- **修复**：
+  - `~/.local/bin/qq-fixed`（备份 `qq-fixed.bak-x11socket-20270101-224105`）：`fix_x_socket` 修复断链；启动后每 2s 看护补齐（`exec` 后 `$$` 即 QQ 主进程 PID）；`--doctor` 修正 X11 模式“未注入”误报并新增 X11 socket 检查。
+  - 用户级 systemd 服务 `xwayland-x11-socket-link.service`（`~/.local/bin/xwayland-x11-socket-link`）：每 2s 为当前用户自己的 `X*_` socket 维护 `Xn -> Xn_` 符号链接，即使 QQ 没开也保护其他 X11 应用。
+  - MCP 新增 `x11socket.py`：`input.key` / `input.paste` 发送前自动 `ensure_display_socket()`；`desktop_state` 返回 `x11_socket` 并在缺失时自愈。
+- **真机验证**：`qq-fixed --doctor` 19 通过 / 6 提醒 / 0 失败；删除 `/tmp/.X11-unix/X3` 后 1s 内服务重建；MCP 在 QQ 搜索框输入 `lmcp-copy-test` → Ctrl+A → Ctrl+C，剪贴板精确得到 `lmcp-copy-test`，QQ PID 135177 存活、窗口仍映射、无新 tombstone（仍为 13 条）。测试后清空搜索框、QQ 移回工作区 2、焦点恢复 Capy。
+- **QQ 操作提示**：实测 QQ 主窗口按 `Esc` 会把主窗口隐藏/取消映射（不是 MCP 崩溃）；操作 QQ 时不要用 `key esc` 关弹窗；若窗口被隐藏，可用 `DISPLAY=:3 xdotool windowmap <window-id>` 恢复。QQ 的 AT-SPI 控件树可用（约 100–130 行、~300ms），`click_text` / `a11y_invoke` 均可用。
+
+### AT-SPI 语义动作 / 剪贴板 / 应用启动（v1.5.4）
+
+- **语义动作**：新增 `a11y_invoke(text, match?, action?, exact?)` 与 `a11y_set_text(text, value, match?)`，batch 里对应 `invoke_text` / `set_text`。worker 支持 AT-SPI `Action` / `EditableText`，优先选择 `press/click/activate/open/select/...`（跳过 `showContextMenu`）；没有 extents 的节点、bounds 过滤为空时自动回退全树；修复 `_dedupe` 误删同名可编辑节点（GTK label 与 text entry 同名重叠时保留 text entry）。
+- **真机验证**：`zenity --entry` 测试：`a11y_set_text("hello", "lmcp-set-ok")` 返回 `verified: true`，随后 `a11y_invoke("OK")` 触发按钮 `click`，zenity 输出 `lmcp-set-ok`；`batch` 的 `set_text` + `invoke_text` 同样通过；QQ `a11y_invoke("搜索", action="activate")` 成功；QQ/DSH a11y 仍可用（129/255 行）。
+- **剪贴板**：`clipboard_get` 读取文本（非文本时返回 types），`clipboard_set` 写入并确认（`wl-copy` 用 `start_new_session` 驻留，跨命令仍有效）。
+- **启动应用**：`launch_app(command, wait_window?, timeout?)`，字符串按 `shlex` 拆分（不经 shell），单个 `.desktop` 走 `gtk-launch`；实测启动 zenity 到窗口出现 218ms。
+- **浏览器说明**：当前用户 Chrome 未带 `--force-renderer-accessibility`，AT-SPI 只有 frame，`read_ocr` / `click_text` 自动走 OCR，键盘快捷键（Ctrl+L/T/W/F 等）正常；需要 Chrome 语义 a11y 时可带该参数重启或用 `launch_app` 启动带参数的实例。
+
 ### Electron / DSH 内置浏览器控制要点
 
 - DSH 桌面版的「内置浏览器」是 Electron 内嵌 webview，不在 Hyprland 窗口列表里；
@@ -184,6 +207,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.5.4**：定位并修复 QQ Ctrl+C 崩溃根因（XOpenDisplay(NULL) 因 /tmp/.X11-unix/X3 符号链接被清理返回 NULL → wrapper.node+0x667676f 崩在 0xe8）；qq-fixed 运行期看护 + systemd 用户服务 + MCP x11socket 自愈；新增 AT-SPI `a11y_invoke` / `a11y_set_text`（batch `invoke_text` / `set_text`）、`clipboard_get` / `clipboard_set`、`launch_app`；QQ Ctrl+C 真机验证通过，selftest 21/21 PASS
 - [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
 
 ## 快视觉小脑（可选，零侵入）
