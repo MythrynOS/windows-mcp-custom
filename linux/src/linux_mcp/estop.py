@@ -21,6 +21,15 @@ KEY_ESC = 1
 _EVENT = struct.Struct("qqHHi")  # timeval(8+8) + type/code/value = 24B
 
 
+def _device_name(dev: str) -> str:
+    name = os.path.basename(dev)
+    try:
+        with open(f"/sys/class/input/{name}/device/name") as f:
+            return f.read().strip().lower()
+    except OSError:
+        return ""
+
+
 def _has_esc_capability(dev: str) -> bool:
     name = os.path.basename(dev)
     key_path = f"/sys/class/input/{name}/device/capabilities/key"
@@ -32,6 +41,12 @@ def _has_esc_capability(dev: str) -> bool:
         return bool(int(words[0], 16) & (1 << KEY_ESC))
     except (OSError, ValueError):
         return False
+
+
+def _is_synthetic(dev: str) -> bool:
+    """本工具自己注入的虚拟键盘（ydotool / lmcp）不算「物理 Esc 急停」。"""
+    nm = _device_name(dev)
+    return any(k in nm for k in ("ydotool", "lmcp"))
 
 
 class EscWatcher:
@@ -50,9 +65,11 @@ class EscWatcher:
         if self._fds:
             return self._fds
         all_devs = sorted(glob.glob("/dev/input/event*"))
-        # 优先只打开有 KEY_ESC 能力的键盘设备；读不到能力时退回全部可读设备
+        # 优先只打开有 KEY_ESC 能力的物理键盘设备；跳过 ydotool 等合成键盘，
+        # 否则工具自己注入的 Esc（如关闭对话框）会误触发急停。
         esc_devs = [d for d in all_devs if _has_esc_capability(d)]
-        targets = esc_devs or all_devs
+        pool = esc_devs if esc_devs else all_devs
+        targets = [d for d in pool if not _is_synthetic(d)]
         fds = []
         for dev in targets:
             try:
@@ -61,17 +78,22 @@ class EscWatcher:
                 fds.append(f)
             except OSError:
                 continue
-        if not fds and esc_devs:
-            # 键盘设备都读不了时再尝试全部（权限差异）
-            for dev in all_devs:
-                try:
-                    f = open(dev, "rb", buffering=0)
-                    os.set_blocking(f.fileno(), False)
-                    fds.append(f)
-                except OSError:
-                    continue
         self._fds = fds
         return fds
+
+    @staticmethod
+    def _drain(fds: list) -> None:
+        """丢弃布防前已排队的事件（如上一批之后按 Esc 关菜单），避免下一批一开跑就误中止。"""
+        for f in fds:
+            for _ in range(512):
+                try:
+                    data = f.read(_EVENT.size)
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    break
+                if not data or len(data) != _EVENT.size:
+                    break
 
     def arm(self) -> bool:
         """布防。返回是否成功（input 组不可读时降级为 False，batch 照跑）。"""
@@ -79,6 +101,8 @@ class EscWatcher:
             return True
         self.triggered.clear()
         self._stop.clear()
+        fds = self._open_devices()
+        self._drain(fds)
         self._thread = threading.Thread(target=self._loop, daemon=True, name="esc-estop")
         self._thread.start()
         return True

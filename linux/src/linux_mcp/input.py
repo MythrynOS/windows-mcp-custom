@@ -41,9 +41,16 @@ KEYMAP = {
     "backspace": "14", "delete": "111", "up": "103", "down": "108",
     "left": "105", "right": "106", "home": "102", "end": "107",
     "pagedown": "109", "pageup": "104",
-    "ctrl": "29", "alt": "56", "shift": "42", "win": "125",
+    "ctrl": "29", "control": "29", "alt": "56", "option": "56",
+    "shift": "42", "win": "125", "super": "125", "meta": "125", "cmd": "125",
+    "altgr": "100",
     # Return 别名（v1.4.6 回归发现 "Return" 被静默透传为零按键）
     "return": "28",
+    # 功能键/编辑键（快捷键对齐）
+    "insert": "110", "capslock": "58", "numlock": "69", "scrolllock": "70",
+    "print": "99", "sysrq": "99", "pause": "119", "menu": "127",
+    "f1": "59", "f2": "60", "f3": "61", "f4": "62", "f5": "63", "f6": "64",
+    "f7": "65", "f8": "66", "f9": "67", "f10": "68", "f11": "87", "f12": "88",
     **KEY_QWERTY_LETTERS,
     # 数字键 KEY_1(2)..KEY_0(11)
     **{d: str(2 + i) for i, d in enumerate("123456789")}, "0": "11",
@@ -245,11 +252,18 @@ def paste(text: str, modifier: str = "ctrl") -> None:
 
 
 def _send_chord(seq: list[str], gap_ms: int = 40) -> None:
-    """逐事件发送组合键序列，事件间留小间隔（零间隔连发 foot 认不成组合键）。"""
-    for i, step in enumerate(seq):
-        _run(["key", step])
-        if i < len(seq) - 1:
-            time.sleep(gap_ms / 1000.0)
+    """一次 ydotool 调用发送整组组合键，事件间用 --key-delay 留间隔。
+
+    v1.5.2 修复：旧实现把每个事件拆成独立 ydotool 子进程（进程间 40ms），
+    不但慢，而且任一次调用失败/被中断会把修饰键（Ctrl/Shift）留在按下状态，
+    后续按键会串成别的组合键；整组交给 ydotoold 一次处理，键序与释放都原子化。
+    """
+    if not seq:
+        return
+    if len(seq) == 1:
+        _run(["key", seq[0]])
+        return
+    _run(["key", "--key-delay", str(max(0, int(gap_ms))), *seq])
 
 
 _ELECTRON_LIKE = (
@@ -283,19 +297,52 @@ def type_text(text: str, delay_ms: int = 12, method: str = "auto",
     _run(["type", "--key-delay", str(delay_ms), "--", text], timeout=max(8.0, len(text) * 0.05 + 5))
 
 
-def key(name: str) -> None:
-    """单个按键，如 'esc' / 'enter' / 'ctrl+s'（组合键按住-点击-松开）。"""
-    parts = [p.strip().lower() for p in name.split("+") if p.strip()]
+_SHIFTED_KEYS = {
+    "plus": ("shift", "equal"), "underscore": ("shift", "minus"),
+    "colon": ("shift", "semicolon"), "question": ("shift", "slash"),
+    "exclam": ("shift", "1"), "at": ("shift", "2"), "hash": ("shift", "3"),
+    "dollar": ("shift", "4"), "percent": ("shift", "5"), "caret": ("shift", "6"),
+    "ampersand": ("shift", "7"), "asterisk": ("shift", "8"),
+    "parenleft": ("shift", "9"), "parenright": ("shift", "0"),
+    "less": ("shift", "comma"), "greater": ("shift", "period"),
+    "bar": ("shift", "backslash"), "quotedbl": ("shift", "apostrophe"),
+}
+
+
+def _key_sequence(name: str) -> list[str]:
+    """键名 → ydotool key 事件序列（纯函数，供 key() 与自测复用）。"""
+    raw = (name or "").strip().lower()
+    if raw.endswith("++"):
+        raw = raw[:-2] + "+plus"
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
     if not parts:
-        return
+        return []
+    expanded: list[str] = []
+    for p in parts:
+        if p in _SHIFTED_KEYS:
+            expanded.extend(_SHIFTED_KEYS[p])
+        else:
+            expanded.append(p)
+    # 去重但保持顺序（如 ctrl+plus 展开成 ctrl+shift+equal，重复 shift 只按一次）
+    seen: set[str] = set()
+    parts = [p for p in expanded if not (p in seen or seen.add(p))]
     codes = [_keycode(p) for p in parts]
     seq = [f"{c}:1" for c in codes[:-1]]
     seq += [f"{codes[-1]}:1", f"{codes[-1]}:0"]
-    seq += [f"{c}:0" for c in codes[:-1]]
-    if len(codes) == 1:
+    # 修饰键逆序松开（Ctrl+Shift+K：先松 Shift 再松 Ctrl），与 paste 序列一致
+    seq += [f"{c}:0" for c in reversed(codes[:-1])]
+    return seq
+
+
+def key(name: str) -> None:
+    """单个按键，如 'esc' / 'enter' / 'ctrl+s' / 'ctrl+shift+plus'（组合键按住-点击-松开）。"""
+    seq = _key_sequence(name)
+    if not seq:
+        return
+    if len(seq) == 2:
         _run(["key", *seq])  # 单键 down/up 零间隔是标准形态，实测正常
     else:
-        _send_chord(seq)  # 多键组合逐事件发送（v1.4.7，同 paste 的根因）
+        _send_chord(seq)  # 多键组合整组原子发送（v1.5.2）
 
 
 def socket_ok() -> bool:

@@ -538,6 +538,18 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                         input.move(sx, sy)
                     elif act.get("x") is not None:
                         input.move(int(act["x"]), int(act.get("y", act["x"])))
+                    elif bound:
+                        # 绑定窗口但未给滚动坐标：光标若不在绑定窗口内，先移到窗口中心，
+                        # 否则滚轮会滚到光标下的其他窗口（焦点守卫拦不住滚轮误滚）。
+                        br = _bound_region(bound)
+                        if br:
+                            l, t, r, b = br
+                            cur = dstate.cursor()
+                            cx, cy = cur.get("x"), cur.get("y")
+                            inside = (isinstance(cx, (int, float)) and isinstance(cy, (int, float))
+                                      and l <= cx < r and t <= cy < b)
+                            if not inside:
+                                input.move((l + r) // 2, (t + b) // 2)
                     input.scroll(int(act.get("dy", 0)), int(act.get("dx", 0)))
                 elif op == "paste":
                     input.paste(act.get("text", ""), act.get("modifier", "ctrl"))

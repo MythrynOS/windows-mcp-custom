@@ -246,10 +246,13 @@ def _preprocess(path: str, mode: str = "full"):
             out = inv.resize((max(1, round(inv.width * scale)), max(1, round(inv.height * scale))),
                              Image.Resampling.LANCZOS)
             return out, scale
-        return img, 1.0
+        return gray, 1.0
+    # v1.5.2：统一转灰度再反相。Tesseract 对带彩色背景的 RGB 图（典型场景：
+    # Ctrl+A 全选后蓝底白字、暗色反相后变成橙底黑字）会整图返回空文本；
+    # 灰度 L 图实测可完整识别选中文本，普通暗色/浅色页面也不受影响。
     if dark:
-        return ImageOps.invert(img.convert("RGB")), 1.0
-    return img, 1.0
+        return ImageOps.invert(gray), 1.0
+    return gray, 1.0
 
 
 def _join_words(words: list[dict]) -> str:

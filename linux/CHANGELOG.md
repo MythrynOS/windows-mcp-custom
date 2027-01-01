@@ -3,6 +3,43 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.2 · 2027-01-01（输入/全选/快捷键真机审计：选中高亮 OCR 盲区 / 组合键原子发送 / 急停误中止 / 绑定滚轮）
+
+针对「选中/全选是否真的全选、左键/右键/滚轮是否正常、快捷键是否正常」逐项真机实测（临时 Chrome 暗色无 a11y `--app` 窗口模拟 Capy，页面把点击/右键菜单/双击/中键/滚动/选中/输入/按键事件实时写进窗口标题与剪贴板；真实右键菜单用像素差分验证），发现并修复 4 个真实缺陷：
+
+### 一、根因与修复
+
+1. **Ctrl+A 全选后 OCR 整窗空读（选中高亮盲区）**：`ocr._preprocess` full 模式对暗色界面做 `ImageOps.invert(RGB)`，返回带彩色背景的 RGB 图；Ctrl+A 全选后 Chrome 呈蓝底白字，反相成橙底黑字，Tesseract 对这张彩色图整图返回空文本（实测 `read_text` 为 `''`，`find_text('DBLBTN'/'LEFTBTN'/'BOTTOM-MARKER'/'SELECTION-ALPHA'/'INPUTLABEL')` 全 False，等于全选后 OCR 全盲）。修复：full/ascii 与 cjk 浅色路径统一转灰度 `L` 再反相/识别（暗色普通页面识别不变）。实测同一张全选高亮截图：修复前 `read_text=''`；修复后完整读出 `STATUS:PAGESEL:129:AB`、`LEFTBTN RIGHTBTN DBLBTN MIDBTN`、`SELECTION-ALPHA...`，`find_text('DBLBTN')` 命中 x=1321 score=0.95。
+2. **组合键拆成多个 ydotool 子进程 → 单次原子发送 + 键表扩充**：旧 `_send_chord` 每个事件单独起一次 `ydotool key`（进程间 40ms），慢且任一次失败/被中断会把 Ctrl/Shift 留在按下状态；改为一次 `ydotool key --key-delay 40 <整组事件>`，修饰键逆序松开（Ctrl+Shift+K → 先松 Shift 再松 Ctrl，与 paste 一致）。`KEYMAP` 补全 F1-F12、insert/capslock/numlock/scrolllock/print/pause/menu 与 control/option/super/meta/cmd/altgr 别名；支持 shifted 符号（plus/underscore/colon/question/exclam/at/...，如 `ctrl+plus` 展开为 Ctrl+Shift+=，并兼容 `ctrl++`）。新增纯函数 `_key_sequence` 供自测。
+3. **Esc 急停误中止下一批 / 被工具自身 Esc 触发（批次级 bug）**：`estop.py` 的 evdev fd 常驻复用但 disarm 期间不读，期间按 Esc（如右键菜单后 Esc 关闭）事件排队；下一批 `arm()` 立刻读到旧 Esc，返回 `{"ok": false, "steps": [], "aborted": true, "aborted_at": 0, "abort_reason": "esc_estop"}`（实测 Esc 后 batch 双击 17.8ms 即假中止）；此外工具用 ydotool 注入的 Esc（如 batch 内 `key esc`）也会被自己当成急停。修复：`arm()` 先同步 drain 所有排队事件；跳过 `ydotool`/`lmcp` 合成键盘设备，仅保留物理键盘。实测：armed 时 ydotool Esc 不触发（false）；disarm 期间按 Esc 再 arm 不触发（false）；模拟物理键盘 Esc 正常触发（true）；Esc 后 batch 双击恢复 `ok=true` → `DBL`；batch 内 `key esc` 返回 `ok=true` 不中止。
+4. **batch 绑定窗口滚动时未把光标移入窗口**：旧版 `scroll` 在 `window=` 绑定但未给 `loc`/`x,y` 时直接发滚轮，光标在 (5,5) 等窗口外位置会滚到光标下的其他窗口或无效（实测光标 (5,5) 直接 `input.scroll(dy=4)` 测试页标题不变）。修复：绑定窗口且未给滚动坐标时，若光标不在绑定窗口矩形内先移到窗口中心再滚。实测同一条件 `batch(window=..., scroll dy=4)` 把测试页从 `SCROLL:120` 滚到 `SCROLL:600`。
+5. **拖拽/选中补充验证**：左键拖拽（`input.drag` 与 batch `drag`）实测选中 `SELECTION-ALPHA SELECTION-BETA SELECTION-GAMMA` 中 45 字符（`PAGESEL:45:C`，剪贴板 `ELECTION-ALPHA SELECTION-BETA SELECTION-GAMMA`），拖拽按住/移动/松开链路正常。
+
+### 二、v1.5.2 真机实测数据
+
+| 项 | 结果 |
+| --- | --- |
+| selftest | **15/15 PASS**（原 12 项 + 键盘序列 / OCR 选中高亮灰度预处理 / 急停合成设备过滤） |
+| 左键单击 | `click_text('LEFTBTN')` → 页面 `LEFT`，命中 score=0.95 |
+| 右键 | 直接 `input.click(button='right')` 与 batch `click button=right` 均触发 `contextmenu` → `RIGHT:rightbtn:219,104`（未误触 click）；真实右键菜单像素差分 open=0.0418、Esc 后 close=0.0 |
+| 双击 / 中键 | batch count=2 与直接 `input.click(count=2)` → `DBL`；中键 `MIDDLE` |
+| 滚轮 | 直接 dy=5 向下 `SCROLL:0→480`，dy=-3 向上 `480→120`；绑定窗口 + 光标 (4,4) batch dy=4 → `120→600` |
+| 输入框全选 | Ctrl+A → `INPUTSEL:0-15:15:HELLO-WORLD-123`（15/15 全选）；随后输入 `XYZ` 整段替换 → `INPUTSEL:3-3:3:XYZ` |
+| 页面全选 | Ctrl+A → `PAGESEL:129:AB`（A=含顶部 `SELECTION-ALPHA`，B=含底部 `BOTTOM-MARKER`）；Ctrl+C 剪贴板 145 字符，含 `SELECTION-ALPHA` 与 `BOTTOM-MARKER`，尾部 `...BOTTOM-MARKER` |
+| 全选后 OCR | `find_text('DBLBTN')` 命中 x=1321 score=0.95（修复前全盲） |
+| 复制/粘贴/剪切/撤销 | Ctrl+C 剪贴板=`HELLO-WORLD-123`；外部写剪贴板 `PASTED-TEST-456` 后 Ctrl+V → `INPUTSEL:15-15:15:PASTED-TEST-456`；Ctrl+X → 输入框空、剪贴板=`XY`；Ctrl+V 恢复 `XY`；Ctrl+Z 撤销粘贴回到空 |
+| 其他快捷键 | Ctrl+Shift+K → `KEY:CTRL+SHIFT+K`；Tab → `FOCUS:nextbtn`；Shift+Tab → `FOCUS:inp`；Backspace → `XY`；F5 重载 → 标题回到 `LMCP-INPUT-TEST`；Ctrl+Plus 缩放差分 0.0257；batch shortcut `['ctrl+a','ctrl+c']` 全选复制剪贴板 145 字符含首尾标记 |
+| 浏览器 UI 快捷键 | 普通 Chrome 窗口：Ctrl+L → 粘贴 file URL → Enter 成功导航（标题 `LMCP-INPUT-TEST - Google Chrome`）；Ctrl+F 查找 `BOTTOM-MARKER` 滚到底部 `SCROLL:1316`，Esc 关闭后高亮 13 字符 `PAGESEL:13:B` |
+| Esc 急停 | ydotool Esc armed=false；旧 Esc 排队 arm 后=false；模拟物理键盘 Esc armed=true；Esc 后 batch 双击 ok=true DBL；batch 内 `key esc` ok=true |
+| 拖拽选中 | 直接 drag 与 batch drag 均 `PAGESEL:45:C`，剪贴板 45 字符 |
+| 范围说明 | 输入/快捷键在临时 Chrome（Chromium + ydotool，与 Capy 同一物理输入链路）实测；未操作用户当前 Capy 窗口以免打断会话；物理 Esc 用 uinput 命名 `test-physical-keyboard` 设备模拟（无法真手指按键）；F1-F12 仅 F5 真机验证，其余按 Linux input-event-codes 表映射；滚动像素量随 Chrome 平滑滚动采样时刻有差异（约 120px/格），方向与响应已确认 |
+
+### 三、仍存在/未覆盖
+
+- 与 v1.5.1 相同：上游 Windows 1.5.0 的协作 HUD/自动续跑、Excel grid、UIA Invoke/ValuePattern/click_idx、batch if_text/while_not_text/invoke_text/set_value/graphic/verify_path/await_window/switch/expect/read/yield 等未移植。
+- 快捷键实测集中在 Chrome/Chromium；foot/终端等其他应用的组合键兼容性未在 v1.5.2 重新回归（`--key-delay 40` 保留事件间隔，理论上兼容原 v1.4.7 foot 修复）。
+- 物理 Esc 急停的真手指按键无法自动化验证，本次以独立 uinput 键盘设备模拟；真实物理键盘路径（Telink）保留在监听列表中。
+
 ## linux-v1.5.1 · 2027-01-01（准确度对齐审计：Capy 内置浏览器 / OCR 词盒 / 焦点与窗口防误点）
 
 针对「优化程度和准确度是否达到上游 1.5.0」逐项对照上游 `custom` 分支源码，并在本机复现 Capy 内置浏览器控制问题后修复：

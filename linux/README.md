@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.1**（对齐 Windows 1.5.0 + 准确度审计补丁）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.2**（对齐 Windows 1.5.0 + 准确度/输入审计补丁）。
 
 ## 架构映射（Windows → Linux）
 
@@ -18,7 +18,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 | **1.5.0 模板匹配** | `capture_template` / `wait_template` / `click_template`（只存内存，numpy FFT 互相关） |
 | **1.5.0 新 Batch 能力** | `maximize_window` / `hover` / `drag` / `on_error:"skip"` / `allow_dialog` / `verify_effect` / `state_mode` / `shortcut` keys 列表 |
 | **1.5.0 弹窗拦截** | 绑定窗口后的焦点守卫：盲输入步遇到模态对话框/焦点切换返回 `[MODAL_DIALOG]` / `[FOCUS_CHANGED]`；多窗口歧义 `[WINDOW_AMBIGUOUS]` |
-| Esc 急停 | `estop.py`：evdev 守望仅 batch 期间布防（只开 KEY_ESC 键盘设备 + fd 常驻复用，arm/disarm <1ms） |
+| Esc 急停 | `estop.py`：evdev 守望仅 batch 期间布防（只开物理 KEY_ESC 键盘 + arm 前清空排队旧事件 + 跳过 ydotool/lmcp 合成设备，arm/disarm <1ms） |
 
 ## 环境要求
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 12 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据
+uv run python selftest.py   # 只读链路 15 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -122,6 +122,24 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - 建议 `batch(window="capy", ...)` 绑定 Capy 窗口；多窗口时用完整标题或 address 消歧。
 - 服务端只返回单份 JSON（已关闭 FastMCP structuredContent 重复拼接，Capy 端回传体量减半）。
 
+### 输入 / 全选 / 快捷键实测与修复（v1.5.2）
+
+- **Ctrl+A 全选后 OCR 不再空读**：full/ascii/cjk 浅色路径统一转灰度 `L` 再反相/识别。
+  实测全选高亮截图修复前 `read_text=''`、`find_text` 全 False；修复后完整读出文字，
+  `find_text('DBLBTN')` score=0.95。页面 Ctrl+A 实测选中 129 字符（含顶部与底部
+  `BOTTOM-MARKER`），输入框 0-15:15 全选；Ctrl+C 剪贴板含首尾标记。
+- **组合键原子发送**：`input.key` 改用单次 `ydotool key --key-delay 40 <整组>`，
+  修饰键逆序松开；`KEYMAP` 补全 F1-F12、insert/capslock/numlock/scrolllock/print/pause/menu、
+  control/option/super/meta/cmd/altgr 别名；支持 shifted 符号（`ctrl+plus`、`ctrl++` 等）。
+- **Esc 急停不再误中止**：`arm()` 前 drain 已排队事件，并跳过 ydotool/lmcp 合成键盘；
+  Esc 关右键菜单后下一批不再返回 `abort_reason:"esc_estop"`，batch 内 `key esc` 不会自中止。
+  模拟物理键盘 Esc 仍正常触发急停。
+- **绑定窗口滚轮**：`batch(window=..., scroll dy=...)` 未给 `loc/x,y` 且光标在窗口外时，
+  先移到绑定窗口中心再滚（实测光标 (4,4) 仍把目标页从 `SCROLL:120` 滚到 `SCROLL:600`）。
+- **真机验证**：左键/右键（真实菜单开/关像素差分 0.0418→0.0）/双击/中键/拖拽选中 45 字符；
+  Ctrl+C/V/X/Z、Ctrl+Shift+K、Ctrl+L 地址栏导航、Ctrl+F 查找滚动、Ctrl+Plus 缩放、
+  Tab/Shift+Tab、Backspace、F5 重载、batch `shortcut keys` 全部通过。
+
 ### Electron / DSH 内置浏览器控制要点
 
 - DSH 桌面版的「内置浏览器」是 Electron 内嵌 webview，不在 Hyprland 窗口列表里；
@@ -154,6 +172,8 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] 0.3.0：快视觉小脑移植（visual_click / visual_drag / visual_check / vision_status）
 - [x] 1.4.x：a11y（AT-SPI + pid 对齐）、scroll 方向/能力位、组合键间隔、Batch/视觉小脑/急停全部落地；1.4.8 真机验证控制 DSH 内置浏览器
 - [x] **1.5.0**：对齐上游 Windows-MCP Custom 1.5.0（精确点击/模板匹配/maximize_window/hover/on_error skip/verify_effect/焦点守卫/状态增量）+ DSH 控制电脑专项优化（旧 Hyprland 签名自愈、活动窗口 a11y 快路径、OCR 归一化/低置信兜底、真实步间节拍、拖拽修复、屏外窗口拉回、急停提速）
+- [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
+- [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
 
 ## 快视觉小脑（可选，零侵入）

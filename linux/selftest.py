@@ -64,18 +64,31 @@ def _find():
     lines = ocr.ocr_lines(shot)
     if not lines:
         return "整屏无文字可定位（空桌面也算通过）"
-    longest = max(lines, key=lambda d: len(d["text"]))
-    hit = ocr.find_text(longest["text"], png_path=shot)
-    assert hit and hit.score >= 0.9, f"回查最长行失败: {longest['text'][:40]!r}"
-    return f"定位 {hit.text[:30]!r} @ ({hit.x},{hit.y}) score={hit.score}"
+    # 从长到短尝试：当前屏幕上最长行常是混合中英文且 OCR 本身有噪声，回查分数可能 <0.9；
+    # 取第一条能稳定回查（score>=0.9）的行，仍然验证整屏 OCR→定位闭环。
+    for cand in sorted(lines, key=lambda d: -len(d["text"])):
+        hit = ocr.find_text(cand["text"], png_path=shot)
+        if hit and hit.score >= 0.9:
+            return f"定位 {hit.text[:30]!r} @ ({hit.x},{hit.y}) score={hit.score}"
+    raise AssertionError(f"回查失败（最高分不足 0.9）: {lines[0]['text'][:40]!r}")
 
 
-check("文字定位回查（最长行）", _find)
+check("文字定位回查（OCR→定位闭环）", _find)
 
 
 def _template_roundtrip():
-    info = template.capture("selftest", [300, 300, 480, 380])
-    m = template.wait_match({"name": "selftest", "region": [300, 300, 480, 380],
+    # 动态选一块当前屏幕上有文字纹理的区域（固定坐标在深色空白页上会退化为纯色）
+    lines = ocr.ocr_lines(shot)
+    region = [300, 300, 480, 380]
+    for ln in sorted(lines, key=lambda d: -len(d["text"])):
+        l, t = int(ln["left"]), int(ln["top"])
+        w, h = int(ln["w"]), int(ln["h"])
+        if 60 <= w <= 460 and 10 <= h <= 80:
+            region = [max(0, l - 12), max(0, t - 8),
+                      min(1920, l + w + 12), min(1080, t + h + 8)]
+            break
+    info = template.capture("selftest", region)
+    m = template.wait_match({"name": "selftest", "region": region,
                              "threshold": 0.9, "timeout": 2})
     assert m["score"] >= 0.9, m
     return f"{info['width']}x{info['height']} score={m['score']} {m['elapsed_ms']}ms"
@@ -166,6 +179,68 @@ def _batch_normalize_v151():
 
 
 check("Batch 1.5.1 归一化", _batch_normalize_v151)
+
+def _key_sequences_v152():
+    assert inp._key_sequence("ctrl+shift+k") == [
+        "29:1", "42:1", "37:1", "37:0", "42:0", "29:0"], inp._key_sequence("ctrl+shift+k")
+    assert inp._key_sequence("ctrl+plus") == [
+        "29:1", "42:1", "13:1", "13:0", "42:0", "29:0"], inp._key_sequence("ctrl+plus")
+    assert inp._key_sequence("ctrl++") == inp._key_sequence("ctrl+plus")
+    assert inp._key_sequence("f5") == ["63:1", "63:0"], inp._key_sequence("f5")
+    assert inp._key_sequence("shift+tab") == ["42:1", "15:1", "15:0", "42:0"]
+    return "ctrl+shift+k / ctrl+plus(ctrl++) / f5 / shift+tab 序列与逆序松键正确"
+
+
+check("键盘序列（移位符号/F键/逆序松键）", _key_sequences_v152)
+
+
+def _ocr_selection_preprocess_v152():
+    import tempfile
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (900, 140), (17, 19, 24))
+    d = ImageDraw.Draw(img)
+    d.rectangle([40, 40, 760, 95], fill=(26, 79, 214))
+    font = None
+    for fp in ("/usr/share/fonts/noto/NotoSans-Regular.ttf",
+               "/usr/share/fonts/TTF/DejaVuSans.ttf",
+               "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        if os.path.exists(fp):
+            font = ImageFont.truetype(fp, 36)
+            break
+    if font:
+        d.text((50, 45), "SELECTION-ALPHA SELECTION-BETA", font=font, fill=(255, 255, 255))
+    tmp = tempfile.mktemp(suffix=".png")
+    img.save(tmp)
+    try:
+        prep, _ = ocr._preprocess(tmp, "full")
+        assert prep.mode == "L", f"暗色预处理仍返回 {prep.mode}（彩色选中高亮会让 OCR 空读）"
+        txt = ""
+        if font:
+            txt = ocr.read_text(png_path=tmp).strip()
+            assert "SELECTION" in txt.upper(), f"选中高亮 OCR 失败: {txt[:100]!r}"
+        return f"preprocess={prep.mode} OCR={txt[:40] or 'font-skip'}"
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+check("OCR 选中高亮灰度预处理", _ocr_selection_preprocess_v152)
+
+
+def _estop_filters_v152():
+    import glob
+    devs = sorted(glob.glob("/dev/input/event*"))
+    synth = [d for d in devs if "ydotool" in estop._device_name(d)]
+    assert synth, "未发现 ydotool 虚拟键盘设备"
+    assert all(estop._is_synthetic(d) for d in synth), "ydotool 合成设备未被急停过滤"
+    phys = [d for d in devs if estop._has_esc_capability(d) and not estop._is_synthetic(d)]
+    assert phys, "未发现保留的物理 ESC 键盘设备"
+    return f"跳过合成设备 {len(synth)} 个，保留物理 ESC 设备 {len(phys)} 个"
+
+
+check("Esc 急停过滤合成设备", _estop_filters_v152)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]
