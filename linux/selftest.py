@@ -25,7 +25,7 @@ def check(name: str, fn):
         results.append((name, False, f"{type(exc).__name__}: {exc}"))
 
 
-check("ydotool socket 存在", lambda: inp.YDOTOOL_SOCKET)
+check("Wayland 虚拟输入就绪（vptr + wtype）", lambda: inp.socket_ok() and inp._wayland_display())
 check("Hyprland 状态可读", lambda: f"{dstate.state(max_windows=3)['count']} 个映射窗口")
 
 
@@ -231,10 +231,10 @@ check("OCR 选中高亮灰度预处理", _ocr_selection_preprocess_v152)
 
 def _estop_filters_v152():
     import glob
+    assert estop._is_synthetic_name("ydotoold virtual device"), "ydotool 合成设备名未被过滤"
+    assert estop._is_synthetic_name("lmcp-wheel"), "lmcp 合成设备名未被过滤"
     devs = sorted(glob.glob("/dev/input/event*"))
-    synth = [d for d in devs if "ydotool" in estop._device_name(d)]
-    assert synth, "未发现 ydotool 虚拟键盘设备"
-    assert all(estop._is_synthetic(d) for d in synth), "ydotool 合成设备未被急停过滤"
+    synth = [d for d in devs if estop._is_synthetic(d)]
     phys = [d for d in devs if estop._has_esc_capability(d) and not estop._is_synthetic(d)]
     assert phys, "未发现保留的物理 ESC 键盘设备"
     return f"跳过合成设备 {len(synth)} 个，保留物理 ESC 设备 {len(phys)} 个"

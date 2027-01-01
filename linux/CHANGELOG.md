@@ -3,6 +3,33 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.5 · 2027-01-02（多用户输入隔离根因修复：ydotool/uinput → 当前 Wayland 会话虚拟指针/虚拟键盘）
+
+按用户质询「为什么操控电脑能操到另一个账户的桌面系统上去、触发了什么 bug」取证并修复。
+
+### 一、根因（多用户 Hyprland + 全局 uinput 注入）
+
+1. **不是 MCP 的 Hyprland IPC / AT-SPI / 截图跨账户**：这些只连当前用户 `arlune_innersea`（UID 1000）的 Hyprland socket / session D-Bus / Wayland display。
+2. **旧输入层走全局内核设备**：`input.py` 的 `ydotool`（`ydotoold virtual device`，`/dev/input/event22`）和 `wheel.py` 自建的 `/dev/uinput` `lmcp-wheel` 都是 `group=input 660` 的全局 evdev 设备。本机 Elysia（UID 1003，`input` 组）和 Echo_Curtai（UID 1001）各有独立 Hyprland 同时运行；任何持有该 evdev 句柄的 compositor 都会收到同一批鼠标/键盘事件。
+3. **隔离机制为何没挡住**：
+   - `uu-input-guard` 每 3 秒轮询才 `setfacl`，赢不了 libinput 热插拔 open 的毫秒级竞争；`/etc/udev/rules.d/99-uu-remote-owner.rules` 只匹配 `uu-remote-linux*`，**不匹配 `ydotoold*`**；`99-elysia-input-isolation.rules` 的 `ydotoold*` 条款把两个 `ATTRS{name}` 写在同一规则（不可能同时匹配）。
+   - ACL 只影响后续 open，**不撤销已打开句柄**。guard 日志实证：`2026-12-27 23:15:26 locked event22 -> Echo_Curtai`（旧版 v1 时间启发式误判；ydotoold 不打开自己的 evdev 节点，fd 实证失败后按启动时间猜）；`2026-12-29 11:01:24` 才改锁回 arlune，但 Echo 已持有的 fd 不会自动失效。Elysia 在 `input` 组，可在设备重建瞬间（含 00:34:39 重启 ydotoold 后的 3 秒窗口）抢开新 event22。
+4. **误开软件证据**：MUSE-1 线程 00:20–00:30 用 `mclick.py`/`ydotool` 做点击测试；其点击坐标同时落到 Elysia/Echo 的桌面。`00:20:15` Echo 启动 `omacalc`；`00:29:22.854–855` **同一毫秒** Elysia 与 Echo 各自 `uwsm_app-daemon` 收到 `foot ... cliamp` 并启动 `cliamp`；`23:36:35` 的 `SUPER+SHIFT+M` 与 Elysia Chromium `SIGILL` 异常时间吻合。Elysia 20:31 的 `grok` 终端属另一条独立 agent 命令，未归因于本次输入。
+
+### 二、修复
+
+1. **输入层换到当前 compositor 内**：新增 `native/vptr`（`wlr-virtual-pointer-unstable-v1` C helper，编译产物 `src/linux_mcp/bin/vptr`）；`input.py` 的移动/点击/拖拽/滚轮改用 `zwlr_virtual_pointer_manager_v1`，键盘/文本/粘贴改用 `wtype`（`zwp_virtual_keyboard_manager_v1`）。两者只连当前用户 `WAYLAND_DISPLAY`，事件天然只进 arlune 的 Hyprland，不创建 `/dev/uinput` 设备、不再调用 ydotool。
+2. **`wheel.py`** 改为兼容转发层，不再打开 `/dev/uinput` 创建 `lmcp-wheel`。
+3. **停用全局 ydotoold**：`systemctl --user stop ydotoold`、移除 `default.target.wants` 链接，并把 `~/.config/systemd/user/ydotoold.service` 改名为 `ydotoold.service.disabled-v155`（可恢复），避免旧 MCP 进程/其他脚本再次拉起全局注入；同时删除残留 socket。
+4. **告知 MUSE-1**：已发紧急通知要求停止 `mclick.py`/`ydotool` 全局注入；MUSE-1 确认已停止并改用离屏快照 + 页面内 DOM click。
+
+### 三、验证
+
+- Qt Wayland 测试窗口：左/右/中键、拖拽、滚轮 `dy>0` 向下（scrollbar 0→180）、`dy<0` 向上（180→60）、`dx>0` 向右（0→180）、文本输入、Ctrl+A/C、粘贴全部通过；停用 ydotoold 后复测通过。
+- MCP stdio 新进程 `desktop_state` + `batch`（click/type/key/scroll）返回 `ok:true`，4 步 815.6ms。
+- `selftest` **21/21 PASS**（首项改为 Wayland 虚拟输入就绪；急停过滤改为名称谓词 + 物理 ESC 设备检查）。
+- 当前无 `ydotoold` 进程、无 `ydotoold` 输入设备；其他账户已打开的 `omacalc`/`cliamp` 未越权强杀（属其他账户进程，无权限且不应擅动）。
+
 ## linux-v1.5.4 · 2027-01-01（QQ Ctrl+C 崩溃根因修复 + X11 socket 守护 + AT-SPI 语义动作 / 剪贴板 / 应用启动）
 
 按用户反馈「修改 QQ 操作后复制或按 Ctrl+C，QQ 界面断开、整个桌面受影响、QQ 进程被关」先取证再修复，同时补强 QQ / 浏览器 / Linux 系统 / 其他软件的操控能力。

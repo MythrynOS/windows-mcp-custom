@@ -43,10 +43,13 @@ def _has_esc_capability(dev: str) -> bool:
         return False
 
 
+def _is_synthetic_name(name: str) -> bool:
+    return any(k in (name or "").lower() for k in ("ydotool", "lmcp"))
+
+
 def _is_synthetic(dev: str) -> bool:
     """本工具自己注入的虚拟键盘（ydotool / lmcp）不算「物理 Esc 急停」。"""
-    nm = _device_name(dev)
-    return any(k in nm for k in ("ydotool", "lmcp"))
+    return _is_synthetic_name(_device_name(dev))
 
 
 class EscWatcher:

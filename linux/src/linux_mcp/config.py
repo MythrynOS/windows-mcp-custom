@@ -16,10 +16,15 @@ def _runtime_dir() -> str:
     return fallback if os.path.isdir(fallback) else cand
 
 
-# ydotool 坐标缩放：本机实测 ydotool 传参 = 目标屏幕逻辑坐标 × SCALE（默认 0.5，即 2x 缩放屏）
+# 旧版 ydotool 坐标缩放（保留兼容；v1.5.5 起输入走 Wayland 虚拟指针，直接使用逻辑坐标）
 INPUT_SCALE = float(os.environ.get("LINUX_MCP_INPUT_SCALE", "0.5"))
 YDOTOOL_SOCKET = os.environ.get(
     "YDOTOOL_SOCKET", f"/run/user/{_uid()}/.ydotool_socket"
+)
+
+# Wayland 虚拟指针 helper（native/vptr 编译产物；不创建 /dev/uinput 设备）
+VPTR_BIN = os.environ.get(
+    "LINUX_MCP_VPTR", str(Path(__file__).resolve().parent / "bin" / "vptr")
 )
 
 # 截图缓存目录 + 保留张数（自动清理，不留垃圾）

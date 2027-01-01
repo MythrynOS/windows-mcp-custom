@@ -1,16 +1,25 @@
-"""物理输入层：ydotool（Wayland 下唯一可靠的本机输入注入通道）+ uinput 滚轮。
+"""物理输入层：当前 Wayland 会话内的虚拟指针/虚拟键盘（v1.5.5）。
 
-坐标换算：本机 2x 缩放，ydotool 传参 = 逻辑坐标 × INPUT_SCALE（默认 0.5）——
-这是 AGENTS.md 记录的硬事实，做成可配置而不是每次重试。
+v1.5.5 根因修复：旧版走 ydotool/uinput 全局虚拟设备，本机多用户 Hyprland 并存时，
+其他用户的合成器可在设备热插拔/ACL 生效前抢开同一 /dev/input/event* 句柄，
+导致本会话的点击/按键串到其他账户桌面（2027-01-02 已实证）。
+现在：
+- 鼠标移动/按键/拖拽/滚轮 → zwlr_virtual_pointer_manager_v1（native/vptr helper）
+- 键盘/文本 → wtype（zwp_virtual_keyboard_manager_v1）
+两者都只绑定当前用户的 WAYLAND_DISPLAY（arlune_insersea 的 wayland-1），
+事件不会离开当前 compositor，也不再创建 /dev/uinput 设备。
+
+坐标换算：Wayland 虚拟指针使用当前 compositor 的逻辑坐标（本机 1920×1080，scale=1），
+不再使用 ydotool 的 0.5 缩放。
 
 v1.5.0 精确点击（对齐上游 1.5.0 transient_click）：
 - 分步真实光标轨迹（5 步，产生连续 mousemove 事件，菜单/Qt/自绘控件才认命中）
-- 到达后悬停 dwell → 按下保持 hold → 松开 → 收尾停留（替代 ydotool 单次 click 0xC0 瞬发）
-- 拖拽修正：旧实现把 0xC0（left down+up 完整点击）误当按住，实际从未拖动；
-  现在 down=0x40/up=0x80，分步移动真实拖动。
+- 到达后悬停 dwell → 按下保持 hold → 松开 → 收尾停留
+- 拖拽：down → 分步移动 → up。
 """
 
 import os
+import shutil
 import subprocess
 import time
 
@@ -20,14 +29,11 @@ from .config import (
     CLICK_SETTLE_MS,
     CLICK_STEP_GAP_MS,
     CLICK_TRAJECTORY_STEPS,
-    INPUT_SCALE,
-    YDOTOOL_SOCKET,
+    VPTR_BIN,
 )
 
-# 常用键名 → ydotool key keycode（Linux uinput 键码）
-# 字母键：内核键码按 QWERTY 物理布局排列，不是字母序！
-# 必须查表，逐键对照 /usr/include/linux/input-event-codes.h（v1.4.6 曾误用 30+i 字母序
-# 导致 26 字母错 25 个，如 z→55=KEY_KPASTERISK，已修正）。
+# 常用键名 → uinput 键码（保留给 _key_sequence 纯函数与自测；实际发送走 wtype keysym）
+# 字母键：内核键码按 QWERTY 物理布局排列，不是字母序。
 KEY_QWERTY_LETTERS = {
     "q": "16", "w": "17", "e": "18", "r": "19", "t": "20",
     "y": "21", "u": "22", "i": "23", "o": "24", "p": "25",
@@ -44,7 +50,7 @@ KEYMAP = {
     "ctrl": "29", "control": "29", "alt": "56", "option": "56",
     "shift": "42", "win": "125", "super": "125", "meta": "125", "cmd": "125",
     "altgr": "100",
-    # Return 别名（v1.4.6 回归发现 "Return" 被静默透传为零按键）
+    # Return 别名
     "return": "28",
     # 功能键/编辑键（快捷键对齐）
     "insert": "110", "capslock": "58", "numlock": "69", "scrolllock": "70",
@@ -62,10 +68,59 @@ KEYMAP = {
 }
 
 _BUTTONS = {
-    "left": (0x40, 0x80),
-    "right": (0x41, 0x81),
-    "middle": (0x42, 0x82),
+    "left": "0x110",
+    "right": "0x111",
+    "middle": "0x112",
 }
+
+_SHIFTED_KEYS = {
+    "plus": ("shift", "equal"), "underscore": ("shift", "minus"),
+    "colon": ("shift", "semicolon"), "question": ("shift", "slash"),
+    "exclam": ("shift", "1"), "at": ("shift", "2"), "hash": ("shift", "3"),
+    "dollar": ("shift", "4"), "percent": ("shift", "5"), "caret": ("shift", "6"),
+    "ampersand": ("shift", "7"), "asterisk": ("shift", "8"),
+    "parenleft": ("shift", "9"), "parenright": ("shift", "0"),
+    "less": ("shift", "comma"), "greater": ("shift", "period"),
+    "bar": ("shift", "backslash"), "quotedbl": ("shift", "apostrophe"),
+}
+
+# wtype -M 接受的修饰名 → 单独按键时使用的 keysym
+_WTYPE_MODIFIERS = {
+    "ctrl": ("ctrl", "Control_L"), "control": ("ctrl", "Control_L"),
+    "alt": ("alt", "Alt_L"), "option": ("alt", "Alt_L"),
+    "shift": ("shift", "Shift_L"),
+    "win": ("win", "Super_L"), "super": ("win", "Super_L"),
+    "meta": ("win", "Super_L"), "cmd": ("win", "Super_L"),
+    "altgr": ("altgr", "ISO_Level3_Shift"),
+}
+
+# 键名 → XKB keysym（wtype -k 使用）
+_KEYSYM = {
+    **{c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+    "esc": "Escape", "escape": "Escape",
+    "enter": "Return", "return": "Return",
+    "tab": "Tab", "space": "space", "backspace": "BackSpace", "delete": "Delete",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "home": "Home", "end": "End", "pagedown": "Page_Down", "pageup": "Page_Up",
+    "insert": "Insert", "capslock": "Caps_Lock", "numlock": "Num_Lock",
+    "scrolllock": "Scroll_Lock", "print": "Print", "sysrq": "Sys_Req",
+    "pause": "Pause", "menu": "Menu",
+    "f1": "F1", "f2": "F2", "f3": "F3", "f4": "F4", "f5": "F5", "f6": "F6",
+    "f7": "F7", "f8": "F8", "f9": "F9", "f10": "F10", "f11": "F11", "f12": "F12",
+    "minus": "minus", "equal": "equal",
+    "semicolon": "semicolon", "apostrophe": "apostrophe", "grave": "grave",
+    "backslash": "backslash", "comma": "comma", "period": "period", "slash": "slash",
+    "bracketleft": "bracketleft", "bracketright": "bracketright",
+    "ctrl": "Control_L", "control": "Control_L",
+    "alt": "Alt_L", "option": "Alt_L", "shift": "Shift_L",
+    "win": "Super_L", "super": "Super_L", "meta": "Super_L", "cmd": "Super_L",
+    "altgr": "ISO_Level3_Shift",
+}
+
+_EVDEV_TO_KEYSYM: dict[str, str] = {}
+for _n, _c in KEYMAP.items():
+    if _n in _KEYSYM:
+        _EVDEV_TO_KEYSYM.setdefault(_c, _KEYSYM[_n])
 
 
 def _keycode(name: str) -> str:
@@ -74,42 +129,97 @@ def _keycode(name: str) -> str:
     if code is not None:
         return code
     if name.isdigit():
-        return name  # 裸键码（如 "29"=Ctrl）仍允许，键码合法性由 ydotool 校验
+        return name
     raise ValueError(
         f"未知键名: {name!r}（可用键名: {', '.join(sorted(KEYMAP))}，"
         f"或 0-767 的裸 uinput 键码）"
     )
 
 
-def _start_ydotoold() -> bool:
-    """ydotoold 静默死亡时尝试拉起已启用的用户级单元（自愈，不触碰其他服务）。"""
+def _runtime_dir() -> str:
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def _wayland_display() -> str | None:
+    """当前用户的 Wayland socket：环境变量有效则用，失效时自动发现 wayland-*。"""
+    rt = _runtime_dir()
+    env_disp = (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+    if env_disp:
+        path = env_disp if os.path.isabs(env_disp) else os.path.join(rt, env_disp)
+        if os.path.exists(path):
+            return env_disp
+    cands = []
     try:
-        subprocess.run(["systemctl", "--user", "start", "ydotoold"],
-                       capture_output=True, timeout=5)
-        time.sleep(0.4)
-        return os.path.exists(YDOTOOL_SOCKET)
+        for name in os.listdir(rt):
+            if not name.startswith("wayland-") or name.endswith(".lock"):
+                continue
+            path = os.path.join(rt, name)
+            if os.path.exists(path):
+                try:
+                    cands.append((os.path.getmtime(path), name))
+                except OSError:
+                    cands.append((0, name))
+    except OSError:
+        pass
+    if cands:
+        cands.sort(reverse=True)
+        return cands[0][1]
+    return None
+
+
+def _wayland_env() -> dict:
+    disp = _wayland_display()
+    if not disp:
+        raise RuntimeError("未找到当前用户的 Wayland socket（WAYLAND_DISPLAY）")
+    env = dict(os.environ)
+    env["WAYLAND_DISPLAY"] = disp
+    env["XDG_RUNTIME_DIR"] = _runtime_dir()
+    return env
+
+
+def _screen_extent() -> tuple[int, int, int, int]:
+    """返回当前布局逻辑尺寸与原点：width, height, min_x, min_y。"""
+    try:
+        from . import dstate
+        mons = dstate.monitors()
     except Exception:
-        return False
+        mons = []
+    if not mons:
+        return 1920, 1080, 0, 0
+    min_x = min(int(m.get("x", 0)) for m in mons)
+    min_y = min(int(m.get("y", 0)) for m in mons)
+    max_x = max(int(m.get("x", 0)) + int(m.get("width", 0)) for m in mons)
+    max_y = max(int(m.get("y", 0)) + int(m.get("height", 0)) for m in mons)
+    return max(1, max_x - min_x), max(1, max_y - min_y), min_x, min_y
 
 
-def _run(args: list[str], timeout: float = 8.0) -> None:
-    env = dict(os.environ, YDOTOOL_SOCKET=YDOTOOL_SOCKET)
-    r = subprocess.run(["ydotool", *args], capture_output=True, text=True, timeout=timeout, env=env)
+def _vptr(*args: str, timeout: float = 5.0) -> None:
+    if not os.path.exists(VPTR_BIN):
+        raise RuntimeError(f"Wayland 虚拟指针 helper 不存在: {VPTR_BIN}（运行 native/vptr/build.sh）")
+    r = subprocess.run(
+        [VPTR_BIN, *args],
+        capture_output=True, text=True, timeout=timeout, env=_wayland_env(),
+    )
     if r.returncode != 0:
         err = (r.stderr or r.stdout).strip()[:200]
-        low = err.lower()
-        if "connection refused" in low or "no such file" in low or "connect" in low:
-            if _start_ydotoold():
-                r = subprocess.run(["ydotool", *args], capture_output=True, text=True,
-                                   timeout=timeout, env=env)
-                if r.returncode == 0:
-                    return
-                err = (r.stderr or r.stdout).strip()[:200]
-        raise RuntimeError(f"ydotool {' '.join(args[:2])}… 失败: {err}")
+        raise RuntimeError(f"Wayland 虚拟指针 {args[0]} 失败: {err}")
 
 
-def _scaled(x: int, y: int) -> tuple[int, int]:
-    return round(x * INPUT_SCALE), round(y * INPUT_SCALE)
+def _wtype(args: list[str], timeout: float = 8.0) -> None:
+    if not shutil.which("wtype"):
+        raise RuntimeError("未安装 wtype（Wayland 虚拟键盘）")
+    r = subprocess.run(
+        ["wtype", *args],
+        capture_output=True, text=True, timeout=timeout, env=_wayland_env(),
+    )
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip()[:200]
+        raise RuntimeError(f"wtype {' '.join(args[:2])}… 失败: {err}")
+
+
+def _move_abs_logical(x: int, y: int) -> None:
+    w, h, min_x, min_y = _screen_extent()
+    _vptr("abs", str(int(x - min_x)), str(int(y - min_y)), str(w), str(h))
 
 
 def _cursor_logical() -> tuple[int, int] | None:
@@ -121,11 +231,6 @@ def _cursor_logical() -> tuple[int, int] | None:
     except Exception:
         pass
     return None
-
-
-def _move_abs_logical(x: int, y: int) -> None:
-    sx, sy = _scaled(x, y)
-    _run(["mousemove", "--absolute", "-a", "-x", str(sx), "-y", str(sy)])
 
 
 def move(x: int, y: int) -> None:
@@ -161,7 +266,7 @@ def click(x: int, y: int, button: str = "left", count: int = 1,
     """精确点击：轨迹移动 → 悬停 → 按下保持 → 松开 → 收尾停留。"""
     if button not in _BUTTONS:
         raise ValueError(f"未知鼠标按键: {button!r}（可用: left/right/middle）")
-    down, up = _BUTTONS[button]
+    btn = _BUTTONS[button]
     dwell = CLICK_DWELL_MS if dwell_ms is None else max(0, int(dwell_ms))
     hold = CLICK_HOLD_MS if hold_ms is None else max(0, int(hold_ms))
     if trajectory:
@@ -171,10 +276,7 @@ def click(x: int, y: int, button: str = "left", count: int = 1,
     if dwell:
         time.sleep(dwell / 1000.0)
     for i in range(max(1, int(count))):
-        _run(["click", hex(down)])
-        if hold:
-            time.sleep(hold / 1000.0)
-        _run(["click", hex(up)])
+        _vptr("click", btn, str(hold))
         if i < max(1, int(count)) - 1:
             time.sleep(0.08)
     if CLICK_SETTLE_MS > 0:
@@ -186,42 +288,35 @@ def drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left",
     """真实拖拽：移动到起点 → 悬停 → 按下 → 分步移动 → 松开。"""
     if button not in _BUTTONS:
         raise ValueError(f"未知鼠标按键: {button!r}（可用: left/right/middle）")
-    down, up = _BUTTONS[button]
+    btn = _BUTTONS[button]
     steps = max(2, int(steps))
     move_trajectory(from_x, from_y)
     time.sleep(max(0.04, CLICK_DWELL_MS / 1000.0))
-    _run(["click", hex(down)])
-    time.sleep(0.06)
-    gap = max(0.01, (max(80, int(duration_ms)) / 1000.0) / steps)
-    for i in range(1, steps + 1):
-        mx = from_x + round((to_x - from_x) * i / steps)
-        my = from_y + round((to_y - from_y) * i / steps)
-        _move_abs_logical(mx, my)
-        time.sleep(gap)
-    time.sleep(0.06)
-    _run(["click", hex(up)])
+    _vptr(
+        "drag",
+        str(int(to_x - from_x)), str(int(to_y - from_y)),
+        str(steps), str(max(80, int(duration_ms))), btn,
+    )
     if CLICK_SETTLE_MS > 0:
         time.sleep(CLICK_SETTLE_MS / 1000.0)
 
 
 def scroll(dy: int, dx: int = 0) -> None:
-    """滚轮：ydotool 无滚轮命令（click 只支持按键 bit mask），
-    必须走自建 uinput REL_WHEEL 设备（wheel.py）。"""
-    from . import wheel
-    wheel.scroll(dy=dy, dx=dx)
+    """滚轮：Wayland 虚拟指针 axis_discrete（dy>0 向下，dx>0 向右）。"""
+    dy, dx = int(dy), int(dx)
+    if dy == 0 and dx == 0:
+        return
+    _vptr("scroll", str(dy), str(dx))
 
 
 PASTE_MODIFIERS = {
-    "ctrl": ["29:1", "47:1", "47:0", "29:0"],                                  # ctrl+v
-    "ctrl_shift": ["29:1", "42:1", "47:1", "47:0", "42:0", "29:0"],            # ctrl+shift+v
+    "ctrl": ["-M", "ctrl", "-k", "v"],
+    "ctrl_shift": ["-M", "ctrl", "-M", "shift", "-k", "v"],
 }
 
 
 def paste(text: str, modifier: str = "ctrl") -> None:
-    """粘贴注入：DSH/Electron 对 ydotool type 静默无效（实测），
-    走系统剪贴板 wl-copy + ctrl+v。wl-copy 需要 Wayland 环境。
-    ★ wl-copy 会 fork 驻留（作为剪贴板 owner），父进程必须 fire-and-forget：
-    用 subprocess.run 会因驻留子进程继承 pipe 而卡到超时（实测踩过）。"""
+    """粘贴注入：系统剪贴板 wl-copy + Wayland 虚拟键盘 ctrl+v。"""
     from . import clipboard
     from .x11socket import ensure_display_socket
     ensure_display_socket()
@@ -230,72 +325,13 @@ def paste(text: str, modifier: str = "ctrl") -> None:
         raise RuntimeError(res.get("error") or "wl-copy 写入剪贴板失败")
     if not res.get("confirmed"):
         time.sleep(0.15)
-    seq = PASTE_MODIFIERS.get(modifier)
-    if seq is None:
+    args = PASTE_MODIFIERS.get(modifier)
+    if args is None:
         raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
-    _send_chord(seq)
+    _wtype(args)
 
 
-def _send_chord(seq: list[str], gap_ms: int = 40) -> None:
-    """一次 ydotool 调用发送整组组合键，事件间用 --key-delay 留间隔。
-
-    v1.5.2 修复：旧实现把每个事件拆成独立 ydotool 子进程（进程间 40ms），
-    不但慢，而且任一次调用失败/被中断会把修饰键（Ctrl/Shift）留在按下状态，
-    后续按键会串成别的组合键；整组交给 ydotoold 一次处理，键序与释放都原子化。
-    """
-    if not seq:
-        return
-    if len(seq) == 1:
-        _run(["key", seq[0]])
-        return
-    _run(["key", "--key-delay", str(max(0, int(gap_ms))), *seq])
-
-
-_ELECTRON_LIKE = (
-    "capy", "deepseek-ai-dsh-desktop", "google-chrome", "chromium", "chrome",
-    "electron", "qq", "chatgpt", "code",
-)
-
-
-def _active_prefers_paste() -> bool:
-    """Electron/Chromium 输入框 ydotool type 会丢字/串字，自动改走剪贴板粘贴。"""
-    try:
-        from . import dstate
-        aw = dstate.active_window() or {}
-        cls = (aw.get("class") or "").lower()
-        return any(k in cls for k in _ELECTRON_LIKE)
-    except Exception:
-        return False
-
-
-def type_text(text: str, delay_ms: int = 12, method: str = "auto",
-              modifier: str = "ctrl") -> None:
-    """文本输入：method='auto'（默认，Electron/Chromium 自动走 paste，其余 ydotool type）
-    / 'type' 强制 ydotool type / 'paste' 强制剪贴板粘贴。
-
-    实测：Electron/DSH/Capy 内置浏览器输入框 ydotool type 会丢字符/串字符，
-    paste()（wl-copy + ctrl+v）可完整贴入；普通终端/GTK 输入用 type 更自然。
-    """
-    if method == "paste" or (method in ("auto", "", None) and _active_prefers_paste()):
-        paste(text, modifier)
-        return
-    _run(["type", "--key-delay", str(delay_ms), "--", text], timeout=max(8.0, len(text) * 0.05 + 5))
-
-
-_SHIFTED_KEYS = {
-    "plus": ("shift", "equal"), "underscore": ("shift", "minus"),
-    "colon": ("shift", "semicolon"), "question": ("shift", "slash"),
-    "exclam": ("shift", "1"), "at": ("shift", "2"), "hash": ("shift", "3"),
-    "dollar": ("shift", "4"), "percent": ("shift", "5"), "caret": ("shift", "6"),
-    "ampersand": ("shift", "7"), "asterisk": ("shift", "8"),
-    "parenleft": ("shift", "9"), "parenright": ("shift", "0"),
-    "less": ("shift", "comma"), "greater": ("shift", "period"),
-    "bar": ("shift", "backslash"), "quotedbl": ("shift", "apostrophe"),
-}
-
-
-def _key_sequence(name: str) -> list[str]:
-    """键名 → ydotool key 事件序列（纯函数，供 key() 与自测复用）。"""
+def _parts(name: str) -> list[str]:
     raw = (name or "").strip().lower()
     if raw.endswith("++"):
         raw = raw[:-2] + "+plus"
@@ -308,31 +344,111 @@ def _key_sequence(name: str) -> list[str]:
             expanded.extend(_SHIFTED_KEYS[p])
         else:
             expanded.append(p)
-    # 去重但保持顺序（如 ctrl+plus 展开成 ctrl+shift+equal，重复 shift 只按一次）
     seen: set[str] = set()
-    parts = [p for p in expanded if not (p in seen or seen.add(p))]
+    return [p for p in expanded if not (p in seen or seen.add(p))]
+
+
+def _key_sequence(name: str) -> list[str]:
+    """键名 → uinput 键码事件序列（纯函数，保留供自测/兼容复用）。"""
+    parts = _parts(name)
+    if not parts:
+        return []
     codes = [_keycode(p) for p in parts]
     seq = [f"{c}:1" for c in codes[:-1]]
     seq += [f"{codes[-1]}:1", f"{codes[-1]}:0"]
-    # 修饰键逆序松开（Ctrl+Shift+K：先松 Shift 再松 Ctrl），与 paste 序列一致
     seq += [f"{c}:0" for c in reversed(codes[:-1])]
     return seq
 
 
+def _keysym(name: str) -> str:
+    ks = _KEYSYM.get(name)
+    if ks:
+        return ks
+    if name.isdigit():
+        ks = _EVDEV_TO_KEYSYM.get(name)
+        if ks:
+            return ks
+    raise ValueError(f"未知键名或裸键码: {name!r}")
+
+
+def _wtype_args(name: str) -> list[str]:
+    parts = _parts(name)
+    if not parts:
+        return []
+    mods: list[str] = []
+    mod_keysyms: list[str] = []
+    keys: list[str] = []
+    for p in parts:
+        mod = _WTYPE_MODIFIERS.get(p)
+        if mod:
+            mods.append(mod[0])
+            mod_keysyms.append(mod[1])
+        else:
+            keys.append(_keysym(p))
+    args: list[str] = []
+    for m in mods:
+        args += ["-M", m]
+    if not keys:
+        if mod_keysyms:
+            args += ["-k", mod_keysyms[0]]
+        return args
+    if len(keys) == 1:
+        args += ["-k", keys[0]]
+        return args
+    for k in keys[:-1]:
+        args += ["-P", k]
+    args += ["-k", keys[-1]]
+    for k in reversed(keys[:-1]):
+        args += ["-p", k]
+    return args
+
+
+def _active_prefers_paste() -> bool:
+    """Electron/Chromium 输入框虚拟键盘输入可能丢字，自动改走剪贴板粘贴。"""
+    try:
+        from . import dstate
+        aw = dstate.active_window() or {}
+        cls = (aw.get("class") or "").lower()
+        return any(k in cls for k in _ELECTRON_LIKE)
+    except Exception:
+        return False
+
+
+_ELECTRON_LIKE = (
+    "capy", "deepseek-ai-dsh-desktop", "google-chrome", "chromium", "chrome",
+    "electron", "qq", "chatgpt", "code",
+)
+
+
+def type_text(text: str, delay_ms: int = 12, method: str = "auto",
+              modifier: str = "ctrl") -> None:
+    """文本输入：method='auto'（默认，Electron/Chromium 自动走 paste，其余 wtype type）
+    / 'type' 强制 wtype type / 'paste' 强制剪贴板粘贴。"""
+    if not text:
+        return
+    if method == "paste" or (method in ("auto", "", None) and _active_prefers_paste()):
+        paste(text, modifier)
+        return
+    _wtype(["-d", str(max(0, int(delay_ms))), "--", text],
+           timeout=max(8.0, len(text) * 0.05 + 5))
+
+
 def key(name: str) -> None:
     """单个按键，如 'esc' / 'enter' / 'ctrl+s' / 'ctrl+shift+plus'（组合键按住-点击-松开）。"""
-    seq = _key_sequence(name)
-    if not seq:
+    args = _wtype_args(name)
+    if not args:
         return
     # QQ 的剪贴板仍是 X11 实现：复制/Ctrl+C 前保证 rootless Xwayland 的 Xn
     # 符号链接可用，否则 XOpenDisplay(NULL) 返回 NULL，QQ wrapper.node 在 0xe8 崩溃。
     from .x11socket import ensure_display_socket
     ensure_display_socket()
-    if len(seq) == 2:
-        _run(["key", *seq])  # 单键 down/up 零间隔是标准形态，实测正常
-    else:
-        _send_chord(seq)  # 多键组合整组原子发送（v1.5.2）
+    _wtype(args)
 
 
 def socket_ok() -> bool:
-    return os.path.exists(YDOTOOL_SOCKET)
+    return bool(
+        _wayland_display()
+        and os.path.exists(VPTR_BIN)
+        and os.access(VPTR_BIN, os.X_OK)
+        and shutil.which("wtype")
+    )

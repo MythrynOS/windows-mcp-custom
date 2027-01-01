@@ -2,14 +2,14 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.3**（对齐 Windows 1.5.0 + 准确度/输入/表格延迟审计补丁）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.5**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复）。
 
 ## 架构映射（Windows → Linux）
 
 | Windows 版 | 本版 |
 | --- | --- |
 | UIA a11y 树 / IA2 | **AT-SPI**（常驻桥；按窗口 pid 对齐；活动窗口自动优先，毫秒级） |
-| SendInput 物理输入 | **ydotool**（uinput；坐标缩放服务端处理，默认 ÷2 适配 2x 缩放屏） |
+| SendInput 物理输入 | **Wayland 虚拟指针/虚拟键盘**（`zwlr_virtual_pointer_manager_v1` + `wtype`；只作用于当前用户 `WAYLAND_DISPLAY`，不再使用全局 uinput/ydotool） |
 | dxcam 截屏 | **grim**（Wayland 原生；自动探测/校验 Wayland 会话环境；支持内存抓图） |
 | Windows 系统 OCR | **tesserocr 常驻 API**（chi_sim+eng fast，TSV 词级行聚合、CJK 去空白归一化） |
 | Batch 工具面 | 同构：一次调用串多动作 + 增量状态回传 + 真实步间节拍（120ms） |
@@ -23,7 +23,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ## 环境要求
 
 - Linux + Hyprland（其他 Wayland 合成器只需给 grim/hyprctl 的对应实现）
-- `ydotool` + 运行中的 `ydotoold`（socket 默认 `/run/user/$UID/.ydotool_socket`；死亡时自动尝试 `systemctl --user start ydotoold`）
+- `wtype`（Wayland 虚拟键盘）+ `wayland-client`/`gcc`/`wayland-scanner`（用于 `native/vptr/build.sh` 编译虚拟指针 helper；已随仓库提供编译产物 `src/linux_mcp/bin/vptr`）
 - `grim`、`tesseract`（系统 tessdata 需有 eng；chi_sim 随仓库携带）
 - [uv](https://docs.astral.sh/uv/)（模板匹配依赖 numpy，已在 pyproject.toml）
 
@@ -67,7 +67,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **Command**：`/path/to/windows-mcp-custom/linux/.venv/bin/linux-desktop-mcp`
 - **Arguments**：无
 - **Working directory**：`/path/to/windows-mcp-custom/linux`
-- 环境变量无需填写（Hyprland 旧签名、Wayland 环境、ydotoold 均由服务端自愈）
+- 环境变量无需填写（Hyprland 旧签名、Wayland 环境均由服务端自愈）
 
 ## 工具面（Batch-First）
 
@@ -153,6 +153,12 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **验证方式**：输入 `LMCP-EDIT-OK`/`LMCP-BATCH-OK`/`LMCP-SHEET2-OK` 后按 Up + Ctrl+C，`wl-paste` 精确匹配三个值；切换「说明」sheet 后 OCR 命中 `TARGET-CELL`/`STATUS:READY`。
 - **边界**：本机 WPS 表格（`et`）依赖 Qt xcb，当前 `DISPLAY=:3` 无可用 X socket/auth，启动即退出/段错误，未能实测 WPS；本次数据为 LibreOffice Calc。`read_ocr` 默认 `limit=120` 可能截断大表行，大表建议传 `region` + 更大 `limit`（实测区域 OCR 1.4s、213 行）。
 
+### 多用户输入隔离根因修复（v1.5.5）
+
+- **根因**：旧版 `input.py` 走 `ydotool`（内核 `uinput` 全局虚拟设备 `/dev/input/event*`），`wheel.py` 还自建 `/dev/uinput` 的 `lmcp-wheel`。本机多个用户 Hyprland 并存；设备默认 `group=input 660`，ACL 只在后续 open 生效，3 秒轮询的 `uu-input-guard` 赢不了 libinput 热插拔毫秒级竞争。其他账户（Elysia 在 `input` 组；Echo_Curtai 曾被旧版 guard 时间启发式误锁过 event22）的 Hyprland 持有句柄后，本会话的点击/按键/滚轮会同时送到它们桌面。
+- **修复**：鼠标移动/按键/拖拽/滚轮改走 `zwlr_virtual_pointer_manager_v1`（`native/vptr` C helper），键盘/文本/粘贴改走 `wtype`（`zwp_virtual_keyboard_manager_v1`）；两者只连接当前用户的 `WAYLAND_DISPLAY`（arlune 的 `wayland-1`），事件不会离开当前 compositor，也不再创建 `/dev/uinput` 设备或启动 `ydotoold`。`wheel.py` 改为兼容转发层，旧 `ydotoold` 用户单元已停用并改名备份（`ydotoold.service.disabled-v155`）。
+- **验证**：真机 Qt 测试窗口（Wayland）验证左/右/中键、拖拽、滚轮上下/左右方向、文本输入、Ctrl+A/C、粘贴；MCP stdio 新进程 `batch`（click/type/key/scroll）通过；`selftest` **21/21 PASS**；停用 `ydotoold` 后全链路仍正常，无 `ydotoold` 进程/设备。
+
 ### QQ 操作与 Ctrl+C 崩溃根因（v1.5.4）
 
 - **崩溃根因（已定位到指令级）**：2026-12-26/29/31 的 QQ 崩溃 tombstone 全部相同：`wrapper.node+0x667676f`，`SIGSEGV fault addr=0xe8`。反汇编 `wrapper.node` 0x6676750 处：`XInitThreads()` → `XOpenDisplay(NULL)` → `mov 0xe8(%rax),%rax`；`XOpenDisplay` 返回 NULL 时直接崩在 0xe8。QQ 剪贴板仍是 X11 实现，复制/Ctrl+C 时会起这个 X11 剪贴板线程。
@@ -179,16 +185,15 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - a11y 匹配按 **窗口 pid** 对齐 AT-SPI 应用（窗口 class `deepseek-ai-dsh-desktop`
   ↔ 总线应用名 `open-deepseek-harness-desktop` 名字不同）；可用时
   `read_ocr` / `click_text` 走 a11y（~0.2-1.0s、带精确坐标），不可用时回退 OCR。
-- 输入框/地址栏文本优先用 `batch` 的 `paste`（`wl-copy` + Ctrl+V）；ydotool `type`
-  在 Electron 输入框实测会丢字符/串字符（可用 `type` 的 `method:"paste"` 等价）。
+- 输入框/地址栏文本优先用 `batch` 的 `paste`（`wl-copy` + Ctrl+V）；虚拟键盘 `type`
+  在 Electron 输入框仍可能丢字符/串字符（可用 `type` 的 `method:"paste"` 等价）。
 - 滚轮 `dy>0` 向下、`dy<0` 向上；`batch` 里可传 `x,y` 先移过去再滚，避免滚到别的滚动容器。
 
 ## 配置（环境变量，全部可选）
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `LINUX_MCP_INPUT_SCALE` | `0.5` | ydotool 坐标 = 逻辑坐标 × scale（2x 缩放屏实测值） |
-| `YDOTOOL_SOCKET` | `/run/user/$UID/.ydotool_socket` | |
+| `LINUX_MCP_VPTR` | `src/linux_mcp/bin/vptr` | Wayland 虚拟指针 helper 路径 |
 | `LINUX_MCP_CACHE` | `~/.cache/linux-mcp` | 截图缓存（自动只留最近 12 张） |
 | `LINUX_MCP_TESSDATA` | `linux/assets/tessdata` | |
 | `LINUX_MCP_OCR_LANGS` | 自动（chi_sim+eng） | |
@@ -207,6 +212,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.5.5**：多用户输入隔离根因修复：ydotool/uinput 全局注入 → 当前 Wayland 会话内虚拟指针/虚拟键盘；停用 ydotoold，滚轮不再创建 uinput 设备；Qt 真机 + MCP stdio + selftest 21/21 验证
 - [x] **1.5.4**：定位并修复 QQ Ctrl+C 崩溃根因（XOpenDisplay(NULL) 因 /tmp/.X11-unix/X3 符号链接被清理返回 NULL → wrapper.node+0x667676f 崩在 0xe8）；qq-fixed 运行期看护 + systemd 用户服务 + MCP x11socket 自愈；新增 AT-SPI `a11y_invoke` / `a11y_set_text`（batch `invoke_text` / `set_text`）、`clipboard_get` / `clipboard_set`、`launch_app`；QQ Ctrl+C 真机验证通过，selftest 21/21 PASS
 - [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
 
