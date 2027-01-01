@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
-from linux_mcp import batch, dstate, estop, input as inp, ocr, template  # noqa: E402
+from linux_mcp import a11y, batch, dstate, estop, input as inp, ocr, template  # noqa: E402
 from linux_mcp.screen import shoot  # noqa: E402
 
 results = []
@@ -106,6 +106,66 @@ def _batch_pacing():
 
 
 check("Batch 步间节拍", _batch_pacing)
+
+
+def _ocr_wordbox_precision():
+    line = {
+        "text": "删除 取消", "left": 100, "top": 200, "w": 560, "h": 30, "conf": 99,
+        "words": [
+            {"t": "删除", "x": 100, "y": 200, "w": 40, "h": 30, "conf": 99},
+            {"t": "取消", "x": 560, "y": 200, "w": 40, "h": 30, "conf": 99},
+        ],
+    }
+    hits = ocr._match_line(line, ocr._normalize_text("删除"), 0.55, False)
+    assert hits, "未命中 删除"
+    c = hits[0]
+    assert abs(c["x"] - 120) <= 2, f"词盒中心错误: {c}"
+    assert abs(c["x"] - 380) > 100, f"仍点整行中心: {c}"
+    line2 = {
+        "text": "ALPHA BETA GAMMA", "left": 100, "top": 300, "w": 700, "h": 30, "conf": 99,
+        "words": [
+            {"t": "ALPHA", "x": 100, "y": 300, "w": 60, "h": 30, "conf": 99},
+            {"t": "BETA", "x": 500, "y": 300, "w": 50, "h": 30, "conf": 99},
+            {"t": "GAMMA", "x": 700, "y": 300, "w": 60, "h": 30, "conf": 99},
+        ],
+    }
+    h2 = ocr._match_line(line2, ocr._normalize_text("BETA"), 0.55, False)
+    assert h2 and abs(h2[0]["x"] - 525) <= 2, f"英文词盒中心错误: {h2}"
+    return f"删除中心 x={c['x']}（整行中心 380），BETA 中心 x={h2[0]['x']}"
+
+
+check("OCR 词盒精确子串（非整行中心）", _ocr_wordbox_precision)
+
+
+def _a11y_frame_only_quality():
+    shallow = a11y._quality({"ok": True, "lines": [
+        {"role": "frame", "text": "窗口标题", "left": 0, "top": 0, "w": 1000, "h": 800},
+    ]})
+    assert shallow["usable"] is False and shallow["tree"] == "frame-only", shallow
+    rich = a11y._quality({"ok": True, "lines": [
+        {"role": "frame", "text": "窗口标题", "left": 0, "top": 0, "w": 1000, "h": 800},
+        {"role": "push button", "text": "发送", "left": 10, "top": 10, "w": 60, "h": 30},
+    ]})
+    assert rich["usable"] is True and rich["tree"] == "content", rich
+    return "frame-only 判不可用（自动回退 OCR），内容节点判可用"
+
+
+check("a11y frame-only 判据", _a11y_frame_only_quality)
+
+
+def _batch_normalize_v151():
+    sc = batch._normalize({"op": "shortcut", "keys": "ctrl+l, enter"})
+    assert sc["op"] == "shortcut" and sc["keys"] == ["ctrl+l", "enter"], sc
+    tp = batch._normalize({"op": "type", "text": "hi"})
+    assert tp["method"] == "auto", tp
+    vc = batch._normalize({"op": "visual_click", "target": "发送"})
+    assert vc["refine"] is True and vc["verify"] is False, vc
+    dc = batch._normalize({"op": "double_click", "loc": [1, 2]})
+    assert dc["op"] == "click" and dc["count"] == 2, dc
+    return "shortcut keys / type auto / visual refine=True / double_click"
+
+
+check("Batch 1.5.1 归一化", _batch_normalize_v151)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]

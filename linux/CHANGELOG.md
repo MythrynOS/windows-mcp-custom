@@ -3,6 +3,48 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.1 · 2027-01-01（准确度对齐审计：Capy 内置浏览器 / OCR 词盒 / 焦点与窗口防误点）
+
+针对「优化程度和准确度是否达到上游 1.5.0」逐项对照上游 `custom` 分支源码，并在本机复现 Capy 内置浏览器控制问题后修复：
+
+### 一、根因与修复
+
+1. **Capy/Electron frame-only a11y 假结果（Capy 内置浏览器误点主因）**：Capy 是 Electron，未启用 `--force-renderer-accessibility` 时 AT-SPI 只有 1 个 `frame` 节点（标题）。旧 `a11y_find("capy","Capy")` 把标题当命中，返回整窗中心 `(943,515)` 点击；旧 `read_ocr(window="capy")` 因自动带 region 把 1 行 frame 当 OCR 结果返回（2.9ms 假结果）。
+   - 修复：`a11y.py` 增加内容质量判据（`frame/window/root pane/application/...` 容器角色不计入内容；`usable` / `tree=frame-only`），`a11y_find` 只匹配内容节点、树浅时返回失败并提示；`read_ocr` 仅在 `usable` 时用 a11y，否则自动回退 OCR（新增 `source=auto|ocr|a11y` 诊断参数）。
+   - 实测：`a11y_find("capy","Capy")` 旧返回 frame `(943,515)` → 新 13.9ms 返回 ok=false + hint；`read_ocr(window="capy")` 旧 1 行假结果 → 新 `source=ocr` 正常读出页面/线程文字。
+2. **OCR 点击整行中心 → 匹配字词并集中心（长行点偏）**：旧 `find_text` 只返回整行 bbox 中心；一行里「删除   取消」或长句里 `desktopState` 会点偏到中间空白。现按上游 `text_finder._match_ocr_lines` 实现词盒级精确子串 + 滑窗模糊兜底（短查询不模糊）。
+   - 实测：测试页 `删除` 词盒中心 x=120（整行中心 380）、`BETA` x=525；Capy 长行 `MCP 已连接` x=798（旧整行中心 1088）。
+3. **暗色主题 OCR 提速与中文按钮识别**：查询含中文走 Otsu 阈值去背景/按钮边框 + 1.5x 放大 + `chi_sim`；纯英文查询走反相 + `eng`；整屏读仍反相 `chi_sim+eng`；tesserocr API 按语言常驻缓存 + 同图短缓存。
+   - 实测：英文 `click_text` 3.07s→1.09s；中文 3.1s→1.4-1.6s；Chrome 暗色页中文按钮 `删除/取消/发送消息/取消操作/输入测试框` 全部识别（旧版漏掉中文按钮）；Capy 整屏 OCR 3.1-4.0s→1.98-2.61s。
+4. **batch 文字/视觉/模板步骤未限定绑定窗口**：旧版 `batch(window=...)` 内 `click_text` 不带步骤 window 时会在活动窗口/全屏查找，焦点被抢时可能点到别的窗口（实测误命中 Capy 文本）。现统一用绑定窗口 address 作用域：`click_text` 走 `server.click_text(window=bound)`，`wait_text`/`visual_*`/`template` 自动裁到绑定窗口矩形。
+5. **Electron/Chromium 输入自动 paste + 剪贴板确认**：`type` 默认 `auto`——活动窗口为 Capy/DSH/Chrome/Chromium/QQ 等自动走 `wl-copy + Ctrl+V`，其余走 `ydotool type`；粘贴前轮询 `wl-paste` 确认剪贴板已持有文本，避免固定 0.3s 偶发丢粘贴。
+6. **多窗口歧义防误操作 `[WINDOW_AMBIGUOUS]`**：`find_windows`/`resolve_window` 按 address/精确标题/精确 class/子串排序；同优先级多个候选（如两个 Capy/Chrome 窗口）拒绝操作并列出标题，可用完整标题或 address 消歧；`ensure_window`/`maximize_window` 生效。
+7. **Capy 启动器启用 renderer a11y（下次启动生效）**：在 `~/.local/bin/capy` 加 `GNOME_ACCESSIBILITY=1` + `--force-renderer-accessibility`（与 DSH/Chrome 相同双条件；原文件备份 `~/.local/bin/capy.bak-a11y-20270101-205144`）。当前运行中的 Capy 进程未重启，仍自动走 OCR 回退；下次启动后 Capy 内置浏览器页面节点可直接走 AT-SPI（毫秒级）。
+8. **对齐上游 1.5.0 细节**：`visual_click` `refine` 默认改回 `True`（全屏定位后裁 360x360 复核），并新增 a11y 命中节点语义防混 `[VISUAL_MISMATCH]`（填充/字体颜色、最大化/还原、颜色词）；`verify_effect` 支持 `click_text`；`shortcut` 支持 `keys` 列表（兼容 hotkey/press）及 `double_click`/`right_click` 别名；`ensure_window` 目标已聚焦时直接返回（省 250-350ms）；`wait_text` 轮询按 OCR 耗时补齐间隔。
+9. **Capy MCP 结果重复 JSON**：FastMCP 4 对 dict 返回值同时发 `TextContent` 与 `structuredContent`，Capy 适配层把两者拼接，导致同一 JSON 出现两遍（回传体量翻倍且难解析）。服务端 13 个工具统一 `output_schema=None` 并加 `_TextOnlyMiddleware` 清空 `structuredContent`；Capy 实测 `desktop_state` 返回单份 JSON（1263 字符，原两遍 2526 字符），`read_ocr(window="capy")` 经 Capy MCP 实测 `source=ocr`、单份 JSON、2.04s。
+
+### 二、v1.5.1 真机实测数据
+
+| 项 | 结果 |
+| --- | --- |
+| selftest（原 9 项 + 词盒精度 / frame-only 判据 / Batch 归一化） | **12/12 PASS** |
+| Capy a11y frame-only | `a11y_texts('capy')` usable=false/tree=frame-only；`a11y_find('capy','Capy')` ok=false 14ms |
+| Capy read_ocr 回退 | `source=ocr` 正常返回内容；1.98-2.61s（旧假结果 1 行 2.9ms；旧 OCR 3.1-4.0s） |
+| 词盒精度 | 删除 x=120（整行 380）、BETA x=525；Capy `MCP 已连接` x=798（旧 1088） |
+| Chrome 暗色测试页（无 a11y，模拟 Capy） | 中文按钮全识别；click_text 删除→STATUS:DELETE、发送消息→STATUS:发送消息、BETA→STATUS:BETA |
+| type auto / shortcut | `abc123-XY` → STATUS:INPUT:abc123-XY；`shortcut ctrl+a` + type → STATUS:INPUT:SHORTCUT-OK |
+| drag / maximize | canvas 拖拽 → STATUS:DRAG:8；maximize 917x1030→1886x1030，二次 already_maximized=true |
+| verify_effect | 空白点击 `[CLICK_NO_EFFECT]` diff=0.0000；有变化场景通过 |
+| 多窗口歧义 | 两个同标题 Chrome 窗口：`resolve_window`/`ensure_window` 返回 `[WINDOW_AMBIGUOUS]` 列出 2 候选；address 可唯一解析 |
+| 焦点守卫 | 测试中焦点被切走时盲输入步返回 `[FOCUS_CHANGED]` 未派发 |
+| Capy MCP v1.5.1 实测 | DSH/Capy MCP 子进程已重载；`desktop_state` 单份 JSON 1263 字符；`read_ocr(window="capy")` 单份 JSON、source=ocr、2.04s |
+
+### 三、与上游 Windows 1.5.0 仍存在的差距（如实记录）
+
+- 未移植：协作控制 HUD / 自动续跑 / 空闲释放（Linux 以 evdev Esc 急停 + 焦点守卫替代）；Excel 表格 `select_cell`/`paste_grid`/`read_cells`；UIA `Invoke/ValuePattern` 直调与 `click_idx`；batch 的 `if_text`/`while_not_text`/`invoke_text`/`set_value`/`graphic`/`verify_path`/`await_window`/`switch`/`expect`/`read`/`yield` 等高级步骤。
+- Linux a11y 覆盖取决于应用是否启用 renderer a11y；Capy 需重启启用 `--force-renderer-accessibility` 后才走毫秒级 a11y，当前进程走 OCR。
+- tesseract CPU OCR 仍慢于 Windows 系统 OCR（英文查询 ~0.8-1.1s，中文 ~1.4-1.6s，整屏 ~2s）；Windows 1.5.0 的 UIA 命中名称校验在 Linux 仅以 a11y 语义防混近似实现。
+
 ## linux-v1.5.0 · 2027-01-01（对齐上游 Windows-MCP Custom 1.5.0 + DSH 控制电脑专项优化）
 
 上游 `custom` 分支 97e19147 / `custom-v1.5.0`（2027-01-01 发布）同步移植，并把 DSH 真实使用中暴露的控制问题一并修复。

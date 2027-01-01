@@ -148,25 +148,63 @@ def _client_by_address(addr: str) -> dict | None:
     return None
 
 
-def find_window(match: str) -> dict | None:
-    """跨全部工作区按 address/class/title 子串找窗口（大小写不敏感）。"""
+def find_windows(match: str) -> list[dict]:
+    """跨全部工作区按 address/class/title 找窗口，返回最高优先级匹配列表。
+
+    精确 title/address > 精确 class > title 子串 > class 子串；同优先级多个即歧义。
+    对齐上游 [WINDOW_AMBIGUOUS]：多窗口同名 class 时不静默选第一个误操作。
+    """
     m = (match or "").strip().lower()
     if not m:
-        return None
+        return []
     if m.startswith("0x"):
         c = _client_by_address(match.strip())
-        if c:
-            return c
+        return [c] if c else []
     try:
         data = json.loads(_hyprctl(["clients", "-j"]))
     except (RuntimeError, json.JSONDecodeError):
-        return None
+        return []
+    ranked: list[tuple[int, dict]] = []
     for c in data:
         if not c.get("mapped") or c.get("hidden"):
             continue
-        if m in (c.get("class") or "").lower() or m in (c.get("title") or "").lower():
-            return c
-    return None
+        cls = (c.get("class") or "").lower()
+        title = (c.get("title") or "").lower()
+        if m == title:
+            rank = 100
+        elif m == cls:
+            rank = 80
+        elif m in title:
+            rank = 60
+        elif m in cls:
+            rank = 50
+        else:
+            continue
+        ranked.append((rank, c))
+    if not ranked:
+        return []
+    ranked.sort(key=lambda item: -item[0])
+    top = ranked[0][0]
+    return [c for rank, c in ranked if rank == top]
+
+
+def find_window(match: str) -> dict | None:
+    """返回最高优先级匹配窗口（多候选歧义由 resolve_window/ensure_window 拦截）。"""
+    cands = find_windows(match)
+    return cands[0] if cands else None
+
+
+def resolve_window(match: str) -> tuple[dict | None, str | None]:
+    """解析唯一目标窗口；0 个或多个同优先级候选时返回错误说明。"""
+    cands = find_windows(match)
+    if not cands:
+        return None, f"全部工作区均无匹配窗口: {match!r}"
+    if len(cands) > 1:
+        desc = "; ".join(
+            f"{c.get('class') or '?'}:{(c.get('title') or '')[:60]!r}" for c in cands[:6])
+        return None, (f"[WINDOW_AMBIGUOUS] {match!r} 匹配到 {len(cands)} 个窗口: {desc}。"
+                      "请用更完整的窗口标题或 address 消歧，未发送任何输入。")
+    return cands[0], None
 
 
 def _clamp_to_monitor(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
@@ -221,9 +259,9 @@ def ensure_window(match: str, bring_into_view: bool = True) -> dict:
     v1.5.0 增强：窗口完全落在显示器外（Hyprland scrolling 布局实测会把窗口放到
     x=2739 之类的屏外坐标）时，自动浮动并移回焦点显示器内，避免「聚焦了但看不见」。
     """
-    c = find_window(match)
+    c, err = resolve_window(match)
     if not c:
-        return {"ok": False, "error": f"全部工作区均无匹配窗口: {match!r}"}
+        return {"ok": False, "error": err}
     ws = c.get("workspace")
     wsid = ws.get("id") if isinstance(ws, dict) else ws
     addr = c.get("address")
@@ -238,29 +276,36 @@ def ensure_window(match: str, bring_into_view: bool = True) -> dict:
                 if mon:
                     if not c.get("floating"):
                         _dispatch(f'hl.dsp.window.float({{ window = "address:{addr}" }})')
-                        time.sleep(0.15)
+                        time.sleep(0.08)
                     tx = mon["x"] + max(10, (mon["width"] - w) // 2)
                     ty = mon["y"] + max(10, (mon["height"] - h) // 2)
                     _dispatch(f'hl.dsp.window.move({{ window = "address:{addr}", x = {tx}, y = {ty} }})')
-                    time.sleep(0.15)
+                    time.sleep(0.08)
                     moved = True
                     c = _client_by_address(addr) or c
         except Exception:
             pass
+    # 已经在前台且无需搬窗时直接返回，省掉 250-350ms 的盲等（read_ocr/click_text
+    # 带 window= 时每次都先走这里，Capy 实测是固定开销）。
+    ok = False
+    if not moved:
+        cur = active_window()
+        if cur.get("address") == addr:
+            ok = True
     # Hyprland 0.56：dispatch 裸参数会被当 Lua 解析报 ')' expected，
     # 必须用 hl.dsp.focus({ window = ... })——聚焦跨工作区窗口会一并切过去。
-    # dispatch 是异步的，短等待后焦点可能还没落位 → 重试确认（实测竞态踩过）。
-    ok = False
-    for attempt in range(4):
-        _dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
-        time.sleep(0.35 if attempt else 0.25)
-        try:
-            cur = json.loads(_hyprctl(["activewindow", "-j"]))
-            ok = cur.get("address") == addr
-        except Exception:
-            ok = False
-        if ok:
-            break
+    # dispatch 是异步的 → 短间隔轮询确认（实测竞态踩过；旧版固定 sleep 0.25-0.35s）。
+    if not ok:
+        for attempt in range(10):
+            _dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+            time.sleep(0.08 if attempt else 0.04)
+            try:
+                cur = json.loads(_hyprctl(["activewindow", "-j"]))
+                ok = cur.get("address") == addr
+            except Exception:
+                ok = False
+            if ok:
+                break
     return {
         "ok": ok,
         "address": addr,
@@ -279,9 +324,9 @@ def maximize_window(match: str) -> dict:
 
     与上游 1.5.0 同语义：已最大化时返回 already_maximized，不重复切换导致还原。
     """
-    c = find_window(match)
+    c, err = resolve_window(match)
     if not c:
-        return {"ok": False, "error": f"全部工作区均无匹配窗口: {match!r}"}
+        return {"ok": False, "error": err}
     addr = c.get("address")
     cur_fs = c.get("fullscreen", 0)
     if cur_fs in (1, 2):

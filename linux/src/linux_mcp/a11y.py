@@ -6,14 +6,17 @@
 - 主进程无 gi（如 uv 管的纯 venv）→ 常驻系统 python3 桥进程（a11y_worker.py，
   JSON 行协议，实测稳态查询 200-400ms）。
 
-判据链：目标应用出现在 Atspi.get_desktop() → 走本层；
-不在总线上（如未启用 a11y 的 Chrome、foot 终端）→ 回退 OCR（见 ocr.py）。
+判据链：目标应用出现在 Atspi.get_desktop() 且树里有实际内容节点 → 走本层；
+只有顶层 frame/window 容器（Electron/Chromium 未启用 --force-renderer-accessibility 时
+实测只暴露 frame 标题）→ 判为 frame-only，不用于定位/读屏，自动回退 OCR；
+不在总线上 → 回退 OCR（见 ocr.py）。
 
 坐标均为屏幕逻辑坐标（CoordType.SCREEN），与 grim/ydotool 逻辑坐标一致。
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import subprocess
@@ -24,6 +27,24 @@ from .dstate import active_window, find_window
 
 _worker_lock = threading.Lock()
 _worker: dict = {"p": None}  # {"p": Popen, "w": stdin text wrapper}
+
+# 顶层容器/布局节点不是可点击内容：Electron 未开 renderer a11y 时树里只有 frame，
+# 旧版把 frame 标题当文字命中并点击整窗中心（Capy 内置浏览器实测误点根因之一）。
+_CONTAINER_ROLES = frozenset({
+    "frame", "window", "root pane", "application", "filler", "panel",
+    "scroll pane", "viewport", "document web", "document frame",
+    "internal frame", "desktop frame", "layered pane", "glass pane",
+    "split pane", "tab list", "list", "tree", "table", "tool bar",
+})
+_CLICKABLE_ROLES = frozenset({
+    "push button", "toggle button", "check box", "radio button",
+    "menu item", "menu", "link", "page tab", "combo box", "switch",
+})
+_HINT_SHALLOW = (
+    "a11y 树只有顶层容器（Electron/Chromium 可能未启用 renderer a11y）。"
+    "可给应用启动加 --force-renderer-accessibility 且设 GNOME_ACCESSIBILITY=1；"
+    "当前 read_ocr/click_text/wait_text 会自动回退 OCR。"
+)
 
 
 def _has_gi() -> bool:
@@ -53,7 +74,6 @@ def _worker_call(req: dict, timeout: float = 15.0) -> dict:
                    "DBUS_SESSION_BUS_ADDRESS": _os.environ.get(
                        "DBUS_SESSION_BUS_ADDRESS", f"unix:path={xdg}/bus"),
                    "WAYLAND_DISPLAY": _os.environ.get("WAYLAND_DISPLAY", "wayland-1")}
-            # 系统 python3 必须有 gi；优先找 /usr/bin/python3
             exe = "/usr/bin/python3"
             p = subprocess.Popen(
                 [exe, str(worker_py)],
@@ -75,7 +95,6 @@ def _worker_call(req: dict, timeout: float = 15.0) -> dict:
                 raise RuntimeError("worker 无响应")
             return json.loads(line)
         except Exception as e:
-            # worker 出问题就丢弃重启，下次调用重建
             try:
                 _worker["p"].kill()
             except Exception:
@@ -85,7 +104,6 @@ def _worker_call(req: dict, timeout: float = 15.0) -> dict:
 
 
 def _match_app_hint(match: str) -> str:
-    """桥通道下没有本地窗口对象，仅把 Hyprland class 作为匹配提示传给 worker。"""
     return match or ""
 
 
@@ -186,12 +204,11 @@ def _in_bounds(line: dict, bounds: list[int] | None) -> bool:
     return not (x + w <= bx or x >= bx + bw or y + h <= by or y >= by + bh)
 
 
-_CHROMIUM_CLASSES = ("chrome", "chromium", "electron", "qq", "chatgpt", "code", "dsh")
+_CHROMIUM_CLASSES = ("chrome", "chromium", "electron", "qq", "chatgpt", "code", "dsh", "capy")
 
 
 def _diagnose_offline(match: str) -> str | None:
-    """目标不在 a11y 总线时的针对性诊断，区分三种情况：
-    ①应用没跑 / 匹配不到窗口；②chromium 系在跑但缺双启动条件；③自绘应用本就不暴露 a11y。"""
+    """目标不在 a11y 总线时的针对性诊断。"""
     win = find_window(match) if match else None
     if win is None:
         if not match:
@@ -209,7 +226,6 @@ def _diagnose_offline(match: str) -> str | None:
 
 
 def _enrich_offline(r: dict, match: str) -> dict:
-    """统一出口：给「不在 a11y 总线」类错误附诊断 hint（双通道共用）。"""
     if isinstance(r, dict) and not r.get("ok") and "不在 a11y 总线" in (r.get("error") or ""):
         hint = _diagnose_offline(match)
         if hint:
@@ -218,74 +234,133 @@ def _enrich_offline(r: dict, match: str) -> dict:
     return r
 
 
-def a11y_texts(match: str | None = None, region=None, pid: int | None = None) -> dict:
+def _is_content_line(line: dict) -> bool:
+    role = (line.get("role") or "").strip().lower()
+    if role in _CONTAINER_ROLES:
+        return False
+    text = (line.get("text") or "").strip()
+    return bool(text)
+
+
+def _quality(r: dict, bounds: list[int] | None = None) -> dict:
+    """给 a11y 结果标注内容质量：usable / content_count / tree。"""
+    if not isinstance(r, dict) or not r.get("ok"):
+        return r
+    lines = r.get("lines") or []
+    content = [ln for ln in lines if _is_content_line(ln)]
+    if bounds:
+        bx, by, bw, bh = bounds
+        total_area = max(1, bw * bh)
+        content = [ln for ln in content
+                   if (ln.get("w", 0) * ln.get("h", 0)) < 0.85 * total_area]
+    r["content_count"] = len(content)
+    r["usable"] = bool(content)
+    r["tree"] = "content" if content else ("frame-only" if lines else "empty")
+    if not content:
+        r["shallow"] = True
+        r["hint"] = _HINT_SHALLOW
+    return r
+
+
+def _collect(match: str | None, region=None, pid: int | None = None) -> dict:
     match, pid = _resolve_match(match, pid)
     bounds = _target_bounds(match, region)
     pid = _target_pid(match, pid)
     if _has_gi():
-        return _enrich_offline(_inproc_texts(match, bounds=bounds, pid=pid), match)
-    return _enrich_offline(
-        _worker_call({"cmd": "texts", "match": _match_app_hint(match),
-                      "pid": pid, "bounds": bounds}), match)
-
-
-def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=None,
-              pid: int | None = None) -> dict:
-    match, pid = _resolve_match(match, pid)
-    bounds = _target_bounds(match, region)
-    pid = _target_pid(match, pid)
-    if _has_gi():
-        # 进程内：复用 worker 的匹配逻辑代价高，直接本地实现
-        import difflib
         r = _inproc_texts(match, bounds=bounds, pid=pid)
-        if not r.get("ok"):
-            return _enrich_offline(r, match)
-        q = _norm_cmp(query)
-        best, best_score = None, 0.0
-        clickable_roles = {"push button", "toggle button", "check box", "radio button",
-                           "menu item", "menu", "link", "page tab", "combo box", "switch"}
-        for line in r["lines"]:
-            t = _norm_cmp(line["text"])
-            if not t:
+    else:
+        r = _worker_call({"cmd": "texts", "match": _match_app_hint(match),
+                          "pid": pid, "bounds": bounds})
+    r = _enrich_offline(r, match)
+    if r.get("ok"):
+        r["_bounds"] = bounds
+    return r
+
+
+def _pick_best(lines: list[dict], query: str, min_score: float,
+               exact: bool = False) -> tuple[dict | None, float]:
+    q = _norm_cmp(query)
+    best, best_score = None, 0.0
+    for line in lines:
+        if not _is_content_line(line):
+            continue
+        t = _norm_cmp(line["text"])
+        if not t:
+            continue
+        if exact:
+            if t != q:
                 continue
+            score = 1.0
+        elif t == q:
+            score = 1.0
+        else:
             score = difflib.SequenceMatcher(None, q, t).ratio()
             if q and q in t:
                 score = max(score, 0.95)
-            if score < min_score:
-                continue
-            if (score > best_score + 0.001
-                    or (abs(score - best_score) <= 0.001 and best is not None
-                        and line["role"] in clickable_roles and best["role"] not in clickable_roles)):
-                best_score, best = score, line
-        if best is None:
-            return {"ok": False, "error": f"a11y 树中未找到文字: {query!r}",
-                    "elapsed_ms": r.get("elapsed_ms")}
-        return {"ok": True, "text": best["text"], "role": best["role"],
-                "score": round(best_score, 3),
-                "x": best["left"] + best["w"] // 2, "y": best["top"] + best["h"] // 2,
-                "left": best["left"], "top": best["top"], "w": best["w"], "h": best["h"],
-                "app": r["app"], "elapsed_ms": r.get("elapsed_ms")}
-    return _enrich_offline(
-        _worker_call({"cmd": "find", "match": _match_app_hint(match),
-                      "query": query, "min_score": min_score,
-                      "pid": pid, "bounds": bounds}), match)
+        if score < min_score:
+            continue
+        line_clickable = (line.get("role") or "").lower() in _CLICKABLE_ROLES
+        best_clickable = bool(best and (best.get("role") or "").lower() in _CLICKABLE_ROLES)
+        if (score > best_score + 0.001
+                or (abs(score - best_score) <= 0.001 and best is not None
+                    and line_clickable and not best_clickable)
+                or (abs(score - best_score) <= 0.001 and best is not None
+                    and line_clickable == best_clickable
+                    and len(t) < len(_norm_cmp(best["text"])))):
+            best_score, best = score, line
+    return best, best_score
+
+
+def a11y_texts(match: str | None = None, region=None, pid: int | None = None) -> dict:
+    r = _collect(match, region=region, pid=pid)
+    bounds = r.pop("_bounds", None)
+    return _quality(r, bounds)
+
+
+def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=None,
+              pid: int | None = None, exact: bool = False) -> dict:
+    r = _collect(match, region=region, pid=pid)
+    bounds = r.pop("_bounds", None)
+    r = _quality(r, bounds)
+    if not r.get("ok"):
+        return r
+    if not r.get("usable"):
+        return {"ok": False,
+                "error": f"a11y 树仅有顶层容器，无可用内容节点（无法定位 {query!r}）",
+                "tree": r.get("tree"), "content_count": 0,
+                "hint": _HINT_SHALLOW, "elapsed_ms": r.get("elapsed_ms")}
+    content = [ln for ln in r.get("lines", []) if _is_content_line(ln)]
+    if bounds:
+        bx, by, bw, bh = bounds
+        total_area = max(1, bw * bh)
+        content = [ln for ln in content if (ln.get("w", 0) * ln.get("h", 0)) < 0.85 * total_area]
+    best, best_score = _pick_best(content, query, min_score, exact=exact)
+    if best is None:
+        return {"ok": False, "error": f"a11y 树中未找到文字: {query!r}",
+                "tree": r.get("tree"), "content_count": len(content),
+                "elapsed_ms": r.get("elapsed_ms")}
+    return {"ok": True, "text": best["text"], "role": best["role"],
+            "score": round(best_score, 3),
+            "x": best["left"] + best["w"] // 2, "y": best["top"] + best["h"] // 2,
+            "left": best["left"], "top": best["top"], "w": best["w"], "h": best["h"],
+            "app": r["app"], "tree": r.get("tree"),
+            "content_count": r.get("content_count"), "elapsed_ms": r.get("elapsed_ms")}
 
 
 def a11y_clickable(match: str | None = None, region=None, pid: int | None = None) -> dict:
-    match, pid = _resolve_match(match, pid)
-    bounds = _target_bounds(match, region)
-    pid = _target_pid(match, pid)
-    if _has_gi():
-        r = _inproc_texts(match, bounds=bounds, pid=pid)
-        if not r.get("ok"):
-            return _enrich_offline(r, match)
-        roles = {"push button", "toggle button", "check box", "radio button",
-                 "menu item", "menu", "link", "page tab", "combo box", "switch"}
-        return {"ok": True, "app": r["app"],
-                "items": [l for l in r["lines"] if l["role"] in roles]}
-    return _enrich_offline(
-        _worker_call({"cmd": "clickable", "match": _match_app_hint(match),
-                      "pid": pid, "bounds": bounds}), match)
+    r = _collect(match, region=region, pid=pid)
+    bounds = r.pop("_bounds", None)
+    r = _quality(r, bounds)
+    if not r.get("ok"):
+        return r
+    items = [ln for ln in r.get("lines", [])
+             if _is_content_line(ln) and (ln.get("role") or "").lower() in _CLICKABLE_ROLES]
+    out = {"ok": True, "app": r["app"], "items": items,
+           "usable": r.get("usable"), "tree": r.get("tree"),
+           "content_count": r.get("content_count")}
+    if not r.get("usable"):
+        out["hint"] = _HINT_SHALLOW
+    return out
 
 
 # ---------------- 进程内通道（主进程有 gi 时） ----------------
@@ -376,7 +451,6 @@ def _inproc_match_app(match: str, Atspi, pid: int | None = None) -> object | Non
             n = _norm_app(name)
             if cls and (cls in n or n in cls):
                 return app
-    import difflib
     best, best_score = None, 0.0
     for name, app in apps:
         score = difflib.SequenceMatcher(None, m, _norm_app(name)).ratio()
@@ -427,3 +501,25 @@ def _extents(node) -> tuple[int, int, int, int] | None:
     except Exception:
         pass
     return None
+
+
+def a11y_at_point(match: str | None = None, x: int = 0, y: int = 0,
+                  pid: int | None = None) -> dict:
+    """返回屏幕点 (x,y) 命中的最小 a11y 内容节点（用于视觉点击后的语义防误点校验）。"""
+    r = a11y_texts(match, pid=pid)
+    if not r.get("ok") or not r.get("usable"):
+        return {"ok": False, "tree": r.get("tree"), "error": r.get("error")}
+    hits = []
+    for ln in r.get("lines", []):
+        if not _is_content_line(ln):
+            continue
+        left, top, w, h = ln["left"], ln["top"], ln["w"], ln["h"]
+        if w <= 0 or h <= 0:
+            continue
+        if left <= x < left + w and top <= y < top + h:
+            hits.append(ln)
+    if not hits:
+        return {"ok": False, "tree": r.get("tree"), "error": "命中点不在 a11y 内容节点内"}
+    best = min(hits, key=lambda ln: ln["w"] * ln["h"])
+    return {"ok": True, "text": best["text"], "role": best["role"],
+            "left": best["left"], "top": best["top"], "w": best["w"], "h": best["h"]}

@@ -19,7 +19,8 @@ from . import dstate, estop, input, ocr, template
 from .config import STEP_DELAY_MS
 
 _BLIND_INPUT_OPS = frozenset({
-    "click", "move", "type", "paste", "key", "scroll", "drag", "hover", "click_template",
+    "click", "move", "type", "paste", "key", "shortcut", "scroll", "drag", "hover",
+    "click_template",
 })
 _NO_GUARD_OPS = frozenset({
     "ensure_window", "maximize_window", "switch", "sleep", "wait", "state",
@@ -56,6 +57,14 @@ def _parse_point(value, name: str = "loc") -> tuple[int, int]:
 def _normalize(act: dict) -> dict:
     a = dict(act or {})
     op = str(a.get("op") or a.get("action") or "").strip().lower()
+    if op in ("hotkey", "press"):
+        op = "shortcut"
+    if op in ("double_click", "dblclick"):
+        op = "click"
+        a.setdefault("count", 2)
+    elif op == "right_click":
+        op = "click"
+        a.setdefault("button", "right")
     if op == "wait":
         op = "sleep"
     if op in ("click", "move", "hover", "scroll") and "loc" not in a and "x" in a and "y" in a:
@@ -68,6 +77,11 @@ def _normalize(act: dict) -> dict:
     elif op == "key":
         if not a.get("name") and a.get("key"):
             a["name"] = a.pop("key")
+    elif op == "shortcut":
+        raw = a.get("keys") or a.get("shortcut") or a.get("sequence") or a.get("key") or a.get("name")
+        if isinstance(raw, str):
+            raw = [x.strip() for x in raw.split(",") if x.strip()] if "," in raw else [raw]
+        a["keys"] = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, (list, tuple)) else []
     elif op == "ensure_window":
         for k in ("match", "name", "title", "app", "window", "target"):
             if not a.get("match") and a.get(k):
@@ -91,8 +105,8 @@ def _normalize(act: dict) -> dict:
             a["text"] = a.get("value", "")
         if "delay_ms" not in a and "delay" in a:
             a["delay_ms"] = a["delay"]
-        if "method" not in a and a.get("paste"):
-            a["method"] = "paste"
+        if "method" not in a:
+            a["method"] = "paste" if a.get("paste") else "auto"
         if "modifier" not in a:
             a["modifier"] = "ctrl"
     elif op == "paste":
@@ -132,9 +146,9 @@ def _normalize(act: dict) -> dict:
                     a["target"] = a[k]
                     break
         if "verify" not in a:
-            a["verify"] = True
+            a["verify"] = False
         if "refine" not in a:
-            a["refine"] = False
+            a["refine"] = True
     elif op == "visual_drag":
         if not a.get("from_target"):
             for k in ("from", "start"):
@@ -165,6 +179,30 @@ def _normalize(act: dict) -> dict:
 def _bound_of(c: dict) -> dict:
     return {"address": c.get("address"), "class": c.get("class") or "",
             "title": (c.get("title") or "")[:80], "pid": c.get("pid")}
+
+
+def _bound_match(bound: dict | None) -> str | None:
+    if not bound:
+        return None
+    return bound.get("address") or bound.get("title") or bound.get("class") or None
+
+
+def _bound_region(bound: dict | None) -> list[int] | None:
+    """绑定窗口的屏幕矩形 [l,t,r,b]（供视觉/模板步骤自动限定在目标窗口内）。"""
+    m = _bound_match(bound)
+    if not m:
+        return None
+    c = dstate.find_window(m)
+    if not c:
+        return None
+    try:
+        x, y = int(c["at"][0]), int(c["at"][1])
+        w, h = int(c["size"][0]), int(c["size"][1])
+        if w > 0 and h > 0:
+            return [x, y, x + w, y + h]
+    except (KeyError, TypeError, ValueError, IndexError):
+        pass
+    return None
 
 
 def _focus_guard(bound: dict | None, act: dict, idx: int) -> str | None:
@@ -369,34 +407,22 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                     if eff is not None:
                         step["effect_diff"] = eff
                 elif op == "click_text":
-                    if act.get("window"):
-                        from . import server as _server
-                        res = _server.click_text(
-                            act["text"], min_score=act.get("min_score", 0.55),
-                            window=act.get("window"), region=act.get("region"))
-                        if not res.get("ok"):
-                            raise LookupError(res.get("error") or f"屏幕上未找到文字: {act['text']!r}")
-                        step["hit"] = res.get("hit")
-                        step["source"] = res.get("source", "ocr")
-                    else:
-                        from . import a11y as a11y_mod
-                        ah = a11y_mod.a11y_find(None, act["text"],
-                                                min_score=act.get("min_score", 0.55),
-                                                region=act.get("region"))
-                        if ah.get("ok"):
-                            input.click(ah["x"], ah["y"])
-                            step["hit"] = {"text": ah.get("text"), "x": ah["x"], "y": ah["y"],
-                                           "score": ah.get("score")}
-                            step["source"] = "a11y"
-                        else:
-                            hit = ocr.find_text(
-                                act["text"], region=act.get("region"),
-                                min_score=act.get("min_score", 0.55))
-                            if not hit:
-                                raise LookupError(f"屏幕上未找到文字: {act['text']!r}")
-                            input.click(hit.x, hit.y)
-                            step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y,
-                                           "score": hit.score}
+                    from . import server as _server
+                    eff_window = act.get("window") or _bound_match(bound)
+                    res = _server.click_text(
+                        act["text"], min_score=act.get("min_score", 0.55),
+                        window=eff_window, region=act.get("region"),
+                        exact=act.get("exact", False),
+                        verify_effect=bool(act.get("verify_effect")))
+                    if not res.get("ok"):
+                        err = res.get("error") or f"屏幕上未找到文字: {act['text']!r}"
+                        if "[CLICK_NO_EFFECT]" in err:
+                            raise RuntimeError(err)
+                        raise LookupError(err)
+                    step["hit"] = res.get("hit")
+                    step["source"] = res.get("source", "ocr")
+                    if res.get("effect_diff") is not None:
+                        step["effect_diff"] = res.get("effect_diff")
                 elif op == "ensure_window":
                     ens = dstate.ensure_window(act["match"])
                     if not ens.get("ok"):
@@ -419,9 +445,10 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                         if not ens.get("ok"):
                             raise RuntimeError(f"{ens.get('error')}（可见: {dstate.visible_hint()}）")
                         bound = _bound_of(ens)
-                    hit = (vision.locate_target_verified(act["target"], region=act.get("region"))
-                           if act.get("verify", True)
-                           else vision.locate_target(act["target"], region=act.get("region")))
+                    vis_region = act.get("region") or _bound_region(bound)
+                    hit = (vision.locate_target_verified(act["target"], region=vis_region)
+                           if act.get("verify", False)
+                           else vision.locate_target(act["target"], region=vis_region))
                     if not hit.get("found"):
                         raise LookupError(f"视觉小脑未找到目标: {act['target']!r} ({hit.get('note', '')})")
                     if act.get("refine") and act.get("region") is None:
@@ -434,6 +461,11 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                                            refined_from=[cx, cy])
                         except Exception:
                             pass
+                    mismatch = vision.check_target_mismatch(
+                        act["target"], int(hit["x"]), int(hit["y"]),
+                        window=act.get("window") or _bound_match(bound))
+                    if mismatch:
+                        raise RuntimeError(mismatch)
                     out, eff = _click_effect_check(
                         act, int(hit["x"]), int(hit["y"]),
                         lambda: input.click(int(hit["x"]), int(hit["y"])))
@@ -447,8 +479,9 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                     from . import vision
                     if act.get("window"):
                         dstate.ensure_window(act["window"])
+                    vis_region = act.get("region") or _bound_region(bound)
                     pair = vision.locate_pair(act["from_target"], act["to_target"],
-                                              region=act.get("region"))
+                                              region=vis_region)
                     if not pair.get("found"):
                         raise LookupError(
                             f"视觉小脑未找到拖拽目标: {act['from_target']!r}→{act['to_target']!r}")
@@ -460,7 +493,8 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                     from . import vision
                     if act.get("window"):
                         dstate.ensure_window(act["window"])
-                    step["result"] = vision.check_visual(act["question"], region=act.get("region"))
+                    vis_region = act.get("region") or _bound_region(bound)
+                    step["result"] = vision.check_visual(act["question"], region=vis_region)
                 elif op == "move":
                     x, y = _parse_point(act.get("loc"), "move.loc")
                     input.move(x, y)
@@ -474,13 +508,24 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                     input.hover(x, y, int(act.get("duration_ms", 300)))
                 elif op == "type":
                     input.type_text(act.get("text", ""), act.get("delay_ms", 12),
-                                    method=act.get("method", "type"),
+                                    method=act.get("method", "auto"),
                                     modifier=act.get("modifier", "ctrl"))
                 elif op == "key":
                     key_name = act.get("name") or act.get("key")
                     if not key_name:
                         raise ValueError('key 动作缺少 name（或 key）字段，如 {"op":"key","name":"ctrl+l"}')
                     input.key(key_name)
+                elif op == "shortcut":
+                    keys = act.get("keys") or []
+                    if not keys:
+                        raise ValueError('shortcut 动作缺少 keys（字符串列表），如 {"op":"shortcut","keys":["ctrl+l"]}')
+                    for ki, chord in enumerate(keys):
+                        if estop.watcher.triggered.is_set():
+                            raise KeyboardInterrupt("Esc 急停")
+                        input.key(str(chord))
+                        if ki < len(keys) - 1:
+                            _sleep_interruptible(0.025)
+                    step["keys"] = keys
                 elif op == "scroll":
                     if act.get("window"):
                         ens = dstate.ensure_window(act["window"])
@@ -506,38 +551,62 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                     step["from"] = [fx, fy]
                     step["to"] = [tx, ty]
                 elif op == "wait_text":
+                    from . import a11y as a11y_mod
                     region = act.get("region")
+                    eff_window = act.get("window") or _bound_match(bound)
                     if act.get("window"):
                         ens = dstate.ensure_window(act["window"])
                         if not ens.get("ok"):
                             raise LookupError(f"{ens.get('error')}（可见: {dstate.visible_hint()}）")
                         bound = _bound_of(ens)
-                        if region is None:
-                            c = dstate.find_window(act["window"])
-                            region = dstate.window_region(c) if c else None
+                        eff_window = act["window"]
+                    if eff_window and region is None:
+                        c = dstate.find_window(eff_window)
+                        region = dstate.window_region(c) if c else None
                     deadline = time.time() + float(act.get("timeout", 10))
                     hit = None
+                    hit_source = None
                     interval = float(act.get("interval", 0.5))
+                    exact = act.get("exact", False)
                     while time.time() < deadline:
                         if estop.watcher.triggered.is_set():
                             raise KeyboardInterrupt("Esc 急停")
-                        hit = ocr.find_text(act["text"], region=region,
-                                            min_score=act.get("min_score", 0.55))
-                        if hit:
+                        t_iter = time.monotonic()
+                        ah = a11y_mod.a11y_find(eff_window, act["text"], region=region,
+                                                min_score=act.get("min_score", 0.55), exact=exact)
+                        if ah.get("ok"):
+                            step["hit"] = {"text": ah.get("text"), "x": ah["x"], "y": ah["y"],
+                                           "score": ah.get("score"), "role": ah.get("role")}
+                            hit_source = "a11y"
                             break
-                        _sleep_interruptible(interval)
-                    if not hit:
+                        hit = ocr.find_text(act["text"], region=region,
+                                            min_score=act.get("min_score", 0.55), exact=exact)
+                        if hit:
+                            step["hit"] = {"text": hit.text, "matched": hit.matched,
+                                           "x": hit.x, "y": hit.y, "score": hit.score}
+                            hit_source = "ocr"
+                            break
+                        remain = interval - (time.monotonic() - t_iter)
+                        if remain > 0:
+                            _sleep_interruptible(min(remain, max(0.0, deadline - time.time())))
+                    if hit_source is None:
                         raise TimeoutError(f"等待文字超时: {act['text']!r}")
-                    step["hit"] = {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}
+                    step["source"] = hit_source
                 elif op == "capture_template":
                     if act.get("window"):
                         dstate.ensure_window(act["window"])
                     step["template"] = template.capture(act.get("name", "template"),
                                                         act.get("region"))
                 elif op == "wait_template":
-                    step["match"] = template.wait_match(act)
+                    tpl_step = act
+                    if act.get("region") is None and _bound_region(bound) is not None:
+                        tpl_step = dict(act, region=_bound_region(bound))
+                    step["match"] = template.wait_match(tpl_step)
                 elif op == "click_template":
-                    m = template.wait_match(act)
+                    tpl_step = act
+                    if act.get("region") is None and _bound_region(bound) is not None:
+                        tpl_step = dict(act, region=_bound_region(bound))
+                    m = template.wait_match(tpl_step)
                     cx, cy = m["x"], m["y"]
                     if act.get("offset") is not None:
                         dx, dy = _parse_point(act["offset"], "click_template.offset")

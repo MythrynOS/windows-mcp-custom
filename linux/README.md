@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.0**。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.1**（对齐 Windows 1.5.0 + 准确度审计补丁）。
 
 ## 架构映射（Windows → Linux）
 
@@ -14,10 +14,10 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 | Windows 系统 OCR | **tesserocr 常驻 API**（chi_sim+eng fast，TSV 词级行聚合、CJK 去空白归一化） |
 | Batch 工具面 | 同构：一次调用串多动作 + 增量状态回传 + 真实步间节拍（120ms） |
 | **快视觉小脑 1.4.x** | 同构移植（`vision.py`）：visual_click / visual_drag / visual_check |
-| **1.5.0 精确点击** | 真实轨迹 5 步 + 悬停 40ms + 按下保持 60ms + 松开停留 60ms（`input.click`） |
+| **1.5.0 精确点击** | 真实轨迹 5 步 + 悬停 40ms + 按下保持 60ms + 松开停留 60ms（`input.click`）；`type` 在 Electron/Chromium 自动改 paste |
 | **1.5.0 模板匹配** | `capture_template` / `wait_template` / `click_template`（只存内存，numpy FFT 互相关） |
-| **1.5.0 新 Batch 能力** | `maximize_window` / `hover` / `drag` / `on_error:"skip"` / `allow_dialog` / `verify_effect` / `state_mode` |
-| **1.5.0 弹窗拦截** | 绑定窗口后的焦点守卫：盲输入步遇到模态对话框/焦点切换返回 `[MODAL_DIALOG]` / `[FOCUS_CHANGED]` |
+| **1.5.0 新 Batch 能力** | `maximize_window` / `hover` / `drag` / `on_error:"skip"` / `allow_dialog` / `verify_effect` / `state_mode` / `shortcut` keys 列表 |
+| **1.5.0 弹窗拦截** | 绑定窗口后的焦点守卫：盲输入步遇到模态对话框/焦点切换返回 `[MODAL_DIALOG]` / `[FOCUS_CHANGED]`；多窗口歧义 `[WINDOW_AMBIGUOUS]` |
 | Esc 急停 | `estop.py`：evdev 守望仅 batch 期间布防（只开 KEY_ESC 键盘设备 + fd 常驻复用，arm/disarm <1ms） |
 
 ## 环境要求
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路：socket/Hyprland/旧签名自愈/grim/OCR/模板/急停/节拍
+uv run python selftest.py   # 只读链路 12 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -75,14 +75,14 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | --- | --- |
 | `batch` | 批量动作 + 增量状态回传。动作：click/click_text/move/type/paste/key/scroll/drag/hover/ensure_window/maximize_window/wait_text/sleep/state/visual_click/visual_drag/visual_check/capture_template/wait_template/click_template |
 | `ensure_window` | 跨工作区按 class/title 聚焦目标窗口；完全在屏外的窗口自动浮动并移回可见区 |
-| `click_text` | a11y 优先 / OCR 兜底，定位文字并点击中心；支持 `window` + `region` |
-| `wait_text` | 轮询等待文字出现（a11y 优先 / OCR 兜底，支持 `window` + `region`） |
-| `read_ocr` | 读屏幕文字；活动窗口或 `window=` 在 AT-SPI 总线上时自动走 a11y（毫秒级），否则 OCR 兜底 |
+| `click_text` | a11y 优先 / OCR 兜底，按匹配字词并集中心点击（非整行中心）；支持 `window` + `region` + `exact` + `verify_effect` |
+| `wait_text` | 轮询等待文字出现（a11y 优先 / 只有 frame 时自动 OCR，支持 `window` + `region` + `exact`） |
+| `read_ocr` | 读屏幕文字；a11y 有实际内容节点时走 a11y（毫秒级），只有顶层 frame 或不在总线时自动回退 OCR；可传 `source=ocr` 强制 OCR |
 | `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（`match` 省略时读当前活动窗口） |
 | `desktop_state` | 窗口清单 + 活动窗口 + 光标位置（精简回传，控 token 体量） |
 | `window_state` | 窗口状态增量化（首帧全量，后续 diff） |
 | `screenshot` | 截屏返回路径 |
-| `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine=true` 可选裁剪复核） |
+| `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine` 默认开启裁剪复核；a11y 命中语义防混 `[VISUAL_MISMATCH]`） |
 | `vision_status` | 快视觉配置与连通性 |
 
 ### Batch 关键语义（v1.5.0）
@@ -93,7 +93,8 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **`verify_effect: true`**：点击前后 280x200 区域灰度差分，无可见变化返回 `[CLICK_NO_EFFECT]`，不假装成功。
 - **`on_error: "skip"`**：单步失败跳过并继续；下一步派发前校验前台仍属于绑定窗口（否则 `[SKIP_STATE_INVALID]` 暂停整批）。
 - **`capture_template`**：`region=[left,top,right,bottom]`（4–512px，只存内存，最多 8 个 / TTL 600s）；`wait_template` / `click_template` 默认阈值 0.9、超时 3s，低分不点击。
-- **别名兼容**：click/move/hover 支持 `x,y` 或 `loc:[x,y]`；key 支持 `name` 或 `key`；click_text/wait_text 支持 `text`/`target`；ensure_window 支持 `match`/`name`/`window`；drag 支持 `from`/`to`；sleep 支持 `ms` 或 `duration`（秒）。
+- **别名兼容**：click/move/hover 支持 `x,y` 或 `loc:[x,y]`；key 支持 `name` 或 `key`；`shortcut` 支持 `keys` 列表（兼容 hotkey/press），`double_click`/`right_click` 自动归一；click_text/wait_text 支持 `text`/`target`；ensure_window 支持 `match`/`name`/`window`；drag 支持 `from`/`to`；sleep 支持 `ms` 或 `duration`（秒）。
+- **绑定窗口作用域**：顶层 `window=...` 或 `ensure_window` 绑定后，`click_text`/`wait_text`/`visual_*`/模板步骤自动限定在绑定窗口内，焦点被抢也不会点到别的窗口；同优先级多个候选返回 `[WINDOW_AMBIGUOUS]` 不静默选第一个。
 
 ### DSH 控制电脑专项优化（v1.5.0）
 
@@ -105,6 +106,21 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **屏外窗口拉回**：Hyprland scrolling 布局把窗口放到 x=2739 时，`ensure_window` 自动浮动+移回焦点显示器内。
 - **急停开销**：旧版每次 batch disarm 要等打开 26 个 event 设备（~370ms）；现在只开 4 个带 KEY_ESC 的键盘设备并常驻复用，实测 arm/disarm 0.7ms。
 - **ydotoold 自愈 + type 参数修正**：ydotoold 静默死亡时尝试拉起已启用的用户单元；`ydotool type` 改用官方 `--key-delay`（旧 `--delay` 是未识别参数）。
+
+### Capy 内置浏览器控制要点（v1.5.1）
+
+- Capy 桌面版也是 Electron；未启用 renderer a11y 时 AT-SPI 只有 1 个 `frame` 标题节点。
+  v1.5.1 起 `read_ocr`/`click_text`/`wait_text` 会识别 frame-only 并自动回退 OCR，
+  不再把窗口标题当屏幕文字，也不会把 frame 标题当命中点击整窗中心。
+- 已在 `~/.local/bin/capy` 加上 `GNOME_ACCESSIBILITY=1` 与 `--force-renderer-accessibility`
+  （备份 `~/.local/bin/capy.bak-a11y-20270101-205144`）；**重启 Capy 后**内置浏览器页面节点
+  可直接走 AT-SPI 毫秒级读取/定位。当前未重启的 Capy 进程自动走 OCR。
+- 暗色界面 OCR：中文查询走 Otsu 阈值去背景 + 1.5x 放大 + `chi_sim`（中文按钮/标签更全），
+  英文查询走反相 + `eng`（~0.8-1.1s）；`click_text` 按匹配字词并集中心点击，长行不会点偏。
+- 输入框/地址栏用 `type`（默认 `auto`，Capy/DSH/Chrome 自动改 `paste`）或显式 `paste`；
+  粘贴前会确认 `wl-copy` 已持有剪贴板内容。
+- 建议 `batch(window="capy", ...)` 绑定 Capy 窗口；多窗口时用完整标题或 address 消歧。
+- 服务端只返回单份 JSON（已关闭 FastMCP structuredContent 重复拼接，Capy 端回传体量减半）。
 
 ### Electron / DSH 内置浏览器控制要点
 

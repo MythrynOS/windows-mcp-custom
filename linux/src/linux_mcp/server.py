@@ -5,6 +5,7 @@
 """
 
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 
 from . import batch as batch_mod
 from . import dstate, input, ocr, vision
@@ -12,8 +13,27 @@ from . import window_state as winstate
 from . import a11y as a11y_mod
 from .screen import shoot
 
+class _TextOnlyMiddleware(Middleware):
+    """只回 text content，不重复发 structuredContent。
+
+    FastMCP 4 对 dict 返回值同时发 TextContent 和 structuredContent；Capy 的
+    MCP 适配层会把两者拼在一起，导致同一个 JSON 出现两遍（结果翻倍、难解析）。
+    output_schema=None + 这里清空 structured_content，保证各客户端都只看到一份 JSON。
+    """
+
+    async def on_call_tool(self, context, call_next):
+        result = await call_next(context)
+        if getattr(result, "structured_content", None) is not None:
+            try:
+                result.structured_content = None
+            except Exception:
+                result = result.model_copy(update={"structured_content": None})
+        return result
+
+
 mcp = FastMCP(
     "linux-desktop",
+    middleware=[_TextOnlyMiddleware()],
     instructions=(
         "Linux 桌面控制（Wayland/Hyprland）。坐标一律是屏幕逻辑坐标（Hyprland/grim 体系），"
         "物理输入的缩放由服务端处理。\n"
@@ -25,8 +45,10 @@ mcp = FastMCP(
         "- 绑定窗口先用 desktop_state / window_state（增量）核对标题与位置；切页、弹窗或出错后"
         "先读最新状态再继续。\n"
         "- 读屏优先走 AT-SPI 控件树（read_ocr/click_text 对活动窗口或有 window= 时自动 a11y 优先，"
-        "毫秒级）；不在总线上的应用自动回退 OCR。文字目标用 click_text（a11y/OCR，±1px）；"
-        "图标/画布/自绘界面用 visual_click（双帧校验 verify=true）；核验结果优先 read_ocr 或 screenshot。\n"
+        "毫秒级）；不在总线上或树里只有顶层 frame（Capy/Electron 未启用 --force-renderer-accessibility）时"
+        "自动回退 OCR。文字目标用 click_text（a11y/OCR 词盒精确子串定位）；"
+        "图标/画布/自绘界面用 visual_click（默认 refine 裁剪复核，verify=true 可加双帧校验）；"
+        "核验结果优先 read_ocr 或 screenshot。\n"
         "- batch 常用动作：click / click_text / move / type / paste / key / scroll / drag / hover / "
         "ensure_window / maximize_window / wait_text / sleep / state / visual_click / visual_drag / "
         "capture_template / wait_template / click_template。"
@@ -44,7 +66,7 @@ mcp = FastMCP(
 vision.apply_vision_instructions(mcp)
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool = False,
           window: str | None = None, state_mode: str = "auto") -> dict:
     """批量执行桌面动作并回传增量状态。actions 每项 {op:..., ...}：
@@ -64,7 +86,7 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
                          state_mode=state_mode)
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def ensure_window(match: str) -> dict:
     """把目标窗口切到前台（跨工作区按 class/title 子串查找）。
     grim/OCR/视觉只能看到当前工作区——操作别处窗口前先调这个。
@@ -80,13 +102,28 @@ def _active_region() -> tuple[str | None, str | None, dict | None]:
     return aw.get("class") or aw.get("title"), region, aw
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def click_text(text: str, min_score: float = 0.55, window: str | None = None,
-               region: str | None = None) -> dict:
-    """定位一段文字并点击其中心。返回命中详情与坐标。
+               region: str | None = None, exact: bool = False,
+               verify_effect: bool = False) -> dict:
+    """定位一段文字并点击匹配字词并集的中心（不是整行中心）。返回命中详情与坐标。
     window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。
-    region='x,y,w,h'：限定屏幕区域（可裁到 DSH 内置浏览器面板等子区域）。
-    自动优先走 AT-SPI 控件树（活动窗口或指定 window 在总线上时毫秒级），否则 OCR 兜底。"""
+    region='x,y,w,h'：限定屏幕区域（可裁到 Capy/DSH 内置浏览器面板等子区域，更快更准）。
+    exact=True 要求整行精确匹配；verify_effect=True 点击后做区域像素差分，
+    无可见变化返回 [CLICK_NO_EFFECT]（不要盲目重放）。
+    自动优先 AT-SPI 控件树；只有顶层 frame 时自动回退 OCR。"""
+    def _click(x: int, y: int, hit: dict, source: str) -> dict:
+        if verify_effect:
+            from .batch import _click_effect_check
+            try:
+                _, eff = _click_effect_check({"verify_effect": True}, x, y,
+                                             lambda: input.click(x, y))
+                return {"ok": True, "source": source, "hit": hit, "effect_diff": eff}
+            except Exception as exc:  # noqa: BLE001
+                return {"ok": False, "source": source, "hit": hit,
+                        "error": str(exc)}
+        input.click(x, y)
+        return {"ok": True, "source": source, "hit": hit}
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -94,32 +131,33 @@ def click_text(text: str, min_score: float = 0.55, window: str | None = None,
         match, pid = window, None
     else:
         match, pid = None, None
-    # a11y 优先（显式 window 或当前活动窗口）
-    ah = a11y_mod.a11y_find(match, text, min_score=min_score, region=region, pid=pid)
+    ah = a11y_mod.a11y_find(match, text, min_score=min_score, region=region, pid=pid,
+                            exact=exact)
     if ah.get("ok"):
-        input.click(ah["x"], ah["y"])
-        return {"ok": True, "source": "a11y", "hit": ah}
+        return _click(ah["x"], ah["y"], ah, "a11y")
     # OCR 路径：识别范围裁到目标窗口（或活动窗口）区域
     c = dstate.find_window(window) if window is not None else None
     if c is None and window is None:
         aw = dstate.active_window()
         c = aw if aw.get("at") and aw.get("size") else None
     ocr_region = region or (dstate.window_region(c) if c else None)
-    hit = ocr.find_text(text, region=ocr_region, min_score=min_score)
+    hit = ocr.find_text(text, region=ocr_region, min_score=min_score, exact=exact)
     if not hit:
         return {"ok": False, "error": f"屏幕上未找到文字: {text!r}",
+                "a11y_note": ah.get("hint") or ah.get("error"),
                 "screen_text": ocr.read_text(region=ocr_region)[:800],
                 "hint": dstate.visible_hint()}
-    input.click(hit.x, hit.y)
-    return {"ok": True, "source": "ocr",
-            "hit": {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}}
+    hit_dict = {"text": hit.text, "matched": hit.matched, "x": hit.x, "y": hit.y,
+                "score": hit.score,
+                "rect": [hit.left, hit.top, hit.left + hit.width, hit.top + hit.height]}
+    return _click(hit.x, hit.y, hit_dict, "ocr")
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def wait_text(text: str, timeout: float = 10, window: str | None = None,
-              region: str | None = None) -> dict:
-    """轮询直到屏幕出现指定文字（a11y 优先，OCR 兜底）。
-    window/region 可选：把轮询范围裁到目标窗口或屏幕区域。"""
+              region: str | None = None, exact: bool = False) -> dict:
+    """轮询直到屏幕出现指定文字（a11y 优先，只有顶层 frame 时自动回退 OCR）。
+    window/region 可选：把轮询范围裁到目标窗口或屏幕区域；exact=True 整行精确匹配。"""
     import time
     match = window
     if window is not None:
@@ -131,25 +169,33 @@ def wait_text(text: str, timeout: float = 10, window: str | None = None,
             region = dstate.window_region(c) if c else None
     deadline = time.time() + timeout
     while time.time() < deadline:
-        ah = a11y_mod.a11y_find(match, text, region=region)
+        t_iter = time.monotonic()
+        ah = a11y_mod.a11y_find(match, text, region=region, exact=exact)
         if ah.get("ok"):
             return {"ok": True, "source": "a11y",
                     "hit": {"text": ah.get("text"), "x": ah["x"], "y": ah["y"],
                             "score": ah.get("score"), "role": ah.get("role")}}
-        hit = ocr.find_text(text, region=region)
+        hit = ocr.find_text(text, region=region, exact=exact)
         if hit:
             return {"ok": True, "source": "ocr",
-                    "hit": {"text": hit.text, "x": hit.x, "y": hit.y, "score": hit.score}}
-        time.sleep(0.5)
+                    "hit": {"text": hit.text, "matched": hit.matched,
+                            "x": hit.x, "y": hit.y, "score": hit.score}}
+        # OCR 本身可能耗时 >0.5s：按整轮耗时补齐，避免额外固定 sleep 拖慢发现
+        remain = 0.5 - (time.monotonic() - t_iter)
+        if remain > 0:
+            time.sleep(min(remain, max(0.0, deadline - time.time())))
     return {"ok": False, "error": f"等待文字超时({timeout}s): {text!r}"}
 
 
-@mcp.tool
-def read_ocr(region: str | None = None, window: str | None = None, limit: int = 120) -> dict:
+@mcp.tool(output_schema=None)
+def read_ocr(region: str | None = None, window: str | None = None, limit: int = 120,
+             source: str = "auto") -> dict:
     """读屏幕文字（可指定区域 'x,y,w,h'）。返回行级文字与坐标。
     window=窗口class/title子串：先切到该窗口所在工作区并聚焦。
-    活动窗口或指定 window 在 AT-SPI 总线上时自动走 a11y（毫秒级）；否则 OCR 兜底。
-    同时传 window+region 时只读该子区域；limit 控制最多返回多少行（默认 120，上限 300）。"""
+    source: auto(默认，a11y 可用时优先，只有顶层 frame 时自动回退 OCR) / ocr(强制 OCR) /
+    a11y(强制 a11y，即使树浅也返回诊断)。
+    a11y 树只有 frame 的应用（如未开 --force-renderer-accessibility 的 Electron）不再
+    返回只有窗口标题的假结果；同时传 window+region 时只读该子区域。"""
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -159,12 +205,23 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
         if c:
             region = dstate.window_region(c)
     max_lines = max(1, min(int(limit), 300))
-    # a11y 优先：显式 window 或当前活动窗口
-    ar = a11y_mod.a11y_texts(window, region=region)
-    if ar.get("ok") and ar.get("lines") and (region is not None or len(ar["lines"]) >= 2):
-        return {"ok": True, "source": "a11y", "app": ar["app"],
-                "elapsed_ms": ar["elapsed_ms"],
-                "lines": ar["lines"][:max_lines]}
+    source = (source or "auto").strip().lower()
+    if source not in ("auto", "ocr", "a11y"):
+        source = "auto"
+    if source != "ocr":
+        ar = a11y_mod.a11y_texts(window, region=region)
+        if ar.get("ok") and ar.get("usable"):
+            content = [ln for ln in ar.get("lines", []) if a11y_mod._is_content_line(ln)]
+            return {"ok": True, "source": "a11y", "app": ar["app"],
+                    "tree": ar.get("tree"), "usable": True,
+                    "elapsed_ms": ar["elapsed_ms"],
+                    "lines": content[:max_lines]}
+        if source == "a11y":
+            return {"ok": bool(ar.get("ok")), "source": "a11y",
+                    "app": ar.get("app"), "tree": ar.get("tree"),
+                    "usable": False, "elapsed_ms": ar.get("elapsed_ms"),
+                    "hint": ar.get("hint") or ar.get("error"),
+                    "lines": (ar.get("lines") or [])[:max_lines]}
     import time as _time
     t0 = _time.time()
     lines = ocr.ocr_lines(region=region)[:max_lines]
@@ -172,7 +229,7 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
             "lines": lines}
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def read_a11y(match: str | None = None, clickable: bool = False,
               region: str | None = None) -> dict:
     """读目标应用的 a11y 控件树文本（毫秒级，GTK/Qt/Electron-with-a11y 适用）。
@@ -183,7 +240,7 @@ def read_a11y(match: str | None = None, clickable: bool = False,
     return a11y_mod.a11y_texts(match, region=region)
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def desktop_state(max_windows: int = 12) -> dict:
     """当前桌面状态：窗口清单（class/title/位置/焦点）、活动窗口与光标位置。"""
     s = dstate.state(max_windows)
@@ -191,28 +248,27 @@ def desktop_state(max_windows: int = 12) -> dict:
     return s
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def screenshot(region: str | None = None) -> dict:
     """截屏（全屏或区域），返回文件路径。供调用方 read_image 查看后自行清理。"""
     return {"ok": True, "path": shoot(region)}
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def window_state(diff: bool = True) -> dict:
     """窗口状态（增量化）：首调返回全量，后续返回与上一帧的 diff
     （added/removed/changed），大幅节省回传体量。diff=False 强制全量。"""
     return winstate.state(diff=diff)
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def visual_click(target: str, region: list[int] | None = None, do_click: bool = True,
                  verify: bool = False, window: str | None = None,
-                 refine: bool = False) -> dict:
+                 refine: bool = True) -> dict:
     """快视觉小脑：用免费识图模型在屏幕上定位自绘/无 a11y 的目标并点击其中心。
     target 用自然语言描述（如「左下角的蓝色发送按钮」）。
-    verify 默认 False（单帧定位，省一次远程识图调用）；verify=True 显式开启
-    双帧一致性校验：两帧独立定位相距 ≤25px 才点击，不一致拒绝点击。
-    refine=True：全屏定位后裁 360x360 小图复核（上游 1.5.0 精确点击；多一次远程调用）。
+    refine 默认 True：全屏定位后裁 360x360 小图复核坐标（对齐上游 1.5.0 精确点击）。
+    verify=True：额外双帧一致性校验（两帧独立定位相距 ≤25px 才点击，多一次远程调用）。
     window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。"""
     if window is not None:
         ens = dstate.ensure_window(window)
@@ -232,12 +288,16 @@ def visual_click(target: str, region: list[int] | None = None, do_click: bool = 
         except Exception:
             pass
     if do_click:
+        mismatch = vision.check_target_mismatch(target, int(hit["x"]), int(hit["y"]),
+                                                window=window)
+        if mismatch:
+            return {"ok": False, "found": True, "error": mismatch, **hit}
         input.click(hit["x"], hit["y"])
         hit["clicked"] = True
     return {"ok": True, **hit}
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def visual_drag(from_target: str, to_target: str, region: list[int] | None = None,
                 window: str | None = None) -> dict:
     """快视觉小脑：单次截屏同时定位拖拽起点与终点并执行拖拽。
@@ -256,7 +316,7 @@ def visual_drag(from_target: str, to_target: str, region: list[int] | None = Non
             "elapsed": pair.get("elapsed")}
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def visual_check(question: str, region: list[int] | None = None,
                  window: str | None = None) -> dict:
     """快视觉小脑：视觉验收/状态核对，返回 pass/fail 与画面事实描述。
@@ -268,7 +328,7 @@ def visual_check(question: str, region: list[int] | None = None,
     return vision.check_visual(question, region=region)
 
 
-@mcp.tool
+@mcp.tool(output_schema=None)
 def vision_status() -> dict:
     """查看快视觉小脑配置状态；已配置时发送 64x64 测试图验证连通性。"""
     cfg = vision.get_config()

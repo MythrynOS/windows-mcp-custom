@@ -217,12 +217,27 @@ def paste(text: str, modifier: str = "ctrl") -> None:
     用 subprocess.run 会因驻留子进程继承 pipe 而卡到超时（实测踩过）。"""
     import subprocess
     from .screen import wayland_env
+    wenv = wayland_env()
     subprocess.Popen(
         ["wl-copy", text],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, env=wayland_env(), start_new_session=True,
+        stderr=subprocess.DEVNULL, env=wenv, start_new_session=True,
     )
-    time.sleep(0.3)  # 给 wl-copy 注册剪贴板 owner 的时间
+    # 轮询确认剪贴板已真正持有文本再发 Ctrl+V（固定 0.3s 在 Chrome/Electron 忙时偶发丢粘贴）
+    confirmed = False
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        try:
+            r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True,
+                               text=True, timeout=0.35, env=wenv)
+            if r.returncode == 0 and r.stdout == text:
+                confirmed = True
+                break
+        except Exception:
+            pass
+        time.sleep(0.05)
+    if not confirmed:
+        time.sleep(0.15)
     seq = PASTE_MODIFIERS.get(modifier)
     if seq is None:
         raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
@@ -237,15 +252,32 @@ def _send_chord(seq: list[str], gap_ms: int = 40) -> None:
             time.sleep(gap_ms / 1000.0)
 
 
-def type_text(text: str, delay_ms: int = 12, method: str = "type",
-              modifier: str = "ctrl") -> None:
-    """文本输入：method='type' 走 ydotool type；method='paste' 走剪贴板粘贴。
+_ELECTRON_LIKE = (
+    "capy", "deepseek-ai-dsh-desktop", "google-chrome", "chromium", "chrome",
+    "electron", "qq", "chatgpt", "code",
+)
 
-    注意：Electron/DSH 内置浏览器输入框实测 ydotool type 会丢字符/串字符
-    （2026-12-29 地址栏输入 `http://...` 变成 `15http://.../job-revi`），
-    这类目标请用 paste()（wl-copy + ctrl+v，实测完整贴入）。
+
+def _active_prefers_paste() -> bool:
+    """Electron/Chromium 输入框 ydotool type 会丢字/串字，自动改走剪贴板粘贴。"""
+    try:
+        from . import dstate
+        aw = dstate.active_window() or {}
+        cls = (aw.get("class") or "").lower()
+        return any(k in cls for k in _ELECTRON_LIKE)
+    except Exception:
+        return False
+
+
+def type_text(text: str, delay_ms: int = 12, method: str = "auto",
+              modifier: str = "ctrl") -> None:
+    """文本输入：method='auto'（默认，Electron/Chromium 自动走 paste，其余 ydotool type）
+    / 'type' 强制 ydotool type / 'paste' 强制剪贴板粘贴。
+
+    实测：Electron/DSH/Capy 内置浏览器输入框 ydotool type 会丢字符/串字符，
+    paste()（wl-copy + ctrl+v）可完整贴入；普通终端/GTK 输入用 type 更自然。
     """
-    if method == "paste":
+    if method == "paste" or (method in ("auto", "", None) and _active_prefers_paste()):
         paste(text, modifier)
         return
     _run(["type", "--key-delay", str(delay_ms), "--", text], timeout=max(8.0, len(text) * 0.05 + 5))

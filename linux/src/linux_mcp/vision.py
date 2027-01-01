@@ -419,3 +419,37 @@ def check_visual(question: str, *, region=None) -> dict[str, Any]:
     return {"pass": bool(parsed.get("pass", False)),
             "answer": str(parsed.get("answer") or parsed.get("reason") or raw_text).strip(),
             "elapsed": round(elapsed, 2)}
+
+
+def check_target_mismatch(target: str, x: int, y: int, window: str | None = None) -> str | None:
+    """视觉点击前用 a11y 命中节点名做语义防混校验（对齐上游 1.5.0 UIA 名称校验）。"""
+    try:
+        from . import a11y
+        hit = a11y.a11y_at_point(window, int(x), int(y))
+    except Exception:
+        return None
+    if not hit.get("ok"):
+        return None
+    name = (hit.get("text") or "").strip()
+    if not name:
+        return None
+    t = (target or "").lower()
+    n = name.lower()
+    pairs = (
+        ("填充", "字体颜色"), ("字体颜色", "填充"),
+        ("fill", "font color"), ("font color", "fill"),
+        ("最大化", "还原"), ("maximize", "restore"),
+    )
+    for a, b in pairs:
+        if a in t and b in n:
+            return (f"[VISUAL_MISMATCH] visual_click 目标 {target!r} 命中的 a11y 节点名为 "
+                    f"{name!r}（含 {b!r}），疑似点混相近图标，已取消点击。核对坐标或改用 click_text。")
+    colors = {"蓝": "blue", "绿": "green", "橙": "orange", "黄": "yellow",
+              "红": "red", "白": "white", "黑": "black", "紫": "purple",
+              "粉": "pink", "灰": "gray", "棕": "brown", "青": "cyan"}
+    want = {c for c in colors if c in t} | {c for c, e in colors.items() if e in t}
+    got = {c for c in colors if c in n} | {c for c, e in colors.items() if e in n}
+    if want and got and not (want & got):
+        return (f"[VISUAL_MISMATCH] visual_click 目标 {target!r} 命中的 a11y 节点名为 "
+                f"{name!r}，颜色不一致，已取消点击。核对坐标或改用 click_text。")
+    return None
