@@ -37,6 +37,7 @@ def _yield_to_human(owner: Any) -> None:
     if not owner._fast_takeover and (owner._suppress or owner._state == "ai"):
         if getattr(owner, "cooperative", False):
             owner.esc_paused = True
+            owner.esc_paused_at = time.monotonic()
             owner.cancel_epoch += 1
             owner.after_cancel_input = False
         activity.physical_escape()

@@ -65,6 +65,11 @@ class ControlCoordinator:
         self.interaction_epoch = 0
         # Independent of lease expiry, release(), task ids and UIA workers.
         self.esc_paused = False
+        self.esc_paused_at: float | None = None
+        # Esc ends the task; the lock itself expires so a later status
+        # check cannot report ESC_ABORT forever. Unlocking never resumes
+        # the cancelled task: only a new user task may use the desktop.
+        self.esc_auto_unlock_seconds = 10.0
         self.cancel_epoch = 0
         self.after_cancel_input = False
         self.checked_epoch = 0
@@ -225,11 +230,26 @@ class ControlCoordinator:
         )
         last_input = max(self._last_user, self._last_physical_event)
         wait = max(0.0, last_input + self.idle_timeout_seconds - now) if state == "user" else 0.0
+        esc_remaining = self._esc_unlock_remaining_locked(now)
+        if esc_remaining is not None:
+            esc_info = {
+                "esc_paused": True,
+                "code": "ESC_ABORT",
+                "esc_unlock_in_seconds": round(esc_remaining, 1),
+                "instruction": (
+                    "实体 Esc 已结束本次任务。禁止重试旧任务；"
+                    f"约 {math.ceil(esc_remaining)} 秒后自动解锁，"
+                    "解锁后也只能执行用户新发起的任务。"
+                ),
+            }
+        elif self.esc_paused:
+            esc_info = {"esc_paused": True, "code": "ESC_ABORT",
+                        "instruction": "实体 Esc 已结束本次任务。禁止重试、重连或切回窗口。等用户发起新任务。"}
+        else:
+            esc_info = {}
         return {
             "state": "user" if self.esc_paused and state in ("ai", "ready") else state,
-            **({"esc_paused": True, "code": "ESC_ABORT",
-                "instruction": "实体 Esc 已结束本次任务。禁止重试、重连或切回窗口。等用户发起新任务。"}
-               if self.esc_paused else {}),
+            **esc_info,
             "generation": self._generation,
             "wait_seconds": wait,
             "enabled": self.enabled,
@@ -244,6 +264,36 @@ class ControlCoordinator:
                 else {}
             ),
         }
+
+    def _esc_unlock_remaining_locked(self, now: float) -> float | None:
+        if (
+            not self.esc_paused
+            or self.esc_paused_at is None
+            or self.esc_auto_unlock_seconds <= 0
+        ):
+            return None
+        return max(0.0, self.esc_paused_at + self.esc_auto_unlock_seconds - now)
+
+    def _clear_esc_locked(self) -> None:
+        self.esc_paused = False
+        self.esc_paused_at = None
+        self.after_cancel_input = False
+        self.checked_epoch = self.interaction_epoch
+
+    def _maybe_auto_unlock_esc_locked(self, now: float) -> bool:
+        """Expire the Esc lock 10s after the press, once input is released.
+
+        A still-running call, a fast takeover, or held keys/buttons keep
+        the lock; the next tick retries. Clearing only reopens ownership
+        for a future call, it never resumes the cancelled task.
+        """
+        remaining = self._esc_unlock_remaining_locked(now)
+        if remaining is None or remaining > 0:
+            return False
+        if self._fast_takeover or self._active_calls or self._pressed or self._mouse_down:
+            return False
+        self._clear_esc_locked()
+        return True
 
     def status(self) -> dict:
         if not self.enabled:
@@ -310,6 +360,7 @@ class ControlCoordinator:
         return True
 
     def _tick_locked(self, now: float) -> bool:
+        unlocked = self._maybe_auto_unlock_esc_locked(now)
         # Zero means no input has been observed, even with a timeout longer than uptime.
         stamp = self._last_physical_event
         recent = (
@@ -317,13 +368,13 @@ class ControlCoordinator:
         )
         if self._state == "ready" and recent:
             self._last_user = self._last_physical_event
-            return self._set_locked("user")
+            return self._set_locked("user") or unlocked
         if (
             self._state == "user"
             and not self._blocking_hold()
             and now - max(self._last_user, self._last_physical_event) >= self.idle_timeout_seconds
         ):
-            return self._set_locked("ready")
+            return self._set_locked("ready") or unlocked
         if (
             self._state == "ai"
             and self._active_calls > 0
@@ -332,12 +383,12 @@ class ControlCoordinator:
             and now - self._active_call_since >= self.call_lease_timeout_seconds
         ):
             # Time-bound the input suppression lease when an in-flight call stalls.
-            return self._set_locked("ready")
+            return self._set_locked("ready") or unlocked
         if (self.cooperative and self._state == "ai" and not self._active_calls
                 and self._last_end and now - self._last_end >= activity.IDLE_RELEASE_SECONDS):
-            return self._set_locked("ready")
+            return self._set_locked("ready") or unlocked
         # Otherwise AI control ends on release(), a user takeover, or shutdown.
-        return False
+        return unlocked
 
     def would_ask(self) -> bool:
         """Whether a call while the person uses the desktop should ask instead of failing."""
@@ -396,9 +447,7 @@ class ControlCoordinator:
                     and isinstance(items, list) and 1 <= len(items) <= 16
                     and all(isinstance(s, str) and 1 <= len(s.strip()) <= 24 for s in items)
                     and len(set(items)) == len(items)):
-                self.esc_paused = False
-                self.after_cancel_input = False
-                self.checked_epoch = self.interaction_epoch
+                self._clear_esc_locked()
 
     def _wait_transition(self, reason, attempt):
         # Wait outside the coordinator lock. Each slice is followed by all
@@ -444,9 +493,7 @@ class ControlCoordinator:
                 and not self._pressed
                 and not self._mouse_down
             ):
-                self.esc_paused = False
-                self.after_cancel_input = False
-                self.checked_epoch = self.interaction_epoch
+                self._clear_esc_locked()
             if self.esc_paused:
                 raise ControlBlocked("ESC_ABORT", self._snapshot_locked(now))
             if self._blocking_hold():

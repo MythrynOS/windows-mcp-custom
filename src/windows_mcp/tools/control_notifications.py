@@ -235,6 +235,10 @@ class ControlToolGate(Middleware):
             return await call_next(context)
         cancel_epoch = getattr(self.controller, "cancel_epoch", 0)
         if getattr(self.controller, "esc_paused", False) is True:
+            # Let a timed Esc auto-unlock settle before gating, so a call
+            # after the deadline need not check ControlStatus first.
+            self.controller.status()
+        if getattr(self.controller, "esc_paused", False) is True:
             from windows_mcp.desktop.control import ControlBlocked
             args = getattr(context.message, "arguments", None)
             if (name == "Batch" and isinstance(args, dict) and isinstance(args.get("review"), dict)
