@@ -4,6 +4,10 @@
 
 Windows 桌面自动化的非官方增强版。基于 [CursorTouch/Windows-MCP](https://github.com/CursorTouch/Windows-MCP)，原作者 **Jeomon George**，增强版由 [@MythrynOS](https://github.com/MythrynOS) 维护。保留[原始 MIT 许可证](LICENSE.md)，详见[来源与改动](NOTICE.md)。
 
+### 1.5.1 更新（Esc 锁自动解锁）
+
+- 按实体 Esc 急停后，控制锁 10 秒后自动解锁，不再无限期停留在 `esc_paused`；自动解锁不恢复被取消的旧任务，解锁后只执行用户新发起的任务。物理确认加 review 清单的提前清锁路径保留。
+
 ### 1.5.0 更新（通用稳定性与精确点击）
 
 > **装出新版界面的关键**：请用官方安装方式 `Install.cmd --standard`（普通权限）或双击 `Install.cmd`（管理员模式），再合并生成的 `client-config` 片段。默认只暴露 6 个工具（`Batch`、`WindowState`、`Screenshot`、`Clipboard`、`DisplayInventory` + 自动保留的 `ControlStatus`），且协作控制显示默认开启（`WINDOWS_MCP_CONTROL=true` + `WINDOWS_MCP_COOPERATIVE=1`，已写进 `custom/settings.json` 并随配置片段导出）。**不要裸启动 `serve`**（如直接运行 `windows-mcp serve` 不带 `--tools` 限制）：那会暴露旧版 23 个工具和旧控制浮层，不是本版界面。已有旧配置必须重新导出、替换对应条目并重连，旧条目不会自动变更。

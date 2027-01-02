@@ -1,5 +1,11 @@
 # Windows-MCP Custom
 
+## 1.5.1 · Esc 锁自动解锁
+
+[最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)
+
+- 按实体 Esc 急停后，控制锁 10 秒后自动解锁，不再无限期停留在 `esc_paused`；自动解锁不恢复被取消的旧任务，解锁后只执行用户新发起的任务。物理确认加 review 清单的提前清锁路径保留。
+
 ## 1.5.0 · 通用稳定性与精确点击升级
 
 [最新发行版](https://github.com/MythrynOS/windows-mcp-custom/releases/latest)
