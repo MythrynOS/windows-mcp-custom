@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.6.2 隔离会话 soak 稳定性测试。
+"""Linux-MCP v1.6.3 隔离会话 soak 稳定性测试。
 
 在隔离 Hyprland 会话内重复执行状态读取、剪贴板、截图、区域/整窗 OCR、
 轻量输入落盘以及多会话启停切换，记录 p50/p95/max、错误数、MCP 进程
@@ -292,7 +292,7 @@ async def main() -> int:
         "temp_before": before_tmp,
         "temp_after": after_tmp,
     })
-    print("\n=== Linux-MCP v1.6.2 soak ===")
+    print("\n=== Linux-MCP v1.6.3 soak ===")
     for op, row in summary.items():
         print(f"{op:24s} n={row['n']:3d} p50={row['p50']:7.1f}ms "
               f"p95={row['p95']:7.1f}ms max={row['max']:7.1f}ms")

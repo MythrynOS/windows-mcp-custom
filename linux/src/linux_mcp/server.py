@@ -4,8 +4,13 @@
   command: <repo>/linux/.venv/bin/linux-desktop-mcp
 """
 
+import asyncio
+import json
+
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
+from fastmcp.tools.base import ToolResult
+from mcp.types import TextContent
 
 from . import batch as batch_mod
 from . import apps, calc, clipboard, dstate, input, ocr, session, user_activity, vision, x11socket
@@ -31,9 +36,42 @@ class _TextOnlyMiddleware(Middleware):
         return result
 
 
+class _DefaultIsolationMiddleware(Middleware):
+    """默认隔离桌面门控：除会话管理与视觉配置查询外，桌面工具调用前若没有活动隔离会话
+    且用户未显式选择宿主桌面，则自动启动隔离会话；启动失败时拒绝执行，绝不回退宿主桌面。"""
+
+    _EXEMPT = frozenset({"desktop_session", "vision_status"})
+
+    async def on_call_tool(self, context, call_next):
+        name = getattr(getattr(context, "message", None), "name", None)
+        if (name not in self._EXEMPT and session.auto_isolate_enabled()
+                and not session.is_active() and not session.host_opt_in()):
+            try:
+                res = await asyncio.to_thread(session.start)
+            except Exception as exc:  # noqa: BLE001
+                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            if not res.get("ok"):
+                payload = {
+                    "ok": False,
+                    "error": f"[ISOLATION_REQUIRED] 默认隔离桌面未能启动，未执行 {name}（避免触碰宿主桌面）："
+                             f"{res.get('error') or '未知错误'}",
+                    "isolation": "required",
+                    "auto_start": res,
+                    "hint": "用户正在使用电脑时不会抢焦点；请稍后重试。"
+                            "仅当用户明确要求操作宿主桌面时才调用 desktop_session(action='host')。",
+                }
+                if res.get("user_interrupted"):
+                    payload["aborted"] = True
+                    payload["abort_reason"] = "user_interrupted"
+                    payload["user_interrupted"] = True
+                return ToolResult(content=[TextContent(
+                    type="text", text=json.dumps(payload, ensure_ascii=False))])
+        return await call_next(context)
+
+
 mcp = FastMCP(
     "linux-desktop",
-    middleware=[_TextOnlyMiddleware()],
+    middleware=[_TextOnlyMiddleware(), _DefaultIsolationMiddleware()],
     instructions=(
         "Linux 桌面控制（Wayland/Hyprland）。坐标一律是屏幕逻辑坐标（Hyprland/grim 体系），"
         "物理输入的缩放由服务端处理。\n"
@@ -76,14 +114,16 @@ mcp = FastMCP(
         "不要重试/重放/抢焦点，先让用户操作；用户活动后需连续安静约 1.2s（LINUX_MCP_USER_RESUME_MS）"
         "才恢复 AI 操作。长文本逐字输入按约 0.5s 分块，每块前检查用户活动，可中途让出。"
         "用户正在用电脑时不要 ensure_window。\n"
-        "- 隔离 AI 桌面（需要同时使用电脑时优先）：desktop_session(action='start') 会在当前 "
-        "Hyprland 内启动嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket/剪贴板），"
-        "宿主创建按进程唯一的离屏 headless 输出 LMCP-AI-<pid> 承载嵌套窗口并恢复原显示器与焦点；"
-        "start 前遵守协作守卫（用户正在操作时不抢焦点），start 时清理已死会话遗留；"
+        "- 隔离 AI 桌面（默认启用）：直接调用桌面工具即可，MCP 会在首个桌面工具调用前自动启动"
+        "嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket/剪贴板；宿主创建按进程唯一的离屏 "
+        "headless 输出 LMCP-AI-<pid> 承载嵌套窗口并恢复原显示器与焦点；用户正在操作时遵守协作"
+        "守卫，不抢焦点，返回 [ISOLATION_REQUIRED]/[USER_INTERRUPTED] 且不执行工具，绝不回退宿主桌面）。"
         "之后所有工具自动在隔离桌面内工作，用户可继续使用自己的桌面不受影响；"
         "同一进程可保留多个命名隔离会话：start(name='work') 启动并切换，switch/use(name=...) 切换，"
         "stop(name=...) 停止单个、all=true 停止全部，status/list 查看 sessions；命名会话共享离屏输出、"
-        "各自独立 runtime/工作区/应用；任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
+        "各自独立 runtime/工作区/应用；任务结束可调用 desktop_session(action='stop')，之后下一次桌面工具"
+        "调用仍会自动启动隔离会话。仅当用户明确要求操作宿主桌面时才调用 desktop_session(action='host')"
+        "（显式 host 后不再自动隔离，直到 start/新进程）；调试可用环境变量 LINUX_MCP_AUTO_ISOLATE=0 关闭默认隔离。\n"
         "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
         "把范围裁到内置浏览器面板等子区域，更快也更准。read_ocr 可传 lang：纯英文/ASCII 界面用 "
         "lang='eng'（密集终端约 0.3s，默认 chi_sim+eng 约 0.9s），纯中文界面可试 lang='chi_sim'；"
@@ -358,13 +398,16 @@ def desktop_state(max_windows: int = 12) -> dict:
 def desktop_session(action: str = "status", width: int = 1280, height: int = 720,
                     name: str | None = None, all: bool = False) -> dict:
     """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主离屏 headless 输出 LMCP-AI-<pid>）。
+    默认启用自动隔离：桌面工具首次调用会自动启动隔离会话（start 无需手动调用）；
+    status 返回 auto_isolate/host_opt_in。
     action:
     - start：启动隔离桌面并切换到该会话（name 可选，默认 default；同进程可保留多个
       命名会话，共享离屏输出、各占独立工作区；用户正在使用物理键鼠时返回
       [USER_INTERRUPTED]，不抢焦点；自动清理已死会话残留）；
     - stop：停止指定 name 会话；省略 name 停止当前活动会话（宿主模式下清理全部存活会话）；
-      all=true 停止全部；
-    - switch / use：切换活动会话（name='host' 回到宿主桌面；会话保持存活）；
+      all=true 停止全部；下一次桌面工具调用仍会自动启动隔离会话；
+    - switch / use：切换活动会话（name='host' 显式 opt-in 宿主桌面，不再自动隔离，直到 start/新进程）；
+    - host：等价于 switch(name='host')，仅用户明确要求操作宿主桌面时使用；
     - list：查看全部会话与当前活动会话；status：查看当前模式/会话信息。
     隔离会话与宿主共享同一用户/AT-SPI 总线，但拥有独立 Wayland socket、Hyprland 焦点、
     剪贴板与输入 seat；每个进程使用唯一离屏输出与工作区，支持多进程并发；

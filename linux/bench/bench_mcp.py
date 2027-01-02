@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.6.2 隔离会话端到端基准与回归测试。
+"""Linux-MCP v1.6.3 隔离会话端到端基准与回归测试。
 
 在 `desktop_session(start)` 隔离 Hyprland 里启动 foot/zenity，真实走 MCP stdio
 验证终端输入（auto 粘贴 / 强制逐字 / 特殊字符 / 中文 / 长命令 / ctrl+c 恢复 /
@@ -214,7 +214,7 @@ async def main() -> int:
                 await call(session, "desktop_session", {"action": "stop"})
                 mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
                 out["host_monitors_after"] = mons
-                print("\n=== Linux-MCP v1.6.2 bench ===")
+                print("\n=== Linux-MCP v1.6.3 bench ===")
                 print(f"FAIL: desktop_session start failed; aborted before touching host: {str(st)[:300]}")
                 if args.json:
                     Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -437,6 +437,45 @@ async def main() -> int:
                                    and all(s.get("ok") for s in steps)
                                    and step_rows == [["Name", "Qty"], ["ITEM-001", "20"]]),
                               str(bt)[:240])
+                # 默认隔离门控（v1.6.3）：新 MCP 进程首个桌面工具自动启动隔离会话；启动失败 fail-closed
+                try:
+                    ms, st_outer, err = await call(session, "desktop_session", {"action": "status"})
+                    env_in = dict(os.environ)
+                    if isinstance(st_outer, dict) and st_outer.get("active"):
+                        env_in["XDG_RUNTIME_DIR"] = st_outer["runtime_dir"]
+                        env_in["WAYLAND_DISPLAY"] = st_outer["wayland_display"]
+                        env_in["HYPRLAND_INSTANCE_SIGNATURE"] = st_outer["hyprland_sig"]
+                    env_in.pop("LINUX_MCP_AUTO_ISOLATE", None)
+                    async with stdio_client(StdioServerParameters(command=bin_path, args=[], env=env_in)) as (ir, iw):
+                        async with ClientSession(ir, iw) as inner:
+                            await inner.initialize()
+                            ms, ist, err = await call(inner, "desktop_session", {"action": "status"})
+                            ms, ids, err = await call(inner, "desktop_state", {})
+                            isess = (ids or {}).get("session", {}) if isinstance(ids, dict) else {}
+                            out["auto_isolate"] = {"before": ist, "state_session": isess}
+                            check("default auto-isolate gate",
+                                  bool(isinstance(ist, dict) and ist.get("mode") == "host"
+                                       and ist.get("auto_isolate") is True and ist.get("host_opt_in") is False
+                                       and isinstance(ids, dict) and isess.get("active") is True
+                                       and isess.get("mode") == "isolated"
+                                       and isess.get("auto_isolate") is True and isess.get("host_opt_in") is False),
+                                  f"before={ist} after={isess}"[:240])
+                            await call(inner, "desktop_session", {"action": "stop"})
+                    env_bad = dict(os.environ)
+                    env_bad["PATH"] = "/nonexistent"
+                    env_bad.pop("LINUX_MCP_AUTO_ISOLATE", None)
+                    async with stdio_client(StdioServerParameters(command=bin_path, args=[], env=env_bad)) as (br, bw):
+                        async with ClientSession(br, bw) as bad:
+                            await bad.initialize()
+                            ms, bres, err = await call(bad, "desktop_state", {})
+                            out["auto_isolate_fail_closed"] = bres
+                            check("auto-isolate fail-closed",
+                                  bool(isinstance(bres, dict) and bres.get("ok") is False
+                                       and "ISOLATION_REQUIRED" in str(bres.get("error", ""))
+                                       and bres.get("isolation") == "required"),
+                                  str(bres)[:240])
+                except Exception as exc:  # noqa: BLE001
+                    check("default auto-isolate gate", False, f"{type(exc).__name__}: {exc}")
             finally:
                 ms, stop, err = await call(session, "desktop_session", {"action": "stop"})
                 out["stop"] = {"ms": ms, "data": stop, "err": err}
@@ -498,7 +537,7 @@ async def main() -> int:
         if not all(r.get("ok") and r.get("match") for r in rows):
             failures.append(f"input:{name}")
 
-    print("\n=== Linux-MCP v1.6.2 bench ===")
+    print("\n=== Linux-MCP v1.6.3 bench ===")
     for name, rows in out["runs"].items():
         if name == "paste_explicit_ctrl":
             print(f"{name:28s} ms={med(rows):7.1f} (expected rejected)")

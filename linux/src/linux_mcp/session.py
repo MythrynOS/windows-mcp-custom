@@ -68,6 +68,17 @@ _STATE: dict = dict(_EMPTY_STATE)  # 当前活动会话状态（host 模式下�
 _SESSIONS: dict[str, dict] = {}    # 同进程所有存活隔离会话（含当前活动会话）
 _ACTIVE_NAME: str | None = None
 _HOST: dict = {"env": {}, "sig": None, "monitor": None}
+_HOST_OPT_IN: bool = False  # 仅显式 desktop_session(host/switch host) 才允许直接操作宿主桌面
+
+
+def auto_isolate_enabled() -> bool:
+    """默认启用隔离桌面门控；LINUX_MCP_AUTO_ISOLATE=0/false/no/off 可关闭。"""
+    raw = (os.environ.get("LINUX_MCP_AUTO_ISOLATE") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def host_opt_in() -> bool:
+    return _HOST_OPT_IN
 
 
 def _uid() -> int:
@@ -565,9 +576,10 @@ def switch(name: str | None = None) -> dict:
 
 
 def _switch_impl(name: str | None) -> dict:
-    global _STATE, _ACTIVE_NAME
+    global _STATE, _ACTIVE_NAME, _HOST_OPT_IN
     raw = (name or "").strip().lower()
     if raw in ("", "host"):
+        _HOST_OPT_IN = True
         if _ACTIVE_NAME is not None:
             _restore_host_env()
             _ACTIVE_NAME = None
@@ -603,6 +615,7 @@ def _switch_impl(name: str | None) -> dict:
     _apply_session_env(st)
     _STATE = st
     _ACTIVE_NAME = raw
+    _HOST_OPT_IN = False
     _write_registry()
     return status()
 
@@ -615,7 +628,8 @@ def start(width: int = 1280, height: int = 720, name: str | None = None) -> dict
 
 
 def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -> dict:
-    global _STATE, _ACTIVE_NAME
+    global _STATE, _ACTIVE_NAME, _HOST_OPT_IN
+    _HOST_OPT_IN = False
     with _LOCK:
         try:
             target_name = _norm_session_name(name) if name is not None else None
@@ -1015,6 +1029,8 @@ def status() -> dict:
         "ok": True,
         "active": active,
         "mode": "isolated" if active else "host",
+        "auto_isolate": auto_isolate_enabled(),
+        "host_opt_in": _HOST_OPT_IN,
         "name": _ACTIVE_NAME,
         "pid": st.get("pid"),
         "session_id": st.get("session_id"),

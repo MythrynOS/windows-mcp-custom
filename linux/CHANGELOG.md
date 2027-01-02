@@ -3,6 +3,25 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.57.2 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.6.3 · 2027-01-02（默认隔离桌面门控 + 宿主 opt-in；Capy/DSH 默认不再触碰宿主界面）
+
+用户反馈：控制电脑时仍有时会控制到自己的界面/无法操作电脑，怀疑 Capy 加载了别的控制端。排查确认 Capy 仅配置一个控制 MCP（key `linux-desktop`，stdio 命令指向本仓库部署二进制，22 tools），DSH 活动 profile 也只有 `mcp-linux-desktop`；根因是隔离桌面一直是显式 opt-in：新线程/新 MCP 进程默认处于 host 模式，模型不主动调用 `desktop_session(start)` 时所有工具直接操作宿主桌面。
+
+### 一、默认隔离门控（`server.py` / `session.py`）
+
+1. **`_DefaultIsolationMiddleware`**：除 `desktop_session` 与 `vision_status` 外，工具调用前若 `auto_isolate_enabled()` 为真、当前无活动隔离会话且未显式 `host_opt_in`，则在 `asyncio.to_thread` 中调用 `session.start()` 自动启动隔离会话，再执行工具；后续调用复用会话。
+2. **fail-closed**：自动启动失败（用户正在操作触发协作守卫、未安装 Hyprland 等）时返回 `[ISOLATION_REQUIRED]`（`isolation:"required"`、`auto_start` 诊断，用户活动时附 `aborted/abort_reason=user_interrupted`），**不执行**原工具，绝不回退宿主桌面。
+3. **宿主 opt-in 与状态**：`_switch_impl("host")` 设置 `_HOST_OPT_IN=True`；`_start_impl` 与切换到命名会话清除；`stop` 不设置 opt-in（下一次桌面工具仍自动隔离）。`status()` 新增 `auto_isolate`、`host_opt_in`；新增 `auto_isolate_enabled()`（`LINUX_MCP_AUTO_ISOLATE` 默认 `1`，`0/false/no/off` 关闭）与 `host_opt_in()`。
+4. **instructions/docstring**：MCP instructions 与 `desktop_session` docstring 改为「隔离桌面默认启用，直接调用桌面工具即可自动进入；仅用户明确要求操作宿主桌面时用 `desktop_session(action='host')`；stop 后下一次工具仍自动隔离」。
+5. **DSH/Capy 配置**：DSH 活动 profile 的 `mcp-linux-desktop` 增加 `env: LINUX_MCP_AUTO_ISOLATE: "1"`；Capy 仅有一个控制 MCP（cached `listServer` 仅 `linux-desktop`），部署后新 MCP 进程默认自动隔离。同时修复 selftest 模板匹配改为固定截取主显示器 `0,0,1280,720`，避免宿主存在额外 `HEADLESS-*` 输出时 grim 区域不相交；测试期间宿主出现的外部 `HEADLESS-2`（无窗口，来源未完全定位）已移除。
+
+### 二、验证
+
+- `selftest` **37/37 PASS**（新增「默认隔离桌面门控（v1.6.3）」：默认开启、`LINUX_MCP_AUTO_ISOLATE=0/false` 关闭、显式 host opt-in、status 字段；模板匹配固定主显示器区域）。
+- 定向 `test_auto_isolate.py`（`~/.capy/work/auto_isolate_result.json`）：PATH=/nonexistent 时 fail-closed 返回 `[ISOLATION_REQUIRED]` 且未执行 `desktop_state`；在隔离外层会话内启动第二个 MCP 进程：`desktop_session status` 初始 `mode=host, auto_isolate=true, host_opt_in=false`；首次 `desktop_state` 自动启动内层隔离会话 `active=true, mode=isolated`，第二次调用复用同一 pid；`stop` 回 host；显式 `host` 后 `host_opt_in=true`，后续 `desktop_state` 保持 host 不再自动启动；外层 stop 后宿主干净。
+- `bench_mcp.py --quick` **48.9s / 24 checks PASS**（新增 `default auto-isolate gate`、`auto-isolate fail-closed`；原有 Calc/OCR/a11y/终端检查全过）；完整 `bench_mcp.py` **69.2s / 31 checks PASS**（含新增 `default auto-isolate gate`、`auto-isolate fail-closed` 及原有全部 Calc/OCR/a11y/终端/多会话检查，宿主仅 `HDMI-A-1`、无残留）；`soak_mcp.py --iterations 60 --session-churn 4` **43.7s / 20 checks PASS**（churn 4 轮、foot 存活、宿主仅 `HDMI-A-1`、无进程/临时目录残留、RSS 收敛）。
+- 部署为 1.6.3；重启 DSH/Capy MCP 进程后验证 `desktop_session(status)` 返回 `auto_isolate: true, host_opt_in: false`、instructions 含默认隔离说明，宿主仅 `HDMI-A-1`。
+
 ## linux-v1.6.2 · 2027-01-02（LibreOffice Calc 表格动作 select_cell / paste_grid / read_cells）
 
 按 v1.6.1 复盘继续推进：落地 LibreOffice Calc 表格动作（`calc.py` + MCP 工具 + batch 动作），并解决启动竞态/焦点/Tip of the Day 与粘贴校验可靠性问题。

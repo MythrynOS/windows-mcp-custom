@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.2**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak + LibreOffice Calc 表格动作 select_cell/paste_grid/read_cells）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.3**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak + LibreOffice Calc 表格动作 + 默认隔离桌面门控/宿主 opt-in）。
 
 ## 架构映射（Windows → Linux）
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 36 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热/OCR 语言快路径与多语言预热/高级 batch 控制流/同进程多会话接口/会话失败回切故障注入/Calc 表格解析与 TSV 校验
+uv run python selftest.py   # 只读链路 37 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热/OCR 语言快路径与多语言预热/高级 batch 控制流/同进程多会话接口/会话失败回切故障注入/Calc 表格解析与 TSV 校验/默认隔离桌面门控
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -84,7 +84,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `clipboard_get` / `clipboard_set` | 读取/写入系统剪贴板文本（wl-paste / wl-copy，写入会确认已持有） |
 | `launch_app` | 按命令或 `.desktop` 启动应用，可选 `wait_window` 等窗口出现 |
 | `desktop_state` | 窗口清单 + 活动窗口 + 光标位置 + X11 socket 自愈状态 + 协作/隔离会话状态（精简回传，控 token 体量） |
-| `desktop_session` | 管理隔离 AI 桌面会话：`start(name?)` 启动并切换（同进程可保留多个命名会话），`switch(name)`/`host` 切换，`stop(name?/all?)` 停止，`status`/`list` 查看会话列表 |
+| `desktop_session` | 默认自动隔离：桌面工具首次调用自动启动隔离会话；`start(name?)` 手动启动/切换（同进程可保留多个命名会话），`switch(name)` 切换，`host` 显式 opt-in 宿主桌面（仅用户明确要求时），`stop(name?/all?)` 停止，`status`/`list` 查看会话列表与 `auto_isolate`/`host_opt_in` |
 | `window_state` | 窗口状态增量化（首帧全量，后续 diff） |
 | `screenshot` | 截屏返回路径 |
 | `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine` 默认开启裁剪复核；a11y 命中语义防混 `[VISUAL_MISMATCH]`） |
@@ -276,6 +276,15 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - 本机可用：`/usr/bin/soffice`（LibreOffice 26.8.3.1）；系统 `python3`（3.14）可 `import uno`；但项目 `.venv` 是 Python 3.13，无法导入系统 3.14 的 pyuno 扩展；且当前没有带 `--accept` UNO socket 的 soffice 实例，新建隔离 profile 启动 Calc 还会弹首次启动向导（`--nofirststartwizard` 实测仍出现）。
 - 结论：本轮不硬塞 `select_cell`/`paste_grid`/`read_cells`；现有 Calc 路径继续走「a11y 大表跳过/熔断 + OCR/剪贴板」且已验证可用。后续若要补表格动作，建议独立设计（例如系统 python3 UNO 子进程桥 + 明确连接/启动协议，或先验证 Calc Name Box 的可靠键盘/点击路径），避免依赖脆弱坐标。
 
+### 默认隔离桌面门控与宿主 opt-in（v1.6.3）
+
+- **背景**：v1.6.2 及以前隔离桌面是显式 opt-in——只有模型主动调用 `desktop_session(action="start")` 才进入隔离会话；新线程/其他 Capy 或 DSH 会话直接调用 `desktop_state`/`batch` 等工具时默认操作宿主桌面，仍可能抢焦点/输入，这是「有时还能控制到我的界面」的根因。
+- **默认门控**：新增 FastMCP 中间件 `_DefaultIsolationMiddleware`；除 `desktop_session` 与 `vision_status` 外，任何桌面工具调用前若没有活动隔离会话且未显式 opt-in 宿主桌面，则自动调用 `session.start()` 启动隔离会话，随后工具在隔离桌面执行；同一进程后续调用复用已有会话。启动失败（用户正在操作触发协作守卫、无 Hyprland 等）返回 `[ISOLATION_REQUIRED]`（`isolation:"required"`、`auto_start` 诊断，用户活动时附 `aborted/abort_reason=user_interrupted`）且**不执行**该工具，绝不回退宿主桌面。
+- **宿主 opt-in**：只有 `desktop_session(action="host")`（或 `switch(name="host")`）显式选择宿主桌面，设置 `host_opt_in=true`，之后工具不再自动隔离；`desktop_session(action="start")` 或新 MCP 进程会清除 opt-in 恢复默认隔离。`stop` 回到宿主环境，但下一次桌面工具调用仍会自动启动隔离会话（避免其他会话误触宿主）。`desktop_session(status)` 返回 `auto_isolate` / `host_opt_in`。
+- **配置**：`LINUX_MCP_AUTO_ISOLATE` 默认 `1`；`0/false/no/off` 关闭门控（调试/显式宿主模式）。DSH 活动 profile（`~/.config/open-deepseek-harness-desktop/dsh-home/profiles/web/cordis.patch.yml`）的 `mcp-linux-desktop` 已显式设置 `LINUX_MCP_AUTO_ISOLATE: "1"`；Capy 当前只配置一个控制 MCP（key `linux-desktop`，stdio 指向本仓库部署二进制），默认即继承服务端自动隔离，无需额外环境变量。
+- **实测**：`selftest` **37/37 PASS**；定向 `test_auto_isolate`：PATH 无 Hyprland 时 fail-closed 返回 `[ISOLATION_REQUIRED]` 且未执行 `desktop_state`；在隔离外层会话内启动第二个 MCP 进程，首次 `desktop_state` 自动启动内层隔离会话（`active=true, mode=isolated, auto_isolate=true, host_opt_in=false`，第二次调用复用同一 pid）；`stop` 后显式 `host` 使 `host_opt_in=true`，后续 `desktop_state` 保持 host 不再自动启动。quick bench **48.9s / 24 checks PASS**（新增 `default auto-isolate gate` 与 `auto-isolate fail-closed`）；完整 `bench_mcp.py` **69.2s / 31 checks PASS**（宿主仅 `HDMI-A-1`、无残留）；`soak_mcp.py --iterations 60 --session-churn 4` **43.7s / 20 checks PASS**（churn 4 轮全过、宿主仅 `HDMI-A-1`、无进程/临时目录残留、RSS 收敛）。
+- **边界**：首次桌面工具调用因自动启动隔离会话增加约 2–4s（冷启动）；用户正在使用电脑时自动启动会被协作守卫拒绝并返回 `[ISOLATION_REQUIRED]/[USER_INTERRUPTED]`，需稍后重试（不会抢焦点或操作宿主）；显式 `desktop_session(action="host")` 会绕过默认隔离，仅应在用户明确要求操作宿主桌面时使用。
+
 ### LibreOffice Calc 表格动作（v1.6.2）
 
 **1. 新增工具与 batch 动作**
@@ -349,6 +358,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `LINUX_MCP_USER_IDLE_MS` | `350` | 用户最近有物理键鼠活动多少毫秒内视为「正在使用」 |
 | `LINUX_MCP_USER_RESUME_MS` | `1200` | 接管 latch：用户活动后需连续安静多少毫秒才恢复 AI 操作；`0` 退回旧行为 |
 | `LINUX_MCP_OCR_PREWARM` | `1` | MCP 服务启动时后台预热默认语言 + `eng` 模型；`0` 关闭 |
+| `LINUX_MCP_AUTO_ISOLATE` | `1` | 默认隔离桌面门控：桌面工具首次调用自动启动隔离会话，失败返回 `[ISOLATION_REQUIRED]` 且不触碰宿主；`0/false/no/off` 关闭（调试/显式宿主模式） |
 | `HYPRLAND_INSTANCE_SIGNATURE` | 自动探测 | 环境变量失效时自动发现当前存活实例 |
 
 ## 状态
@@ -361,6 +371,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.6.3**：默认隔离桌面门控 `_DefaultIsolationMiddleware`（除 `desktop_session`/`vision_status` 外首个桌面工具自动启动隔离会话；启动失败 `[ISOLATION_REQUIRED]` fail-closed 不触碰宿主；仅显式 `desktop_session(action="host")` opt-in 宿主；`stop` 后下次调用仍自动隔离；`status` 暴露 `auto_isolate`/`host_opt_in`；`LINUX_MCP_AUTO_ISOLATE` 默认 1）；DSH 活动 profile 显式设置 env；Capy 唯一控制 MCP `linux-desktop` 自动继承；模板 selftest 固定主显示器区域；`selftest` **37/37 PASS**、quick **24 checks PASS**
 - [x] **1.6.2**：LibreOffice Calc 表格动作 `select_cell` / `paste_grid` / `read_cells`（Name Box + TSV + Text Import 自动接受；读回显示值校验 ≤500 全量/>500 抽样 16，不一致 `[GRID_UNVERIFIED]` 不自动重贴；batch 同名动作；首次操作 Ctrl+H 就绪握手 + 自动关闭 Tip of the Day + Shift+方向键扩选校验；空区域补齐/带空格 sheet/公式/剪贴板恢复/无效引用边界）；虚拟输出 `HEADLESS-*` 过滤与 bench 基线显示器校验；`selftest` **36/36 PASS**、quick **22 checks PASS**、完整 `bench_mcp.py` **29 checks PASS**、`soak_mcp.py` 60 轮+4 churn **PASS**
 - [x] **1.6.1**：OCR 语言快路径（`read_ocr(lang="eng")` 密集终端 1155→408ms，约 2.8×；默认+`eng` 后台预热；非法/缺失语言明确报错）；多会话聚焦原子化（`hyprctl eval` 单次校验后派发 + 重试 + `focus_debug`，修复 soak 暴露的偶发 focus 校验失败）；`ensure_window` 高负载加固（2.5s 截止/30 次重试/异常捕获/活动窗口诊断）；新增 `bench/soak_mcp.py`（60 轮 + 4 churn PASS，宿主干净/线程稳定）；Calc UNO 评估完成（暂不落地表格动作）；`selftest` **35/35 PASS**、完整 `bench_mcp.py` **22 checks PASS**
 - [x] **1.6.0**：同进程多命名隔离会话（start/switch/stop name/all，共享离屏输出 + 独立 runtime/工作区/应用，status.sessions）；高级 batch 控制流（if_text/while_not_text/expect/await_window/read/yield/switch，嵌套≤2、循环≤20、受 Esc/协作守卫保护）；`selftest` **33/33 PASS**

@@ -77,11 +77,12 @@ check("文字定位回查（OCR→定位闭环）", _find)
 
 
 def _template_roundtrip():
-    # 动态选一块当前屏幕上有文字纹理的区域（固定坐标在深色空白页上会退化为纯色）
+    # 固定截取主显示器一块区域，动态选有文字纹理的子区域（多显示器/离屏输出存在时也稳定）
     from PIL import Image
-    W, H = Image.open(shot).size
-    lines = ocr.ocr_lines(shot)
-    region = [min(300, W - 180), min(300, H - 80), min(480, W - 1), min(380, H - 1)]
+    probe_shot = shoot("0,0,1280,720")
+    W, H = Image.open(probe_shot).size
+    lines = ocr.ocr_lines(probe_shot)
+    region = [300, 300, 480, 380]
     for ln in sorted(lines, key=lambda d: -len(d["text"])):
         l, t = int(ln["left"]), int(ln["top"])
         w, h = int(ln["w"]), int(ln["h"])
@@ -854,6 +855,35 @@ def _calc_grid_parsing_v162():
 
 
 check("Calc 表格解析/TSV/校验（v1.6.2）", _calc_grid_parsing_v162)
+
+
+def _auto_isolate_v163():
+    orig_env = os.environ.get("LINUX_MCP_AUTO_ISOLATE")
+    orig_opt = session._HOST_OPT_IN
+    try:
+        os.environ.pop("LINUX_MCP_AUTO_ISOLATE", None)
+        assert session.auto_isolate_enabled() is True
+        for val in ("0", "false", "no", "off", "FALSE"):
+            os.environ["LINUX_MCP_AUTO_ISOLATE"] = val
+            assert session.auto_isolate_enabled() is False, val
+        os.environ["LINUX_MCP_AUTO_ISOLATE"] = "1"
+        assert session.auto_isolate_enabled() is True
+        session._HOST_OPT_IN = False
+        assert session.host_opt_in() is False
+        st = session.status()
+        assert st["auto_isolate"] is True and st["host_opt_in"] is False, st
+        st_host = session._switch_impl("host")
+        assert st_host["mode"] == "host" and st_host["host_opt_in"] is True and session.host_opt_in() is True, st_host
+        return "默认自动隔离开启；LINUX_MCP_AUTO_ISOLATE=0/false 可关闭；显式 host 才 opt-in；status 暴露 auto_isolate/host_opt_in"
+    finally:
+        if orig_env is None:
+            os.environ.pop("LINUX_MCP_AUTO_ISOLATE", None)
+        else:
+            os.environ["LINUX_MCP_AUTO_ISOLATE"] = orig_env
+        session._HOST_OPT_IN = orig_opt
+
+
+check("默认隔离桌面门控（v1.6.3）", _auto_isolate_v163)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]
