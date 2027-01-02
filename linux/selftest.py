@@ -439,6 +439,172 @@ def _cooperative_guard_v156():
 
 check("协作模式用户优先拦截", _cooperative_guard_v156)
 
+
+def _cooperative_latch_v158():
+    from linux_mcp import config
+    w = user_activity.UserActivityWatcher()
+
+    class _Alive:
+        def is_alive(self):
+            return True
+
+    w._thread = _Alive()
+    w.start = lambda: None
+    assert config.USER_RESUME_MS >= 800, config.USER_RESUME_MS
+    w._takeover = True
+    w.idle_ms = lambda: 500.0
+    assert w.should_yield() is True, "接管 latch 应在安静 500ms 时仍让出"
+    w.idle_ms = lambda: float(config.USER_RESUME_MS + 100)
+    assert w.should_yield() is False and w._takeover is False
+    w._takeover = False
+    w.idle_ms = lambda: 100.0
+    assert w.should_yield() is True and w._takeover is True
+    w.idle_ms = lambda: 500.0
+    assert w.should_yield() is True, "首次检测到活动后应保持 latch"
+    w.idle_ms = lambda: float(config.USER_RESUME_MS + 100)
+    assert w.should_yield() is False and w._takeover is False
+    st = w.status()
+    assert "resume_ms" in st and "takeover" in st and "yielding" in st, st
+    return (f"latch: 500ms 仍让出，安静 {config.USER_RESUME_MS}ms 后恢复；"
+            f"status 暴露 resume_ms/takeover/yielding")
+
+
+check("协作模式接管 latch", _cooperative_latch_v158)
+
+
+def _type_chunks_v158():
+    long_text = "".join(chr(65 + i % 26) for i in range(170))
+    chunks = inp._type_chunks(long_text, 12)
+    assert len(chunks) > 1 and "".join(chunks) == long_text, chunks
+    assert all(len(c) <= 42 for c in chunks), [len(c) for c in chunks]
+    orig = (inp._wtype, inp._guard_user, inp._active_prefers_paste, inp._active_is_terminal)
+    calls, guards = [], []
+    try:
+        inp._active_prefers_paste = lambda: False
+        inp._active_is_terminal = lambda: False
+        inp._wtype = lambda args, timeout=8.0: calls.append(args)
+        inp._guard_user = lambda: guards.append(1)
+        inp.type_text(long_text, 12, method="type")
+        assert len(calls) == len(chunks), (len(calls), len(chunks))
+        assert "".join(c[3] for c in calls) == long_text
+        assert len(guards) >= len(chunks), (len(guards), len(chunks))
+        calls.clear()
+        n = {"g": 0}
+
+        def guard():
+            n["g"] += 1
+            if n["g"] >= 2:
+                raise user_activity.UserActive("[USER_INTERRUPTED] mock user takeover")
+
+        inp._guard_user = guard
+        try:
+            inp.type_text(long_text, 12, method="type")
+            raise AssertionError("长输入应被用户接管中断")
+        except user_activity.UserActive as exc:
+            assert "[USER_INTERRUPTED]" in str(exc)
+        assert len(calls) == 1, f"中断后不应继续打后续块: {len(calls)}"
+        return (f"{len(long_text)} 字符 → {len(chunks)} 块（每块≤42），每块前守卫；"
+                "中途接管只打首块即抛 UserActive")
+    finally:
+        (inp._wtype, inp._guard_user, inp._active_prefers_paste, inp._active_is_terminal) = orig
+
+
+check("长文本分块可中断", _type_chunks_v158)
+
+
+def _batch_type_interrupt_v158():
+    orig = (inp._wtype, inp._guard_user, inp._active_prefers_paste,
+            inp._active_is_terminal, user_activity.watcher.should_yield)
+    calls, n = [], {"g": 0}
+    try:
+        user_activity.watcher.should_yield = lambda *a, **k: False
+        inp._active_prefers_paste = lambda: False
+        inp._active_is_terminal = lambda: False
+        inp._wtype = lambda args, timeout=8.0: calls.append(args[3])
+
+        def guard():
+            n["g"] += 1
+            if n["g"] >= 2:
+                raise user_activity.UserActive("[USER_INTERRUPTED] mock user takeover")
+
+        inp._guard_user = guard
+        r = batch.run([{"op": "type", "text": "B" * 120, "method": "type"}], state_mode="none")
+        assert r.get("aborted") and r.get("abort_reason") == "user_interrupted", r
+        assert r.get("user_interrupted") is True, r
+        steps = r.get("steps") or []
+        assert steps and "[USER_INTERRUPTED]" in str(steps[0].get("error")), steps
+        assert len(calls) == 1, f"中断后不应继续后续块: {calls}"
+        return "batch 长文本逐字输入中途用户接管 → aborted/user_interrupted，只输入首块"
+    finally:
+        (inp._wtype, inp._guard_user, inp._active_prefers_paste,
+         inp._active_is_terminal, user_activity.watcher.should_yield) = orig
+
+
+check("batch 长输入中途让出", _batch_type_interrupt_v158)
+
+
+def _ocr_terminal_skip_v158():
+    orig_fw, orig_aw, orig_worker = a11y.find_window, a11y.active_window, a11y._worker_call
+    try:
+        a11y.find_window = lambda m: {"class": "foot", "pid": 4242}
+        r = a11y._a11y_skip_reason("foot", 4242, False)
+        assert r and r.get("skipped") and "终端" in r.get("error", ""), r
+        assert a11y._a11y_skip_reason("foot", 4242, True) is None
+        assert not a11y._is_self_drawn_terminal("capy")
+        assert a11y._is_self_drawn_terminal("Alacritty")
+        called = {"worker": 0}
+
+        def fake_worker(*_a, **_k):
+            called["worker"] += 1
+            return {"ok": False, "error": "should not be called"}
+
+        a11y._worker_call = fake_worker
+        r2 = a11y.a11y_texts("foot")
+        assert r2.get("ok") is False and r2.get("skipped") is True, r2
+        assert called["worker"] == 0, called
+        return "终端 foot 自动跳过 a11y 探测（0 次 worker 调用），force 可强制；Capy 不误跳过"
+    finally:
+        a11y.find_window, a11y.active_window, a11y._worker_call = orig_fw, orig_aw, orig_worker
+
+
+check("终端 OCR 快路径跳过 a11y", _ocr_terminal_skip_v158)
+
+
+def _ocr_cache_meta_v158():
+    import tempfile
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (640, 100), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    font = None
+    for fp in ("/usr/share/fonts/noto/NotoSans-Regular.ttf",
+               "/usr/share/fonts/TTF/DejaVuSans.ttf",
+               "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        if os.path.exists(fp):
+            font = ImageFont.truetype(fp, 32)
+            break
+    if font:
+        d.text((20, 25), "CACHE-META-158", font=font, fill=(0, 0, 0))
+    tmp = tempfile.mktemp(suffix=".png")
+    img.save(tmp)
+    try:
+        m1, m2 = {}, {}
+        l1 = ocr.ocr_lines(tmp, meta=m1)
+        l2 = ocr.ocr_lines(tmp, meta=m2)
+        assert m1.get("cache_hit") is False and m2.get("cache_hit") is True, (m1, m2)
+        assert "recognize_ms" in m1 and "screenshot_ms" in m1, m1
+        assert len(l1) == len(l2), (len(l1), len(l2))
+        pr = ocr.prewarm()
+        assert pr.get("ok"), pr
+        return f"首调 cache_hit=false ({m1.get('recognize_ms')}ms 识别)，同图复调 cache_hit=true；prewarm ok={pr.get('elapsed_ms')}ms"
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+check("OCR 缓存元数据与预热", _ocr_cache_meta_v158)
+
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{'PASS' if not failed else 'FAIL'}: {len(results) - len(failed)}/{len(results)}" + (f"  失败: {failed}" if failed else ""))

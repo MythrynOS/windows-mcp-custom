@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.7**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.8**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / 长输入分块中断 / OCR 预热与终端快路径）。
 
 ## 架构映射（Windows → Linux）
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 23 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截
+uv run python selftest.py   # 只读链路 31 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -77,7 +77,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `ensure_window` | 跨工作区按 class/title 聚焦目标窗口；完全在屏外的窗口自动浮动并移回可见区 |
 | `click_text` | a11y 优先 / OCR 兜底，按匹配字词并集中心点击（非整行中心）；支持 `window` + `region` + `exact` + `verify_effect` |
 | `wait_text` | 轮询等待文字出现（a11y 优先 / 只有 frame 时自动 OCR，支持 `window` + `region` + `exact`） |
-| `read_ocr` | 读屏幕文字；a11y 有实际内容节点时走 a11y（毫秒级），只有顶层 frame 或不在总线时自动回退 OCR；可传 `source=ocr` 强制 OCR |
+| `read_ocr` | 读屏幕文字；a11y 有实际内容节点时走 a11y（毫秒级），只有顶层 frame 或不在总线时自动回退 OCR；终端/自绘界面跳过 a11y 探测直接 OCR；同图结果短缓存（`cache_hit=true`）；可传 `source=ocr` 强制 OCR |
 | `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（`match` 省略时读当前活动窗口） |
 | `a11y_invoke` | 通过 AT-SPI Action 接口触发控件默认动作（press/click/activate/select 等；QQ/DSH 按钮可用） |
 | `a11y_set_text` | 通过 AT-SPI EditableText 接口直接设置文本控件（GTK/Qt 等；不支持时返回错误） |
@@ -201,8 +201,9 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
    - `user_activity.py` 常驻只读监听物理 evdev 键鼠（不 grab、不消费事件；跳过 `ydotool`/`lmcp`/`uu-remote`/`wtype` 等合成/远程设备；跳过只有 abs 的键盘传感器节点）。
    - 用户有物理键鼠活动（按键、鼠标键、移动、滚轮、触摸）时，所有输入入口（`input.click/move/type/key/scroll/drag/paste`）、`ensure_window`/`maximize_window`、`click_text`/`a11y_invoke`/`a11y_set_text`/`visual_click`/`visual_drag`/`launch_app`/`clipboard_set` 都会立即让出；`batch` 直接中止并返回 `[USER_INTERRUPTED]`（`aborted=true, abort_reason="user_interrupted", user_interrupted=true`），不重试、不重放、不抢焦点。
    - 只读步骤（`read_ocr`/`read_a11y`/`wait_text`/`sleep`/`state`）不受影响；用户正在操作时 `ensure_window` 不会切窗/抢焦点。
-   - 默认空闲阈值 350ms（`LINUX_MCP_USER_IDLE_MS`）；可设 `LINUX_MCP_COOPERATIVE=0` 关闭协作模式（自动化脚本在无人值守时也可关闭）。
-   - `desktop_state` 返回 `cooperative` 状态（`enabled`/`active`/`idle_ms`/`last_device`）。
+   - 默认空闲阈值 350ms（`LINUX_MCP_USER_IDLE_MS`）；v1.5.8 起增加**接管 latch**：检测到用户活动后保持让出，直到用户连续安静 `LINUX_MCP_USER_RESUME_MS`（默认 1200ms）才恢复 AI 操作，避免用户短暂停顿就被抢回焦点。可设 `LINUX_MCP_COOPERATIVE=0` 关闭协作模式（自动化脚本在无人值守时也可关闭）。
+   - 长文本逐字输入（`method="type"`）按约 0.5s 分块（默认 12ms/字符时每块 42 字符），每块前检查用户活动；用户中途接管会立即抛 `[USER_INTERRUPTED]`，`batch` 中止并标记 `user_interrupted=true`，不会继续打完剩余文本。
+   - `desktop_state` 返回 `cooperative` 状态（`enabled`/`isolated`/`active`/`yielding`/`takeover`/`idle_ms`/`threshold_ms`/`resume_ms`/`last_device`）。
 
 2. **隔离 AI 桌面（真正不影响用户界面）**：`desktop_session(action="start")` 在当前 Hyprland 内启动一个嵌套 Hyprland（Aquamarine Wayland backend，独立 seat/焦点/Wayland socket/Hyprland IPC/剪贴板）。
    - 启动时宿主创建一个离屏 headless 输出（v1.5.7 起按进程唯一为 `LMCP-AI-<pid>`、唯一工作区，并校验嵌套窗口确实落在离屏输出上），并恢复用户原来的显示器与窗口焦点；嵌套窗口在离屏显示器上持续渲染，因此 `grim`/OCR/视觉截图不会卡住，用户物理显示器完全不受影响。
@@ -245,6 +246,15 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **仓库内基准/回归**：`linux/.venv/bin/python linux/bench/bench_mcp.py --quick`（13.0s）或完整模式（44.2s，12 项 checks），在隔离会话中真实走 MCP stdio，逐项校验文件/输出并检查宿主显示器与残留，失败退出码非 0。完整模式实测：终端 auto 短/长/特殊/中文 300.8/303.1/301.0/299.0ms（强制逐字 1277.9/3310.6/1448.3/1297.1ms）；`ctrl+c` 后 303.9ms；`screenshot` 38.4ms；`read_a11y` zenity 345.7ms；`click_text` OCR 429.5ms；`selftest` **26/26 PASS**。
 - 边界：本机未安装 xterm，shift_insert 映射由单测 + foot 显式 shift_insert 验证；`read_ocr` 仍 1.2–2.4s（P1 待优化）；start 瞬间仍短暂抢焦点约 0.3s；同一进程同时只维护一个隔离会话。
 
+### 协作接管 latch 与 OCR 加速（v1.5.8）
+
+- **接管 latch**：用户一旦有物理键鼠活动，AI 不仅立即让出（`[USER_INTERRUPTED]`），还会保持让出直到用户连续安静 `LINUX_MCP_USER_RESUME_MS`（默认 **1200ms**）才恢复；避免用户短暂停顿 350ms 就被 AI 抢回焦点。`LINUX_MCP_USER_RESUME_MS=0` 可退回旧阈值行为；`desktop_state.cooperative` 新增 `resume_ms`/`takeover`/`yielding`。
+- **长输入分块可中断**：`method="type"` 的逐字输入按约 0.5s 分块（默认 12ms/字符 → 42 字符/块），每块前检查用户活动；用户中途接管立即抛 `UserActive`，`batch` 返回 `aborted=true, abort_reason=user_interrupted, user_interrupted=true`，不再继续打剩余文本（已打出的首块保留，不重试/不重放）。
+- **终端 OCR 快路径**：终端/自绘界面（foot/alacritty/kitty/wezterm/ghostty/xterm/uxterm/rxvt/urxvt/termite/st）不暴露 AT-SPI 内容树，`read_ocr`/`click_text`/`wait_text` 自动路径直接跳过 a11y 走 OCR；`read_a11y(match="foot")` 立即返回 `skipped=true` 诊断（不再等 ~400ms 失败）；Capy/DSH/zenity 等不受影响。
+- **OCR 预热 + 30s 同图缓存**：MCP 服务启动时后台预热 PIL/tesserocr 模型（`LINUX_MCP_OCR_PREWARM=0` 可关）；同图 OCR 结果缓存 TTL 30s，`read_ocr` 返回 `cache_hit`；`region` 裁图继续加速（避开闪烁光标时缓存更稳）。
+- **实测（隔离会话 foot，MCP stdio）**：稀疏 5 行 `read_ocr(window="foot")` 首次 auto **253.1ms**（旧 992.2ms；elapsed 218.3ms），`read_a11y(match="foot")` **18.8ms**（旧 398.9ms）；换屏后强制 OCR 292.6ms；区域 `0,0,700,300` 首次 220.5ms / 二次缓存 **26.8ms**。完整基准中 dense foot 首次 1545.4ms / 同图缓存 **76.6ms** / auto 75.0ms，区域 `0,0,640,120` 145.3ms / 13.0ms；完整 `bench_mcp.py` 39.1s **15 checks PASS**，`selftest` **31/31 PASS**。
+- **边界**：缓存按 PNG 字节哈希命中，终端光标闪烁会导致整窗截图变化而 miss（建议裁 `region` 避开光标）；不跨图复用缓存以免返回过期文字；自动粘贴本身 ~300ms 不可中途拆分。
+
 ## 配置（环境变量，全部可选）
 
 | 变量 | 默认 | 说明 |
@@ -258,6 +268,8 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `LINUX_MCP_TEMPLATE_MAX` / `TEMPLATE_TTL` | `8` / `600` | 内存模板数量 / TTL（秒） |
 | `LINUX_MCP_COOPERATIVE` | `1` | 协作模式（用户优先）；`0` 关闭 |
 | `LINUX_MCP_USER_IDLE_MS` | `350` | 用户最近有物理键鼠活动多少毫秒内视为「正在使用」 |
+| `LINUX_MCP_USER_RESUME_MS` | `1200` | 接管 latch：用户活动后需连续安静多少毫秒才恢复 AI 操作；`0` 退回旧行为 |
+| `LINUX_MCP_OCR_PREWARM` | `1` | MCP 服务启动时后台预热 OCR 模型；`0` 关闭 |
 | `HYPRLAND_INSTANCE_SIGNATURE` | 自动探测 | 环境变量失效时自动发现当前存活实例 |
 
 ## 状态
@@ -270,6 +282,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.5.8**：协作接管 latch（用户活动后需连续安静 1200ms 才恢复，`LINUX_MCP_USER_RESUME_MS`）+ 长文本逐字输入分块可中断（`batch` 返回 `user_interrupted`）；OCR 启动预热 + 30s 同图缓存 + 终端/自绘界面跳过 a11y 探测 + `cache_hit`；`selftest` **31/31 PASS**、完整 `bench_mcp.py` **15 checks PASS**
 - [x] **1.5.7**：稳定性收口：a11y 宿主 DBUS 回退 + zenity/GTK4 局部/零 extents 回退（read_a11y 可用、click_text 自动回退 OCR）；隔离会话唯一输出/工作区 + 多进程并发 + stale 清理 + 离屏放置校验 + stop 提速（2.53s→典型 0.07–1.1s）+ start 协作守卫；终端 xterm Shift+Insert/其余 Ctrl+Shift+V 细分 + 显式 ctrl 报错防呆；仓库内 `bench/bench_mcp.py` 基准回归；selftest **26/26 PASS**
 - [x] **1.5.6**：协作模式（物理键鼠活动即让出，`[USER_INTERRUPTED]`，用户优先）+ 隔离 AI 桌面（`desktop_session` 嵌套 Hyprland 离屏输出，所有工具自动切换，宿主界面不受影响）；终端输入修复（wtype 修饰键显式释放、终端粘贴自动 Ctrl+Shift+V、auto 终端走粘贴快路径，短/长命令 312/323ms，较强制逐字快 3.7×/9.6×）；selftest **24/24 PASS**
 - [x] **1.5.5**：多用户输入隔离根因修复：ydotool/uinput 全局注入 → 当前 Wayland 会话内虚拟指针/虚拟键盘；停用 ydotoold，滚轮不再创建 uinput 设备；Qt 真机 + MCP stdio + selftest 21/21 验证

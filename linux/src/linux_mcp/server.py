@@ -64,7 +64,9 @@ mcp = FastMCP(
         "- batch 执行期间物理 Esc 即急停：返回 aborted=true 后立即停止，禁止重试或切窗。\n"
         "- 协作模式（默认开启，用户优先）：检测到用户物理键鼠活动时，会立即停止 AI 输入/切窗并返回 "
         "[USER_INTERRUPTED]（aborted=true, abort_reason=user_interrupted）；此时立刻停手，"
-        "不要重试/重放/抢焦点，先让用户操作，等用户空闲后再继续。用户正在用电脑时不要 ensure_window。\n"
+        "不要重试/重放/抢焦点，先让用户操作；用户活动后需连续安静约 1.2s（LINUX_MCP_USER_RESUME_MS）"
+        "才恢复 AI 操作。长文本逐字输入按约 0.5s 分块，每块前检查用户活动，可中途让出。"
+        "用户正在用电脑时不要 ensure_window。\n"
         "- 隔离 AI 桌面（需要同时使用电脑时优先）：desktop_session(action='start') 会在当前 "
         "Hyprland 内启动嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket/剪贴板），"
         "宿主创建按进程唯一的离屏 headless 输出 LMCP-AI-<pid> 承载嵌套窗口并恢复原显示器与焦点；"
@@ -97,7 +99,9 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
     / click_template {name,region?,threshold?,timeout?,offset?,button?,count?,verify_effect?}。
     任意步可带 on_error:"skip"|"abort"、allow_dialog:true、pause_ms。
     window=... 绑定目标窗口；state_mode: auto(首调全量后增量)/diff/full/none。
-    协作模式默认开启：用户键鼠有活动时返回 [USER_INTERRUPTED]，立即停手等用户空闲。"""
+    协作模式默认开启：用户键鼠有活动时返回 [USER_INTERRUPTED]，立即停手等用户空闲；
+    用户活动后需连续安静 LINUX_MCP_USER_RESUME_MS（默认 1200ms）才恢复；逐字输入分块
+    执行，每块前检查用户活动，可中途中断。"""
     return batch_mod.run(actions, screenshot_at_end=screenshot,
                          continue_on_error=continue_on_error, window=window,
                          state_mode=state_mode)
@@ -221,10 +225,11 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
              source: str = "auto") -> dict:
     """读屏幕文字（可指定区域 'x,y,w,h'）。返回行级文字与坐标。
     window=窗口class/title子串：先切到该窗口所在工作区并聚焦。
-    source: auto(默认，a11y 可用时优先，只有顶层 frame 时自动回退 OCR) / ocr(强制 OCR) /
-    a11y(强制 a11y，即使树浅也返回诊断)。
+    source: auto(默认，a11y 可用时优先，只有顶层 frame 时自动回退 OCR；终端/自绘界面
+    直接跳过 a11y 探测走 OCR) / ocr(强制 OCR) / a11y(强制 a11y，即使树浅也返回诊断)。
     a11y 树只有 frame 的应用（如未开 --force-renderer-accessibility 的 Electron）不再
-    返回只有窗口标题的假结果；同时传 window+region 时只读该子区域。"""
+    返回只有窗口标题的假结果；同时传 window+region 时只读该子区域。
+    OCR 同图结果短缓存（cache_hit=true 表示命中，约 20ms）；服务启动后台预热模型。"""
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -253,8 +258,10 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
                     "lines": (ar.get("lines") or [])[:max_lines]}
     import time as _time
     t0 = _time.time()
-    lines = ocr.ocr_lines(region=region)[:max_lines]
+    meta: dict = {}
+    lines = ocr.ocr_lines(region=region, meta=meta)[:max_lines]
     return {"ok": True, "source": "ocr", "elapsed_ms": round((_time.time() - t0) * 1000, 1),
+            "cache_hit": bool(meta.get("cache_hit", False)),
             "lines": lines}
 
 
@@ -274,7 +281,8 @@ def read_a11y(match: str | None = None, clickable: bool = False,
 @mcp.tool(output_schema=None)
 def desktop_state(max_windows: int = 12) -> dict:
     """当前桌面状态：窗口清单（class/title/位置/焦点）、活动窗口与光标位置；
-    同时检查 rootless Xwayland 的 X11 socket 链接并在缺失时自动补齐。"""
+    同时检查 rootless Xwayland 的 X11 socket 链接并在缺失时自动补齐。
+    cooperative 含 enabled/isolated/active/yielding/takeover/idle_ms/threshold_ms/resume_ms/last_device。"""
     s = dstate.state(max_windows)
     s["cursor"] = dstate.cursor()
     s["x11_socket"] = x11socket.ensure_display_socket()
@@ -458,6 +466,7 @@ def vision_status() -> dict:
 
 
 def main() -> None:
+    ocr.prewarm_async()
     mcp.run()
 
 

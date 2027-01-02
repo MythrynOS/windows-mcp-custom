@@ -10,6 +10,8 @@
 避免把工具自己的注入或其它账户的输入误判成当前用户活动。
 
 可通过环境变量关闭：LINUX_MCP_COOPERATIVE=0；空闲阈值 LINUX_MCP_USER_IDLE_MS（默认 350ms）。
+接管 latch（v1.5.8）：检测到用户活动后保持让出，直到用户连续安静
+LINUX_MCP_USER_RESUME_MS（默认 1200ms）才恢复 AI 操作，避免用户短暂停顿即被抢焦点。
 """
 
 from __future__ import annotations
@@ -91,6 +93,7 @@ class UserActivityWatcher:
         self._last_activity = 0.0
         self._last_name = ""
         self._seq = 0
+        self._takeover = False
         self._next_rescan = 0.0
         self._started_at = 0.0
 
@@ -190,9 +193,11 @@ class UserActivityWatcher:
                         break
                     _ts, _tus, etype, code, value = _EVENT.unpack(data)
                     if _is_user_event(etype, code, value):
-                        self._last_activity = time.monotonic()
-                        self._last_name = name
-                        self._seq += 1
+                        with self._lock:
+                            self._last_activity = time.monotonic()
+                            self._last_name = name
+                            self._seq += 1
+                            self._takeover = True
             for item in dead:
                 try:
                     item[0].close()
@@ -218,8 +223,8 @@ class UserActivityWatcher:
             return self._last_name
 
     def should_yield(self, idle_ms: float | None = None) -> bool:
-        """协作模式开启且用户最近 idle_ms 内有物理输入 → True。"""
-        from .config import COOPERATIVE, USER_IDLE_MS
+        """协作模式开启且用户最近有物理输入（含接管 latch）→ True。"""
+        from .config import COOPERATIVE, USER_IDLE_MS, USER_RESUME_MS
         if not COOPERATIVE:
             return False
         from . import session
@@ -231,22 +236,44 @@ class UserActivityWatcher:
         # 首次启动/线程刚建立时给一个极短采样窗口，避免用户正在拖动时漏判
         if started_now and self._last_activity == 0.0:
             time.sleep(0.05)
-        threshold = float(USER_IDLE_MS if idle_ms is None else idle_ms)
-        return self.idle_ms() < threshold
+        with self._lock:
+            takeover = self._takeover
+        idle = self.idle_ms()
+        if idle_ms is not None:
+            return idle < float(idle_ms)
+        threshold = float(USER_IDLE_MS)
+        if takeover:
+            threshold = max(threshold, float(USER_RESUME_MS))
+        yield_now = idle < threshold
+        with self._lock:
+            if yield_now:
+                self._takeover = True
+            elif takeover:
+                self._takeover = False
+        return yield_now
 
     def status(self) -> dict:
-        from .config import COOPERATIVE, USER_IDLE_MS
+        from .config import COOPERATIVE, USER_IDLE_MS, USER_RESUME_MS
         from . import session
         isolated = session.is_active()
         self.start()
         idle = self.idle_ms()
+        with self._lock:
+            takeover = self._takeover
+        enabled = bool(COOPERATIVE and not isolated)
+        threshold = float(USER_IDLE_MS)
+        if takeover:
+            threshold = max(threshold, float(USER_RESUME_MS))
         return {
-            "enabled": bool(COOPERATIVE and not isolated),
+            "enabled": enabled,
             "isolated": isolated,
             "idle_ms": None if idle == float("inf") else round(idle, 1),
             "threshold_ms": int(USER_IDLE_MS),
+            "resume_ms": int(USER_RESUME_MS),
+            "takeover": bool(enabled and takeover),
+            "yielding": bool(enabled and idle < threshold),
             "last_device": self.last_device(),
-            "active": bool(COOPERATIVE and not isolated and idle < float(USER_IDLE_MS)),
+            "active": bool(enabled and idle < float(USER_IDLE_MS)),
         }
 
 

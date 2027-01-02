@@ -3,6 +3,41 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.8 · 2027-01-02（P1：协作接管 latch / 长输入分块可中断 + OCR 预热 / 终端快路径 / 缓存）
+
+按 v1.5.7 复盘后的 P1 路线：先优化协作模式接管体验，再优化 OCR 首次冷启动与终端读屏路径。
+
+### 一、协作模式接管体验
+
+1. **接管 latch**：`user_activity.py` 新增 `_takeover` 状态；物理键鼠事件置位，`should_yield()` 在 latch 期间按 `max(LINUX_MCP_USER_IDLE_MS, LINUX_MCP_USER_RESUME_MS)` 判定，用户必须连续安静 `LINUX_MCP_USER_RESUME_MS`（默认 **1200ms**）才恢复 AI 操作，避免用户短暂停顿（>350ms）就被抢回焦点。`LINUX_MCP_USER_RESUME_MS=0` 可退回旧行为；`LINUX_MCP_USER_IDLE_MS` 兼容保留。
+2. **状态可观测**：`desktop_state.cooperative` 新增 `resume_ms`、`takeover`、`yielding`；保留 `enabled`/`isolated`/`active`/`idle_ms`/`threshold_ms`/`last_device`。`server.py` instructions 与工具文档同步说明。
+3. **长文本分块可中断**：`input.type_text` 强制逐字输入（`method="type"`）按约 0.5s 分块（默认 12ms/字符 → 42 字符/块；`_type_chunks` 可测），每块前调用 `_guard_user()`；用户中途接管立即抛 `UserActive`，`batch` 返回 `aborted=true, abort_reason=user_interrupted, user_interrupted=true` 且不再打剩余文本（已打出的首块保留，不重试/不重放）。短文本仍单次 `wtype`；auto 终端/Electron 粘贴快路径不变。
+
+### 二、OCR 加速与缓存
+
+1. **终端/自绘界面跳过 a11y 探测**：`a11y.py` 新增 `_SELF_DRAWN_TERMINAL_CLASSES`（foot/alacritty/kitty/wezterm/ghostty/xterm/uxterm/rxvt/urxvt/termite/st）与 `_is_self_drawn_terminal()`；`read_ocr`/`click_text`/`wait_text` 自动路径直接跳过 a11y 走 OCR，不再每次白等 foot 探测失败 ~400ms；`read_a11y(match="foot")` 立即返回 `skipped=true` 诊断；`force=True` 仍可强制尝试；Capy/DSH/zenity 等不误跳过。
+2. **OCR 模型后台预热**：`ocr.prewarm()` / `prewarm_async()` 在 MCP `main()` 启动时后台加载 PIL/tesserocr 模型并做一次极小识别（`LINUX_MCP_OCR_PREWARM=0` 可关）；首次 `read_ocr` 不再冷启动 1–2.5s。
+3. **缓存与可观测**：同图 OCR 缓存 TTL 10s→**30s**；`ocr._recognize_data`/`ocr_lines` 支持 meta 计时（截图/预处理/识别/解析）；`read_ocr` 返回 `cache_hit` 布尔值。区域 OCR（`region`）继续裁图加速，避开闪烁光标时缓存命中稳定。
+4. **启动/基准稳健性**：`session._focus_headless_workspace` 焦点校验等待从 1s 放宽到 2s（高负载下避免偶发校验失败）；`bench_mcp.py` 若 `desktop_session start` 失败立即中止并返回非 0，绝不在宿主桌面继续跑输入/点击（本轮曾因一次 start 校验超时误跑宿主，已修正并清理残留 foot）。
+5. **基准脚本**：`bench/bench_mcp.py` 版本 v1.5.8，新增 `cooperative status fields`、`read_ocr foot auto falls back OCR`、`read_ocr region cache hit` 检查，记录 OCR force/auto/region 缓存命中与耗时。
+
+### 三、验证
+
+- `selftest` **31/31 PASS**（新增「协作模式接管 latch」「长文本分块可中断」「batch 长输入中途让出」「终端 OCR 快路径跳过 a11y」「OCR 缓存元数据与预热」）。
+- 完整 `bench_mcp.py` 39.1s **15 checks 全 PASS**（隔离会话 foot/zenity，真实 MCP stdio）：
+  - 终端 auto 短/长/特殊/中文 347.0/311.7/331.3/340.8ms；强制逐字 1301.9/3352.3/1455.0/1324.3ms（长文本已分块，耗时与旧版 3310.6ms 基本持平）；`ctrl+c` 后 309.0ms；显式 ctrl 155.0ms 被拒绝、恢复 313.7ms；shift_insert 294.8ms；多行 331.2ms。
+  - 基础：key Return 153.4ms、desktop_state 17.5ms、window_state 18.9ms、ensure_window 18.3ms、screenshot 38.8ms、clipboard_set/get 5.0/5.0ms、read_a11y(zenity) 282.7ms、click_text(zenity OCR) 504.8ms、a11y_set_text 38.9ms、a11y_invoke 35.4ms。
+  - OCR：dense foot `read_ocr(source=ocr)` 首次 1545.4ms（冷，含模型初始化/识别）、同图二次 76.6ms（cache_hit=true）、auto 75.0ms（跳过 a11y 命中缓存）；区域 0,0,640,120 首次 145.3ms / 二次 13.0ms（cache_hit=true）；`read_ocr` foot auto 返回 `source=ocr`。
+  - 隔离：start 1.25s、stop 1.02s；host_monitor=HDMI-A-1；stop 后宿主仅 `HDMI-A-1`、无残留。
+- 同会话稀疏 foot 定向 OCR 实测（5 行）：`read_a11y(match="foot")` **18.8ms**（旧 398.9ms，skipped=true）；`read_ocr(window="foot")` 首次 auto **253.1ms**（旧 992.2ms，elapsed 218.3ms，source=ocr）；换屏后强制 OCR 292.6ms；auto 换屏后 409.2ms；区域 `0,0,700,300` 首次 220.5ms / 二次 **26.8ms**（cache_hit=true）。`desktop_state.cooperative` 实测字段含 `resume_ms=1200/takeover/yielding`。
+
+### 四、边界
+
+- 同图缓存按 PNG 字节哈希命中：终端闪烁光标等逐帧变化会让整窗截图变化从而 miss（区域 OCR 避开光标可稳定命中）；缓存不跨图复用，避免返回过期文字。
+- 终端/自绘跳过 a11y 是自动路径策略；`read_a11y` 仍返回明确诊断，需要强制探测可走内部 `force=True`。
+- 长文本分块只针对逐字输入；自动粘贴（终端/Electron）本身 ~300ms 不可中途拆分，协作检查在粘贴前后。
+- 1200ms latch 默认值可在 `LINUX_MCP_USER_RESUME_MS` 调整；用户活动后 AI 恢复最多多等约 1.2s，属用户优先权衡。
+
 ## linux-v1.5.7 · 2027-01-02（稳定性收口：a11y 桥/零坐标回退 + 多隔离会话/启停优化 + 终端键位防呆 + 仓库基准）
 
 按 v1.5.6 实测复盘后的 P0 清单继续收口。

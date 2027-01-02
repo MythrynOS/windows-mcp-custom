@@ -507,11 +507,23 @@ _ELECTRON_LIKE = (
 )
 
 
+def _type_chunks(text: str, delay_ms: int) -> list[str]:
+    """把逐字输入切成约 0.5s 一块，块间检查用户活动以支持中途让出。"""
+    if not text:
+        return []
+    delay = max(0, int(delay_ms))
+    target_ms = 500.0
+    size = max(8, min(128, int(round(target_ms / max(1, delay)))))
+    return [text[i:i + size] for i in range(0, len(text), size)]
+
+
 def type_text(text: str, delay_ms: int = 12, method: str = "auto",
               modifier: str | None = None) -> None:
     """文本输入：method='auto'（默认，Electron/Chromium/终端自动走 paste；
     终端自动用 Ctrl+Shift+V，xterm/rxvt 用 Shift+Insert，其余 Ctrl+V）/
-    'type' 强制 wtype type / 'paste' 强制剪贴板粘贴。"""
+    'type' 强制 wtype type / 'paste' 强制剪贴板粘贴。
+    逐字输入按约 0.5s 分块，每块前检查用户活动；用户中途接管会立即抛
+    UserActive（[USER_INTERRUPTED]），不会继续打完剩余文本。"""
     if not text:
         return
     _guard_user()
@@ -519,8 +531,13 @@ def type_text(text: str, delay_ms: int = 12, method: str = "auto",
                              and (_active_prefers_paste() or _active_is_terminal())):
         paste(text, modifier)
         return
-    _wtype(["-d", str(max(0, int(delay_ms))), "--", text],
-           timeout=max(8.0, len(text) * 0.05 + 5))
+    delay = max(0, int(delay_ms))
+    chunks = _type_chunks(text, delay)
+    for idx, chunk in enumerate(chunks):
+        if idx:
+            _guard_user()
+        _wtype(["-d", str(delay), "--", chunk],
+               timeout=max(8.0, len(chunk) * 0.05 + 5))
 
 
 def key(name: str) -> None:

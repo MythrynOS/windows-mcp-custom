@@ -36,8 +36,10 @@ _api_lock = threading.Lock()
 _api_cache: dict[str, object] = {}  # lang -> PyTessBaseAPI | False
 _cache_lock = threading.Lock()
 _ocr_cache: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
-_OCR_CACHE_TTL = 10.0
+_OCR_CACHE_TTL = 30.0
 _OCR_CACHE_MAX = 16
+_prewarm_lock = threading.Lock()
+_prewarm_state: dict = {"started": False, "result": None}
 _counter = {"n": 0}
 
 # Windows.Media.Ocr / tesseract 中文偶发偏旁拆字修正（对齐上游）
@@ -197,6 +199,47 @@ def _api_for(lang: str):
         return val if val else None
 
 
+def prewarm(lang: str | None = None) -> dict:
+    """预热 PIL/tesserocr 模型并做一次极小识别，避免首次 read_ocr 冷启动。"""
+    t0 = time.monotonic()
+    try:
+        from PIL import Image, ImageDraw
+        target_lang = lang or _langs()
+        api = _api_for(target_lang)
+        if api is None:
+            return {"ok": False, "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                    "error": "tesserocr API 不可用"}
+        img = Image.new("L", (180, 48), 255)
+        ImageDraw.Draw(img).text((6, 12), "OCR READY 123", fill=0)
+        with _api_lock:
+            api.SetImage(img)
+            api.Recognize()
+            api.GetTSVText(0)
+        return {"ok": True, "lang": target_lang,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def prewarm_async() -> None:
+    """后台预热 OCR（由 MCP 服务入口调用；失败不影响正常按需加载）。"""
+    from .config import OCR_PREWARM
+    if not OCR_PREWARM:
+        return
+    with _prewarm_lock:
+        if _prewarm_state["started"]:
+            return
+        _prewarm_state["started"] = True
+
+    def _run() -> None:
+        res = prewarm()
+        with _prewarm_lock:
+            _prewarm_state["result"] = res
+
+    threading.Thread(target=_run, daemon=True, name="ocr-prewarm").start()
+
+
 def _otsu_threshold(gray) -> int:
     hist = gray.histogram()
     total = sum(hist)
@@ -324,7 +367,8 @@ def _parse_tsv(tsv_text: str, scale: float = 1.0) -> list[dict]:
     return lines
 
 
-def _recognize_data(png_path: str, lang: str, mode: str = "full") -> list[dict]:
+def _recognize_data(png_path: str, lang: str, mode: str = "full",
+                    meta: dict | None = None) -> list[dict]:
     """对图片做 OCR（带同图短缓存），返回行+词盒列表（原图本地坐标）。"""
     try:
         raw = pathlib.Path(png_path).read_bytes()
@@ -336,8 +380,15 @@ def _recognize_data(png_path: str, lang: str, mode: str = "full") -> list[dict]:
         cached = _ocr_cache.get(key)
         if cached and now - cached[0] < _OCR_CACHE_TTL:
             _ocr_cache.move_to_end(key)
+            if meta is not None:
+                meta.update(cache_hit=True, lang=lang, mode=mode,
+                            preprocess_ms=0.0, recognize_ms=0.0, parse_ms=0.0)
             return [dict(ln, words=[dict(w) for w in ln["words"]]) for ln in cached[1]]
+    if meta is not None:
+        meta.update(cache_hit=False, lang=lang, mode=mode)
+    t_pre = time.monotonic()
     img, scale = _preprocess(png_path, mode)
+    t_rec = time.monotonic()
     tsv_text: str | None = None
     api = _api_for(lang)
     if api is not None:
@@ -383,7 +434,12 @@ def _recognize_data(png_path: str, lang: str, mode: str = "full") -> list[dict]:
                 tmp.unlink()
             except OSError:
                 pass
+    t_parse = time.monotonic()
     lines = _parse_tsv(tsv_text, scale=scale)
+    if meta is not None:
+        meta["preprocess_ms"] = round((t_rec - t_pre) * 1000, 1)
+        meta["recognize_ms"] = round((t_parse - t_rec) * 1000, 1)
+        meta["parse_ms"] = round((time.monotonic() - t_parse) * 1000, 1)
     with _cache_lock:
         _ocr_cache[key] = (time.monotonic(), lines)
         _ocr_cache.move_to_end(key)
@@ -403,10 +459,14 @@ def _offset_line(line: dict, ox: int, oy: int) -> dict:
 
 
 def ocr_lines(png_path: str | None = None, region: str | None = None,
-              lang: str | None = None) -> list[dict]:
+              lang: str | None = None, meta: dict | None = None) -> list[dict]:
     """对整屏/区域 OCR，返回行级结果 [{text,left,top,w,h}]（屏幕逻辑坐标）。"""
+    t_shot = time.monotonic()
     path = png_path or shoot(region)
-    lines = _recognize_data(path, lang or _langs(), mode="full")
+    if meta is not None:
+        meta["screenshot_ms"] = 0.0 if png_path else round(
+            (time.monotonic() - t_shot) * 1000, 1)
+    lines = _recognize_data(path, lang or _langs(), mode="full", meta=meta)
     filtered = [ln for ln in lines if ln.get("conf", 0) >= 30.0]
     chosen = filtered if filtered else lines
     ox = oy = 0

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.5.7 隔离会话端到端基准与回归测试。
+"""Linux-MCP v1.5.8 隔离会话端到端基准与回归测试。
 
 在 `desktop_session(start)` 隔离 Hyprland 里启动 foot/zenity，真实走 MCP stdio
 验证终端输入（auto 粘贴 / 强制逐字 / 特殊字符 / 中文 / 长命令 / ctrl+c 恢复 /
-显式 modifier 防呆 / 多行粘贴）、a11y 零/局部 extents 回退、剪贴板与截图，
-结束后 stop 并检查宿主显示器与残留。任何断言失败退出码非 0。
+显式 modifier 防呆 / 多行粘贴）、OCR 终端快路径/缓存、a11y 零/局部 extents 回退、
+协作状态字段、剪贴板与截图，结束后 stop 并检查宿主显示器与残留。
+任何断言失败退出码非 0。
 
 用法：
     linux/.venv/bin/python linux/bench/bench_mcp.py [--quick] [--json out.json]
@@ -133,7 +134,19 @@ async def main() -> int:
             await session.initialize()
             ms, st, err = await call(session, "desktop_session", {"action": "start", "width": 1280, "height": 720})
             out["start"] = {"ms": ms, "data": st, "err": err}
-            check("desktop_session start", bool(isinstance(st, dict) and st.get("ok")), str(st)[:160])
+            started = bool(isinstance(st, dict) and st.get("ok"))
+            check("desktop_session start", started, str(st)[:160])
+            if not started:
+                # 关键安全边界：start 失败时绝不能继续在宿主桌面执行输入/点击。
+                await call(session, "desktop_session", {"action": "stop"})
+                mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
+                out["host_monitors_after"] = mons
+                print("\n=== Linux-MCP v1.5.8 bench ===")
+                print(f"FAIL: desktop_session start failed; aborted before touching host: {str(st)[:300]}")
+                if args.json:
+                    Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+                shutil.rmtree(workdir, ignore_errors=True)
+                return 1
             try:
                 ms, la, err = await call(session, "launch_app", {"command": "foot --title=LMCP-BENCH", "wait_window": "foot", "timeout": 8})
                 out["launch_foot"] = {"ms": ms, "data": la, "err": err}
@@ -199,9 +212,43 @@ async def main() -> int:
                     for _ in range(n):
                         ms, r, err = await call(session, tool, tool_args)
                         out["runs"].setdefault(name, []).append({"ms": ms, "ok": not err})
-                if not args.quick:
-                    ms, r, err = await call(session, "read_ocr", {"window": "foot"})
-                    out["runs"]["read_ocr_foot"] = [{"ms": ms, "ok": not err}]
+                        if (name == "desktop_state" and isinstance(r, dict)
+                                and "cooperative status fields" not in out["checks"]):
+                            coop = r.get("cooperative") or {}
+                            check("cooperative status fields",
+                                  all(k in coop for k in ("resume_ms", "takeover", "yielding")),
+                                  str(coop)[:200])
+                # OCR：强制 OCR（冷/热）、auto（终端跳过 a11y）、同区域同图缓存
+                n_ocr = 1 if args.quick else 2
+                for _ in range(n_ocr):
+                    ms, ro, err = await call(session, "read_ocr", {"window": "foot", "source": "ocr"})
+                    ok = bool(isinstance(ro, dict) and ro.get("ok"))
+                    out["runs"].setdefault("read_ocr_foot_force", []).append(
+                        {"ms": ms, "ok": ok,
+                         "cache_hit": ro.get("cache_hit") if isinstance(ro, dict) else None})
+                ms, ro_auto, err = await call(session, "read_ocr", {"window": "foot"})
+                out["runs"]["read_ocr_foot_auto"] = [{
+                    "ms": ms,
+                    "ok": bool(isinstance(ro_auto, dict) and ro_auto.get("ok")),
+                    "cache_hit": ro_auto.get("cache_hit") if isinstance(ro_auto, dict) else None,
+                }]
+                check("read_ocr foot auto falls back OCR",
+                      bool(isinstance(ro_auto, dict) and ro_auto.get("ok")
+                           and ro_auto.get("source") == "ocr"),
+                      str(ro_auto)[:160] if not isinstance(ro_auto, dict)
+                      else f"source={ro_auto.get('source')} err={err}")
+                ms1, r1, e1 = await call(session, "read_ocr", {"region": "0,0,640,120", "source": "ocr"})
+                ms2, r2, e2 = await call(session, "read_ocr", {"region": "0,0,640,120", "source": "ocr"})
+                out["runs"]["read_ocr_region_cache"] = [
+                    {"ms": ms1, "ok": bool(isinstance(r1, dict) and r1.get("ok")),
+                     "cache_hit": r1.get("cache_hit") if isinstance(r1, dict) else None},
+                    {"ms": ms2, "ok": bool(isinstance(r2, dict) and r2.get("ok")),
+                     "cache_hit": r2.get("cache_hit") if isinstance(r2, dict) else None},
+                ]
+                check("read_ocr region cache hit",
+                      bool(isinstance(r2, dict) and r2.get("ok") and r2.get("cache_hit") is True),
+                      str(r2)[:160] if not isinstance(r2, dict)
+                      else f"cache_hit={r2.get('cache_hit')} err={e2}")
 
                 # zenity a11y：read_a11y 返回文本（no_extent/extent_unreliable），语义动作成功
                 zenity_ok = bool(shutil.which("zenity"))
@@ -251,12 +298,13 @@ async def main() -> int:
     for name, rows in out["runs"].items():
         if name in ("paste_explicit_ctrl", "key_return", "desktop_state", "window_state",
                     "ensure_window", "screenshot", "clipboard_set", "clipboard_get",
-                    "read_ocr_foot", "read_a11y", "click_text_zenity", "a11y_set_text", "a11y_invoke"):
+                    "read_ocr_foot_force", "read_ocr_foot_auto", "read_ocr_region_cache",
+                    "read_a11y", "click_text_zenity", "a11y_set_text", "a11y_invoke"):
             continue
         if not all(r.get("ok") and r.get("match") for r in rows):
             failures.append(f"input:{name}")
 
-    print("\n=== Linux-MCP v1.5.7 bench ===")
+    print("\n=== Linux-MCP v1.5.8 bench ===")
     for name, rows in out["runs"].items():
         if name == "paste_explicit_ctrl":
             print(f"{name:28s} ms={med(rows):7.1f} (expected rejected)")

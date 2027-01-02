@@ -282,6 +282,21 @@ _A11Y_BREAKER: dict[str, tuple[float, dict]] = {}
 # LibreOffice Calc 的 AT-SPI 表格树极大（实测 2.5s 仍超过 5000 节点上限，遍历时 soffice
 # 飙到 70%+ CPU）；自动路径直接跳过走 OCR，避免每次读屏/找字先白等 2.5s。
 _A11Y_HEAVY_CLASSES = ("libreoffice-calc", "soffice")
+# 终端/自绘界面不暴露 AT-SPI 内容树（实测 foot 探测一次失败要 ~400ms）；
+# 自动路径直接跳过走 OCR，避免 read_ocr/click_text/wait_text 每次先白等 a11y 失败。
+_SELF_DRAWN_TERMINAL_CLASSES = (
+    "foot", "alacritty", "kitty", "wezterm", "ghostty", "xterm", "uxterm",
+    "rxvt", "urxvt", "termite",
+)
+
+
+def _is_self_drawn_terminal(cls: str | None) -> bool:
+    c = (cls or "").strip().lower()
+    if not c:
+        return False
+    if c == "st":
+        return True
+    return any(k in c for k in _SELF_DRAWN_TERMINAL_CLASSES)
 
 
 def _a11y_skip_reason(match: str | None, pid: int | None, force: bool) -> dict | None:
@@ -303,6 +318,10 @@ def _a11y_skip_reason(match: str | None, pid: int | None, force: bool) -> dict |
             # 同一进程的保存/确认对话框（class=soffice）也继承熔断，避免每次再等 2.5s
             _A11Y_BREAKER[key] = (now, r)
             return r
+        if _is_self_drawn_terminal(cls):
+            return {"ok": False, "skipped": True, "elapsed_ms": 0.0,
+                    "error": (f"目标应用不在 a11y 总线上（{cls!r} 是终端/自绘界面，已跳过探测）；"
+                              "read_ocr/click_text 直接走 OCR")}
     return None
 
 

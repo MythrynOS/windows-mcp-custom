@@ -353,7 +353,7 @@ def _find_nested_client(host_env: dict, host_sig: str, pid: int) -> str | None:
 def _focus_headless_workspace(host_env: dict, host_sig: str,
                               output_name: str, workspace: str) -> bool:
     """把宿主焦点切到离屏输出并选中其工作区，逐步校验（Hyprland dispatch 异步）。"""
-    for _ in range(20):
+    for _ in range(40):
         try:
             _host_hyprctl(host_env, host_sig, "dispatch",
                           f'hl.dsp.focus({{ monitor = "{output_name}" }})')
@@ -365,7 +365,7 @@ def _focus_headless_workspace(host_env: dict, host_sig: str,
             break
     else:
         return False
-    for _ in range(20):
+    for _ in range(40):
         try:
             _host_hyprctl(host_env, host_sig, "dispatch",
                           f'hl.dsp.focus({{ workspace = "{workspace}" }})')
