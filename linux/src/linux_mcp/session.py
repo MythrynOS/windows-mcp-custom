@@ -25,6 +25,7 @@ import atexit
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -46,8 +47,10 @@ _HOST_KEYS = (
 _HEADLESS_PREFIX = "LMCP-AI-"
 _LEGACY_HEADLESS_OUTPUT = "LMCP-AI"
 _LEGACY_AI_WORKSPACE = "99"
-_STATE: dict = {
+_EMPTY_STATE: dict = {
     "active": False,
+    "name": None,
+    "slot": None,
     "pid": None,
     "session_id": None,
     "runtime_dir": None,
@@ -61,6 +64,10 @@ _STATE: dict = {
     "started_at": None,
     "proc": None,
 }
+_STATE: dict = dict(_EMPTY_STATE)  # 当前活动会话状态（host 模式下为空状态）
+_SESSIONS: dict[str, dict] = {}    # 同进程所有存活隔离会话（含当前活动会话）
+_ACTIVE_NAME: str | None = None
+_HOST: dict = {"env": {}, "sig": None, "monitor": None}
 
 
 def _uid() -> int:
@@ -71,21 +78,22 @@ def _host_runtime() -> str:
     return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{_uid()}"
 
 
+def _host_saved_env() -> dict:
+    if is_active():
+        return _STATE.get("host_env") or _HOST.get("env") or {}
+    return _HOST.get("env") or {}
+
+
 def host_runtime_dir() -> str:
     """宿主（非隔离会话）的 XDG_RUNTIME_DIR；隔离会话期间返回启动前保存的值。"""
-    if is_active():
-        return (_STATE.get("host_env") or {}).get("XDG_RUNTIME_DIR") or f"/run/user/{_uid()}"
-    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{_uid()}"
+    env = _host_saved_env()
+    return env.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{_uid()}"
 
 
 def host_dbus_address() -> str:
     """宿主 session D-Bus 地址；AT-SPI/a11y worker 与 launch_app 子进程需要它。"""
-    addr = None
-    if is_active():
-        host_env = _STATE.get("host_env") or {}
-        addr = host_env.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-    else:
-        addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+    env = _host_saved_env()
+    addr = env.get("DBUS_SESSION_BUS_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS")
     return addr or f"unix:path={host_runtime_dir()}/bus"
 
 
@@ -112,9 +120,24 @@ def _host_hyprctl(host_env: dict, host_sig: str, *args: str, timeout: float = 4.
     return r.stdout
 
 
-def _runtime_dir() -> str:
+def _norm_session_name(name: str | None) -> str:
+    raw = (name or "").strip().lower()
+    if not raw:
+        return "default"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}", raw):
+        raise ValueError(
+            f"会话名只允许 1-24 位小写字母/数字/下划线/连字符且以字母数字开头: {name!r}")
+    return raw
+
+
+def _runtime_dir(slot: int) -> str:
     # 短路径：Hyprland IPC socket 路径有 ~108 字节限制，不能放在长临时目录下
-    return f"/tmp/lmcpai{_uid()}-{os.getpid()}"
+    return f"/tmp/lmcpai{_uid()}-{os.getpid()}-{int(slot)}"
+
+
+def _workspace_for(slot: int) -> str:
+    # 同一进程的多个隔离会话共享一个离屏输出，各占其上的独立工作区。
+    return str(1000 + (os.getpid() % 100000) * 8 + int(slot))
 
 
 @contextmanager
@@ -159,15 +182,32 @@ def _registry_file(pid: int | None = None) -> Path:
 
 def _write_registry() -> None:
     try:
+        if not _SESSIONS:
+            _remove_registry()
+            return
         d = _registry_dir()
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sessions = {}
+        for name, st in _SESSIONS.items():
+            sessions[name] = {
+                "pid": st.get("pid"),
+                "session_id": st.get("session_id"),
+                "runtime_dir": st.get("runtime_dir"),
+                "headless_output": st.get("headless_output"),
+                "workspace": st.get("workspace"),
+                "started_at": st.get("started_at"),
+                "active": name == _ACTIVE_NAME,
+            }
+        top = _STATE if is_active() else next(iter(_SESSIONS.values()))
         data = {
             "pid": os.getpid(),
-            "session_id": _STATE.get("session_id"),
-            "runtime_dir": _STATE.get("runtime_dir"),
-            "headless_output": _STATE.get("headless_output"),
-            "workspace": _STATE.get("workspace"),
-            "started_at": _STATE.get("started_at"),
+            "sessions": sessions,
+            "active": _ACTIVE_NAME,
+            "session_id": top.get("session_id"),
+            "runtime_dir": top.get("runtime_dir"),
+            "headless_output": top.get("headless_output"),
+            "workspace": top.get("workspace"),
+            "started_at": top.get("started_at"),
         }
         _registry_file().write_text(json.dumps(data, ensure_ascii=False))
     except OSError:
@@ -255,16 +295,42 @@ def _cleanup_stale(host_env: dict, host_sig: str) -> None:
             except Exception:
                 data = {}
             pid = data.get("pid")
-            runtime = data.get("runtime_dir") or ""
-            out = data.get("headless_output") or ""
-            if isinstance(pid, int) and pid != os.getpid() and _pid_alive(pid):
-                if out:
-                    active_outputs.add(out)
+            sessions = data.get("sessions")
+            if not isinstance(sessions, dict) or not sessions:
+                sessions = {"default": {k: data.get(k) for k in (
+                    "pid", "runtime_dir", "headless_output", "workspace", "session_id")}}
+            if isinstance(pid, int) and pid == os.getpid():
+                # 本进程自己的 registry：保留全部存活会话及其共享输出。
+                for ent in sessions.values():
+                    if isinstance(ent, dict) and ent.get("headless_output"):
+                        active_outputs.add(ent["headless_output"])
+                if data.get("headless_output"):
+                    active_outputs.add(data["headless_output"])
                 continue
-            if runtime:
-                _kill_session_procs(runtime, pid if isinstance(pid, int) else None)
-                _cleanup_runtime(runtime)
-            if out:
+            if isinstance(pid, int) and pid != os.getpid() and _pid_alive(pid):
+                for ent in sessions.values():
+                    if isinstance(ent, dict) and ent.get("headless_output"):
+                        active_outputs.add(ent["headless_output"])
+                if data.get("headless_output"):
+                    active_outputs.add(data["headless_output"])
+                continue
+            outputs: set[str] = set()
+            for ent in sessions.values():
+                if not isinstance(ent, dict):
+                    continue
+                runtime = ent.get("runtime_dir") or ""
+                spid = ent.get("pid")
+                if runtime:
+                    _kill_session_procs(
+                        runtime,
+                        spid if isinstance(spid, int)
+                        else (pid if isinstance(pid, int) else None))
+                    _cleanup_runtime(runtime)
+                if ent.get("headless_output"):
+                    outputs.add(ent["headless_output"])
+            if data.get("headless_output"):
+                outputs.add(data["headless_output"])
+            for out in outputs:
                 try:
                     _host_hyprctl(host_env, host_sig, "output", "remove", out)
                 except Exception:
@@ -275,11 +341,12 @@ def _cleanup_stale(host_env: dict, host_sig: str) -> None:
                 pass
     # 扫描没有 registry 的旧 runtime（例如被 kill -9 的会话）
     try:
-        for d in Path("/tmp").glob(f"lmcpai{_uid()}-*"):
+        prefix = f"lmcpai{_uid()}-"
+        for d in Path("/tmp").glob(prefix + "*"):
             if not d.is_dir():
                 continue
             try:
-                pid = int(d.name.rsplit("-", 1)[-1])
+                pid = int(d.name[len(prefix):].split("-", 1)[0])
             except ValueError:
                 continue
             if pid == os.getpid() or _pid_alive(pid):
@@ -380,6 +447,19 @@ def _focus_headless_workspace(host_env: dict, host_sig: str,
     return False
 
 
+def _restore_active_workspace(host_env: dict, host_sig: str) -> None:
+    """启动/切换失败时把共享离屏输出切回当前活动会话的工作区，避免旧会话停渲染。"""
+    if _ACTIVE_NAME and _ACTIVE_NAME in _SESSIONS:
+        st = _SESSIONS[_ACTIVE_NAME]
+        out = st.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
+        ws = st.get("workspace")
+        if ws:
+            try:
+                _focus_headless_workspace(host_env, host_sig, out, str(ws))
+            except Exception:
+                pass
+
+
 def _client_workspace_id(c: dict) -> str:
     ws = c.get("workspace")
     if isinstance(ws, dict):
@@ -418,15 +498,102 @@ def _cleanup_runtime(runtime: str) -> None:
         pass
 
 
-def start(width: int = 1280, height: int = 720) -> dict:
-    """启动隔离 Hyprland 桌面并切换所有 MCP 工具到该会话（跨进程串行）。"""
+def _apply_session_env(st: dict) -> None:
+    for k in _HOST_KEYS:
+        os.environ.pop(k, None)
+    os.environ["XDG_RUNTIME_DIR"] = st.get("runtime_dir") or ""
+    os.environ["WAYLAND_DISPLAY"] = "wayland-1"
+    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = st.get("hyprland_sig") or ""
+    os.environ["GNOME_ACCESSIBILITY"] = "1"
+
+
+def _restore_host_env() -> None:
+    for k in _HOST_KEYS:
+        os.environ.pop(k, None)
+    for k, v in (_HOST.get("env") or {}).items():
+        if v is not None:
+            os.environ[k] = v
+
+
+def _capture_host_env() -> tuple[dict, str]:
+    if not _HOST.get("env"):
+        host_env = {k: os.environ.get(k) for k in (*_HOST_KEYS, "DBUS_SESSION_BUS_ADDRESS")}
+        host_sig = dstate.hyprland_sig()
+        _HOST.update({"env": host_env, "sig": host_sig, "monitor": None})
+    return _HOST["env"], _HOST["sig"]
+
+
+def switch(name: str | None = None) -> dict:
+    """切换当前活动隔离会话（name='host' 回到宿主环境；会话保持存活）。"""
     with _cross_process_lock():
-        return _start_impl(width, height)
+        with _LOCK:
+            return _switch_impl(name)
 
 
-def _start_impl(width: int = 1280, height: int = 720) -> dict:
+def _switch_impl(name: str | None) -> dict:
+    global _STATE, _ACTIVE_NAME
+    raw = (name or "").strip().lower()
+    if raw in ("", "host"):
+        if _ACTIVE_NAME is not None:
+            _restore_host_env()
+            _ACTIVE_NAME = None
+            _STATE = dict(_EMPTY_STATE)
+            _write_registry()
+        return status()
+    if raw not in _SESSIONS:
+        return {"ok": False, "error": f"未找到隔离会话: {name!r}",
+                "sessions": list(_SESSIONS)}
+    if raw == _ACTIVE_NAME:
+        return status()
+    st = _SESSIONS[raw]
+    host_env = _HOST.get("env") or st.get("host_env") or {}
+    host_sig = _HOST.get("sig") or st.get("host_sig") or ""
+    host_monitor = _HOST.get("monitor") or st.get("host_monitor")
+    prev_active = None
+    try:
+        prev = json.loads(_host_hyprctl(host_env, host_sig, "activewindow", "-j"))
+        prev_active = prev.get("address") if isinstance(prev, dict) else None
+    except Exception:
+        prev_active = None
+    output_name = st.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
+    workspace = str(st.get("workspace"))
+    if not _focus_headless_workspace(host_env, host_sig, output_name, workspace):
+        _restore_active_workspace(host_env, host_sig)
+        return {"ok": False,
+                "error": f"切换会话 {raw!r} 失败：离屏输出/工作区聚焦校验失败",
+                "active": _ACTIVE_NAME, "sessions": list(_SESSIONS)}
+    _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
+    _apply_session_env(st)
+    _STATE = st
+    _ACTIVE_NAME = raw
+    _write_registry()
+    return status()
+
+
+def start(width: int = 1280, height: int = 720, name: str | None = None) -> dict:
+    """启动隔离 Hyprland 桌面并切换所有 MCP 工具到该会话（跨进程串行）。
+    name 可选：同进程可保留多个命名隔离会话（start 新会话会切换过去）。"""
+    with _cross_process_lock():
+        return _start_impl(width, height, name)
+
+
+def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -> dict:
+    global _STATE, _ACTIVE_NAME
     with _LOCK:
-        if _STATE.get("active"):
+        try:
+            target_name = _norm_session_name(name) if name is not None else None
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if target_name and target_name in _SESSIONS:
+            if _ACTIVE_NAME != target_name:
+                return _switch_impl(target_name)
+            return status()
+        if target_name is None and _ACTIVE_NAME is not None:
+            return status()
+        target_name = target_name or "default"
+        if target_name in _SESSIONS:
+            if _ACTIVE_NAME != target_name:
+                return _switch_impl(target_name)
             return status()
         try:
             from . import user_activity
@@ -443,10 +610,9 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
         if not shutil.which("hyprctl"):
             return {"ok": False, "error": "未安装 hyprctl"}
         try:
-            host_sig = dstate.hyprland_sig()
+            host_env, host_sig = _capture_host_env()
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"当前宿主不是可用 Hyprland: {exc}"}
-        host_env = {k: os.environ.get(k) for k in (*_HOST_KEYS, "DBUS_SESSION_BUS_ADDRESS")}
         host_runtime = host_env.get("XDG_RUNTIME_DIR") or f"/run/user/{_uid()}"
         host_wayland = _abs_wayland(host_env.get("WAYLAND_DISPLAY"), host_runtime)
         if not os.path.exists(host_wayland):
@@ -457,17 +623,21 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
             prev_active = prev.get("address") if isinstance(prev, dict) else None
         except Exception:
             prev_active = None
-        host_monitor = None
+        host_monitor = _HOST.get("monitor")
         host_monitor_id = None
         try:
             mons = _host_monitors(host_env, host_sig)
             # 忽略其它并发隔离会话的离屏输出，宿主显示器只选用户真实显示器。
             real_mons = [m for m in mons
                          if not str(m.get("name") or "").startswith(_HEADLESS_PREFIX)]
-            focused = next((m for m in real_mons if m.get("focused")), None)
-            chosen = focused or (real_mons[0] if real_mons else {})
-            host_monitor = chosen.get("name")
-            host_monitor_id = chosen.get("id")
+            if not host_monitor or not any(m.get("name") == host_monitor for m in real_mons):
+                focused = next((m for m in real_mons if m.get("focused")), None)
+                chosen = focused or (real_mons[0] if real_mons else {})
+                host_monitor = chosen.get("name")
+            host_monitor_id = next(
+                (m.get("id") for m in real_mons if m.get("name") == host_monitor), None)
+            if host_monitor:
+                _HOST["monitor"] = host_monitor
         except Exception:
             host_monitor = None
         if prev_active and host_monitor_id is not None:
@@ -482,40 +652,59 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
         # 清理已死会话遗留的 runtime/output；保留其它进程的活跃隔离会话。
         _cleanup_stale(host_env, host_sig)
         session_id = f"{os.getpid()}-{int(time.time() * 1000) % 1000000}"
+        used_slots = {int(s.get("slot")) for s in _SESSIONS.values()
+                      if s.get("slot") is not None}
+        slot = 0
+        while slot in used_slots:
+            slot += 1
+        workspace = _workspace_for(slot)
         output_name = f"{_HEADLESS_PREFIX}{os.getpid()}"
-        workspace = str(1000 + (os.getpid() % 100000))
-        # 宿主创建一个离屏 headless 输出，把嵌套 Hyprland 窗口放过去：
-        # 窗口在离屏显示器上仍持续渲染（grim 不会卡住），用户物理显示器完全不受影响。
+        # 同进程多个会话共享一个离屏 headless 输出，各占独立工作区；首个会话创建输出。
         headless_ok = False
-        try:
-            _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
-        except Exception:
-            pass
-        try:
-            _host_hyprctl(host_env, host_sig, "output", "create", "headless", output_name)
+        created_output = False
+        mons_now = _host_monitors(host_env, host_sig)
+        output_exists = any(m.get("name") == output_name for m in mons_now)
+        if output_exists:
             headless_ok = True
-            deadline_m = time.monotonic() + 3.0
-            while time.monotonic() < deadline_m:
-                mons = json.loads(_host_hyprctl(host_env, host_sig, "monitors", "-j"))
-                if any(m.get("name") == output_name for m in mons):
-                    break
-                time.sleep(0.08)
-        except Exception:
-            headless_ok = False
+        else:
+            try:
+                if not _SESSIONS:
+                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
+            except Exception:
+                pass
+            try:
+                _host_hyprctl(host_env, host_sig, "output", "create", "headless", output_name)
+                created_output = True
+                deadline_m = time.monotonic() + 3.0
+                while time.monotonic() < deadline_m:
+                    mons = json.loads(_host_hyprctl(host_env, host_sig, "monitors", "-j"))
+                    if any(m.get("name") == output_name for m in mons):
+                        headless_ok = True
+                        break
+                    time.sleep(0.08)
+            except Exception:
+                headless_ok = False
         if not headless_ok:
+            if created_output and not _SESSIONS:
+                try:
+                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
+                except Exception:
+                    pass
             _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
             return {"ok": False, "error": "宿主无法创建离屏 headless 输出（hyprctl output create headless 失败）"}
         # 先把离屏输出及其工作区设为当前焦点，再启动嵌套 Hyprland：
         # 这样嵌套窗口直接 map 在离屏输出上，不会出现在用户显示器。
         if not _focus_headless_workspace(host_env, host_sig, output_name, workspace):
-            try:
-                _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
-            except Exception:
-                pass
+            _restore_active_workspace(host_env, host_sig)
+            if created_output and not _SESSIONS:
+                try:
+                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
+                except Exception:
+                    pass
             _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
             return {"ok": False, "error": "无法把离屏输出设为当前工作区（hyprctl focus 校验失败）"}
 
-        runtime = _runtime_dir()
+        runtime = _runtime_dir(slot)
         if os.path.exists(runtime):
             _cleanup_runtime(runtime)
         os.makedirs(runtime, mode=0o700, exist_ok=True)
@@ -528,6 +717,9 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
         log_path = Path(runtime) / "hyprland.log"
         log = open(log_path, "wb")
         env = dict(os.environ)
+        for k, v in host_env.items():
+            if v is not None:
+                env[k] = v
         env.update({
             "XDG_RUNTIME_DIR": runtime,
             "WAYLAND_DISPLAY": host_wayland,
@@ -572,11 +764,13 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
-            except Exception:
-                pass
+            if created_output and not _SESSIONS:
+                try:
+                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
+                except Exception:
+                    pass
             _cleanup_runtime(runtime)
+            _restore_active_workspace(host_env, host_sig)
             _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
             try:
                 tail = log_path.read_text(errors="replace")[-800:]
@@ -631,24 +825,22 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
                     proc.kill()
                 except Exception:
                     pass
-            try:
-                _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
-            except Exception:
-                pass
+            if created_output and not _SESSIONS:
+                try:
+                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
+                except Exception:
+                    pass
             _cleanup_runtime(runtime)
+            _restore_active_workspace(host_env, host_sig)
             _restore_host_focus(host_env, host_sig, host_monitor, prev_active, host_addr)
             return {"ok": False, "error": "无法把嵌套 Hyprland 窗口移到离屏输出（已中止，避免遮挡宿主桌面）"}
         _restore_host_focus(host_env, host_sig, host_monitor, prev_active, host_addr)
 
-        # 切换本进程环境到嵌套会话（所有现有工具自动跟随）
-        for k in _HOST_KEYS:
-            os.environ.pop(k, None)
-        os.environ["XDG_RUNTIME_DIR"] = runtime
-        os.environ["WAYLAND_DISPLAY"] = "wayland-1"
-        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = sig
-        os.environ["GNOME_ACCESSIBILITY"] = "1"
-        _STATE.update({
+        st = dict(_EMPTY_STATE)
+        st.update({
             "active": True,
+            "name": target_name,
+            "slot": slot,
             "pid": proc.pid,
             "session_id": session_id,
             "runtime_dir": runtime,
@@ -666,73 +858,94 @@ def _start_impl(width: int = 1280, height: int = 720) -> dict:
             "log": str(log_path),
             "proc": proc,
         })
+        _SESSIONS[target_name] = st
+        _ACTIVE_NAME = target_name
+        _STATE = st
+        _apply_session_env(st)
         _write_registry()
         try:
             monitors = dstate.monitors()
             size = [int(monitors[0]["width"]), int(monitors[0]["height"])] if monitors else [int(width), int(height)]
         except Exception:
             size = [int(width), int(height)]
-        _STATE["size"] = size
+        st["size"] = size
         return {"ok": True, **status(), "hidden": hidden, "host_focus_restored": bool(prev_active and host_addr)}
 
-def stop() -> dict:
-    """停止隔离会话并恢复宿主环境（跨进程串行）。"""
+def stop(name: str | None = None, all: bool = False) -> dict:
+    """停止指定/当前隔离会话并恢复宿主环境（跨进程串行）。
+    省略 name 时停止当前活动会话；若当前在宿主模式则清理全部存活会话；all=True 全部停止。"""
     with _cross_process_lock():
-        return _stop_impl()
+        return _stop_impl(name, all)
 
 
-def _stop_impl() -> dict:
-    with _LOCK:
-        if not _STATE.get("active"):
-            return {"ok": True, **status(), "note": "当前没有隔离会话"}
-        runtime = _STATE.get("runtime_dir") or ""
-        pid = _STATE.get("pid")
-        proc = _STATE.get("proc")
-        output_name = _STATE.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
-        _kill_session_procs(runtime, pid, proc)
-        host_env = _STATE.get("host_env") or {}
-        host_sig = _STATE.get("host_sig") or ""
+def _stop_one(nm: str) -> None:
+    global _STATE, _ACTIVE_NAME
+    st = _SESSIONS.pop(nm, None)
+    if not st:
+        return
+    was_active = (nm == _ACTIVE_NAME)
+    runtime = st.get("runtime_dir") or ""
+    _kill_session_procs(runtime, st.get("pid"), st.get("proc"))
+    _cleanup_runtime(runtime)
+    if was_active:
+        _restore_host_env()
+        _ACTIVE_NAME = None
+        _STATE = dict(_EMPTY_STATE)
+    if not _SESSIONS:
+        host_env = _HOST.get("env") or st.get("host_env") or {}
+        host_sig = _HOST.get("sig") or st.get("host_sig") or ""
+        output_name = st.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
         try:
             _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
         except Exception:
             pass
-        for k in _HOST_KEYS:
-            os.environ.pop(k, None)
-        for k, v in host_env.items():
-            if v is not None:
-                os.environ[k] = v
-        _cleanup_runtime(runtime)
+        _restore_host_env()
+        _ACTIVE_NAME = None
+        _STATE = dict(_EMPTY_STATE)
         _remove_registry()
-        _STATE.update({
-            "active": False,
-            "pid": None,
-            "session_id": None,
-            "runtime_dir": None,
-            "hyprland_sig": None,
-            "host_env": {},
-            "host_sig": None,
-            "host_active": None,
-            "host_addr": None,
-            "host_monitor": None,
-            "headless_output": None,
-            "workspace": None,
-            "hidden": False,
-            "size": None,
-            "started_at": None,
-            "log": None,
-            "proc": None,
-        })
-        return {"ok": True, **status()}
+        _HOST.update({"env": {}, "sig": None, "monitor": None})
+    else:
+        _write_registry()
+
+
+def _stop_impl(name: str | None = None, all: bool = False) -> dict:
+    global _STATE, _ACTIVE_NAME
+    with _LOCK:
+        if all:
+            names = list(_SESSIONS.keys())
+            if not names:
+                return {"ok": True, **status(), "note": "当前没有隔离会话"}
+            for nm in names:
+                _stop_one(nm)
+            return {"ok": True, **status(), "stopped": names}
+        if name is not None:
+            try:
+                nm = _norm_session_name(name)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            if nm not in _SESSIONS:
+                return {"ok": False, "error": f"未找到隔离会话: {name!r}",
+                        "sessions": list(_SESSIONS)}
+            names = [nm]
+        elif _ACTIVE_NAME is not None:
+            names = [_ACTIVE_NAME]
+        elif _SESSIONS:
+            names = list(_SESSIONS.keys())
+        else:
+            return {"ok": True, **status(), "note": "当前没有隔离会话"}
+        for nm in names:
+            _stop_one(nm)
+        return {"ok": True, **status(), "stopped": names}
 
 
 def is_active() -> bool:
-    return bool(_STATE.get("active"))
+    return _ACTIVE_NAME is not None and bool(_STATE.get("active"))
 
 
 def _atexit_stop() -> None:
     try:
-        if is_active():
-            stop()
+        if _SESSIONS:
+            stop(all=True)
     except Exception:
         pass
 
@@ -741,23 +954,40 @@ atexit.register(_atexit_stop)
 
 
 def status() -> dict:
-    active = bool(_STATE.get("active"))
+    active = is_active()
+    st = _STATE if active else {}
+    host_env = (st.get("host_env") if active else None) or _HOST.get("env") or {}
+    sessions = []
+    for nm, s in _SESSIONS.items():
+        sessions.append({
+            "name": nm,
+            "active": nm == _ACTIVE_NAME,
+            "pid": s.get("pid"),
+            "session_id": s.get("session_id"),
+            "runtime_dir": s.get("runtime_dir"),
+            "headless_output": s.get("headless_output"),
+            "workspace": s.get("workspace"),
+            "size": s.get("size"),
+            "started_at": s.get("started_at"),
+        })
     out = {
         "ok": True,
         "active": active,
         "mode": "isolated" if active else "host",
-        "pid": _STATE.get("pid"),
-        "session_id": _STATE.get("session_id"),
-        "runtime_dir": _STATE.get("runtime_dir"),
+        "name": _ACTIVE_NAME,
+        "pid": st.get("pid"),
+        "session_id": st.get("session_id"),
+        "runtime_dir": st.get("runtime_dir"),
         "wayland_display": os.environ.get("WAYLAND_DISPLAY"),
-        "hyprland_sig": _STATE.get("hyprland_sig"),
-        "size": _STATE.get("size"),
-        "hidden_on_host": bool(_STATE.get("hidden")),
-        "headless_output": _STATE.get("headless_output"),
-        "workspace": _STATE.get("workspace"),
-        "host_monitor": _STATE.get("host_monitor"),
-        "started_at": _STATE.get("started_at"),
-        "host_runtime_dir": ((_STATE.get("host_env") or {}).get("XDG_RUNTIME_DIR")
-                             if active else os.environ.get("XDG_RUNTIME_DIR")) or f"/run/user/{_uid()}",
+        "hyprland_sig": st.get("hyprland_sig"),
+        "size": st.get("size"),
+        "hidden_on_host": bool(st.get("hidden")),
+        "headless_output": st.get("headless_output"),
+        "workspace": st.get("workspace"),
+        "host_monitor": st.get("host_monitor"),
+        "started_at": st.get("started_at"),
+        "host_runtime_dir": (host_env.get("XDG_RUNTIME_DIR")
+                             or os.environ.get("XDG_RUNTIME_DIR")) or f"/run/user/{_uid()}",
+        "sessions": sessions,
     }
     return out

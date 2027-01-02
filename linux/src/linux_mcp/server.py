@@ -51,7 +51,11 @@ mcp = FastMCP(
         "核验结果优先 read_ocr 或 screenshot。\n"
         "- batch 常用动作：click / click_text / invoke_text / set_text / move / type / paste / key / "
         "scroll / drag / hover / ensure_window / maximize_window / wait_text / sleep / state / "
-        "visual_click / visual_drag / capture_template / wait_template / click_template。"
+        "visual_click / visual_drag / capture_template / wait_template / click_template。\n"
+        "- batch 高级流程控制：if_text{text,then,else} / while_not_text{text,steps,max_iters,optional} "
+        "（嵌套≤2 层、每层≤30 步、循环≤20 轮）、expect{text|absent}、await_window{name}、"
+        "read{window,region,limit}、yield{reason}（暂停整批，返回 yielded=true）、switch（=ensure_window）；"
+        "全部受 Esc 急停与协作守卫保护。\n"
         "控件有 AT-SPI Action/EditableText 时可优先用 a11y_invoke / a11y_set_text（或 batch 的 "
         "invoke_text / set_text），比坐标点击更稳；clipboard_get / clipboard_set 读写系统剪贴板；"
         "launch_app 可按命令或 .desktop 启动应用并等待窗口。"
@@ -72,7 +76,9 @@ mcp = FastMCP(
         "宿主创建按进程唯一的离屏 headless 输出 LMCP-AI-<pid> 承载嵌套窗口并恢复原显示器与焦点；"
         "start 前遵守协作守卫（用户正在操作时不抢焦点），start 时清理已死会话遗留；"
         "之后所有工具自动在隔离桌面内工作，用户可继续使用自己的桌面不受影响；"
-        "任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
+        "同一进程可保留多个命名隔离会话：start(name='work') 启动并切换，switch/use(name=...) 切换，"
+        "stop(name=...) 停止单个、all=true 停止全部，status/list 查看 sessions；命名会话共享离屏输出、"
+        "各自独立 runtime/工作区/应用；任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
         "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
         "把范围裁到内置浏览器面板等子区域，更快也更准。\n"
         "- 返回体默认增量（batch 的 state 首调全量、后续只回变化），可用 state_mode='none' 进一步省 token。"
@@ -94,6 +100,9 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
     / hover {x,y|loc|name,duration_ms?} / ensure_window {match}
     / maximize_window {name|window} / wait_text {text,timeout?,interval?,window?,region?}
     / sleep {ms|duration} / state {}
+    / switch {name|window} / await_window {name,timeout?,interval?,focus?}
+    / expect {text?,absent?,timeout?,window?,region?,exact?} / read {window?,region?,limit?,source?,as?}
+    / yield {reason?,ms?} / if_text {text,then:[...],else:[...]} / while_not_text {text,steps:[...],max_iters?}
     / visual_click {target,window?,region?,verify?,refine?} / visual_drag {from_target,to_target,region?}
     / capture_template {name,region:[l,t,r,b]} / wait_template {name,region?,threshold?,timeout?}
     / click_template {name,region?,threshold?,timeout?,offset?,button?,count?,verify_effect?}。
@@ -282,7 +291,8 @@ def read_a11y(match: str | None = None, clickable: bool = False,
 def desktop_state(max_windows: int = 12) -> dict:
     """当前桌面状态：窗口清单（class/title/位置/焦点）、活动窗口与光标位置；
     同时检查 rootless Xwayland 的 X11 socket 链接并在缺失时自动补齐。
-    cooperative 含 enabled/isolated/active/yielding/takeover/idle_ms/threshold_ms/resume_ms/last_device。"""
+    cooperative 含 enabled/isolated/active/yielding/takeover/idle_ms/threshold_ms/resume_ms/last_device；
+    session 含 name/sessions（同进程多命名会话列表，各含 active/workspace/runtime_dir 等）。"""
     s = dstate.state(max_windows)
     s["cursor"] = dstate.cursor()
     s["x11_socket"] = x11socket.ensure_display_socket()
@@ -292,24 +302,32 @@ def desktop_state(max_windows: int = 12) -> dict:
 
 
 @mcp.tool(output_schema=None)
-def desktop_session(action: str = "status", width: int = 1280, height: int = 720) -> dict:
+def desktop_session(action: str = "status", width: int = 1280, height: int = 720,
+                    name: str | None = None, all: bool = False) -> dict:
     """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主离屏 headless 输出 LMCP-AI-<pid>）。
     action:
-    - start：启动隔离桌面并把后续所有工具切换到该会话（用户可继续使用自己的桌面）；
-      用户正在使用物理键鼠时返回 [USER_INTERRUPTED]，不抢焦点；自动清理已死会话残留；
-    - stop：结束隔离会话、清理其应用并恢复宿主桌面；
-    - status：查看当前模式/会话信息（session_id/headless_output/workspace 等）。
+    - start：启动隔离桌面并切换到该会话（name 可选，默认 default；同进程可保留多个
+      命名会话，共享离屏输出、各占独立工作区；用户正在使用物理键鼠时返回
+      [USER_INTERRUPTED]，不抢焦点；自动清理已死会话残留）；
+    - stop：停止指定 name 会话；省略 name 停止当前活动会话（宿主模式下清理全部存活会话）；
+      all=true 停止全部；
+    - switch / use：切换活动会话（name='host' 回到宿主桌面；会话保持存活）；
+    - list：查看全部会话与当前活动会话；status：查看当前模式/会话信息。
     隔离会话与宿主共享同一用户/AT-SPI 总线，但拥有独立 Wayland socket、Hyprland 焦点、
     剪贴板与输入 seat；每个进程使用唯一离屏输出与工作区，支持多进程并发；
     启动瞬间宿主窗口会短暂闪现约 0.3s 后移走并恢复原焦点。"""
     act = (action or "status").strip().lower()
     if act in ("start", "open", "on"):
-        return session.start(width=int(width), height=int(height))
+        return session.start(width=int(width), height=int(height), name=name)
     if act in ("stop", "close", "off"):
-        return session.stop()
-    if act in ("status", "state"):
+        return session.stop(name=name, all=bool(all))
+    if act in ("switch", "use", "select"):
+        return session.switch(name)
+    if act == "host":
+        return session.switch("host")
+    if act in ("status", "state", "list"):
         return session.status()
-    return {"ok": False, "error": f"未知 action: {action!r}（支持 start/stop/status）"}
+    return {"ok": False, "error": f"未知 action: {action!r}（支持 start/stop/switch/list/status/host）"}
 
 
 @mcp.tool(output_schema=None)

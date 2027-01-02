@@ -3,6 +3,40 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.6.0 · 2027-01-02（P2：同进程多命名隔离会话 + 高级 batch 控制流）
+
+按 P2 路线完成两项：同进程多隔离会话（命名/切换/独立停止）与上游 batch 高级流程控制（if_text/while_not_text/expect/await_window/read/yield/switch）。
+
+### 一、同进程多命名隔离会话
+
+1. **`session.py` 多会话架构**：`_SESSIONS` 保存同进程全部存活会话，`_STATE` 指向当前活动会话；`_HOST` 保存宿主原始 env/sig/monitor（第二会话启动/切换时不会被当前隔离 env 污染）；`_ACTIVE_NAME` 记录活动会话名。
+   - `start(name=None)`：省略 name 且已有活动会话时保持旧行为（返回当前 status）；指定 name 可启动新会话并切换；首个会话创建共享离屏 headless 输出 `LMCP-AI-<pid>`，后续会话复用同一输出、使用独立工作区（`1000 + pid%100000*8 + slot`）与独立 runtime `/tmp/lmcpai<uid>-<pid>-<slot>`。
+   - `switch(name)`：把共享离屏输出切到目标会话工作区并校验，恢复宿主焦点，然后切 `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE`；`name="host"` 回到宿主且保留所有隔离会话；`status()` 返回 `name` 与 `sessions` 列表（active/pid/session_id/workspace/runtime_dir/headless_output/size/started_at）。
+   - `stop(name=None, all=False)`：停止指定/当前活动会话；宿主模式下省略 name 清理全部存活会话；`all=true` 全部停止；仅当最后一个会话停止时移除共享离屏输出并清理 registry；会话停止后其它会话不受影响。`_atexit_stop` 停止全部会话。
+   - registry 升级为 `<pid>.json` 内 `sessions` 字典（兼容读取旧单会话格式）；跨进程 stale 清理按会话逐个杀 runtime、清理 runtime 目录并移除输出；runtime 目录扫描兼容新命名 `lmcpai<uid>-<pid>-<slot>`。
+   - `desktop_session` 工具新增 `name`/`all` 参数与 `switch`/`use`/`select`/`host`/`list` action；会话名校验 `[a-z0-9][a-z0-9_-]{0,23}`。
+2. **实测（同一 MCP 进程，隔离会话）**：`start default` 4.44s（冷）、`start work` 1.52s；两会话共享输出 `LMCP-AI-1607382`，workspace 60056/60057，runtime 槽 0/1；`switch default` 175ms、`switch host` 3.1ms、`switch work` 147ms；`stop default`（work 仍活动）1.07s，work 随后 `read_ocr` 293ms 仍命中 SESSION-BETA；`stop all` 487ms；宿主仅 `HDMI-A-1`、无残留。基准内多会话检查（start 2/switch/switch host/stop one/stop all/host clean）全部 PASS。
+
+### 二、高级 batch 控制流（`batch.py`）
+
+1. **`if_text`**：`{text, then:[...], else:[...], timeout?, exact?, min_score?, window?, region?}`，a11y 优先/OCR 兜底判断，命中执行 then 否则 else；分支动作以 `depth:1` 平铺追加到执行队列，嵌套深度上限 2、每层最多 30 步。
+2. **`while_not_text`**：`{text, steps:[...], max_iters?, check_first?, optional?, wait_between?, ...}`；每轮前检查（`check_first=false` 可先执行 body），body 执行后由 loop_back 标记复检；默认 max_iters=8、上限 20；达上限复检仍未见返回 `[WHILE_TIMEOUT]`，`optional=true` 则正常结束 `found=false`。全部步骤共享同一 bound 与结果队列，受 Esc 急停/协作守卫保护。
+3. **`expect`**：等待 `text` 出现且 `absent` 不出现（可只用其一），超时返回 `[EXPECT_TIMEOUT]`；**`await_window`**：只读轮询窗口出现，歧义 `[WINDOW_AMBIGUOUS]`、超时 `[WINDOW_TIMEOUT]`，`focus=true` 时顺便 `ensure_window` 并更新绑定；**`read`**：返回 `lines`/`text`/`source`（a11y 可用优先，否则 OCR，不抢焦点）；**`yield`**：主动暂停整批（`aborted=true, abort_reason="yield", yielded=true, yield_reason=...`，后续步骤不派发）；**`switch`**：归一为 `ensure_window` 别名。
+4. **误判修复**：首轮真机 `while_not_text(text="WHILE-OK")` 因 OCR 模糊匹配把已有 `IF-ELSE-OK` 中的 `LSE-OK` 当成命中（score 0.714），提前结束循环；控制类文字判断默认 `min_score` 提到 **0.8**（精确子串仍 0.95/1.0），复测 body 执行 1 轮后正确命中 `WHILE-OK` 并落盘文件。
+5. **实测（隔离 foot，MCP stdio）**：`expect` 存在 414.6ms / absent 305.9ms / 超时 586.8ms；`read` 418.5ms；`if_text` else 586.1ms / then 595.8ms（文件 IF-ELSE-OK / IF-THEN-OK 落盘）；`while_not_text` optional 2 轮 1104.8ms / body 生成目标后 1 轮命中 866.3ms（文件 WHILE-OK）；`await_window` 存在 141.1ms / 超时 387.4ms；`switch` 143.2ms；两层嵌套 919.6ms（NESTED-OK）；`yield` 411.4ms（只执行 yield 前步骤，后一步未执行）。
+
+### 三、验证
+
+- `selftest` **33/33 PASS**（新增「高级 batch 控制流（v1.6.0）」「同进程多会话接口（v1.6.0）」；selftest 仍为只读链路，不启动隔离会话）。
+- 完整 `bench_mcp.py` **48.7s，21 checks 全 PASS**（原 15 项 + 6 项多会话检查；两次完整运行 65.8s/48.7s 均全过）：最终一次终端 auto 短/长/特殊/中文 310.4/309.7/305.5/315.1ms；强制逐字 1274.5/3347.2/1593.5/1329.2ms；`ctrl+c` 后 312.5ms；显式 ctrl 145.4ms 被拒、恢复 336.0ms；shift_insert 296.8ms；多行 311.4ms；`key Return` 160.5ms；desktop_state 23.9ms；window_state 28.7ms；ensure_window 24.8ms；screenshot 47.0ms；clipboard_set/get 6.2/4.9ms；read_ocr dense foot 首次 2262.9ms（另一次 1383.2ms，随屏幕文字密度/负载波动）/ 同图缓存 71.3ms（cache_hit=true）/ auto 131.9ms（cache_hit=true）；区域 OCR 175.0ms / 14.0ms（cache_hit=true）；read_a11y zenity 300.5ms；click_text zenity OCR 488.8ms；a11y_set_text 30.9ms；a11y_invoke 28.4ms；隔离 start 0.89s / stop 1.12s；stop 后宿主仅 `HDMI-A-1`、无残留。
+- 同进程多会话基准：start ms-a/ms-b 两会话共享输出 `LMCP-AI-1663147`，workspace 506176/506177，runtime 槽 0/1；switch ms-a、switch host（保留 2 会话）、stop ms-a（剩 ms-b）、stop all、宿主 clean 全 PASS。
+
+### 四、边界
+
+- 多会话是「共享离屏输出 + 独立工作区 + 活动会话切换」：同一时刻所有工具作用于当前活动会话，不是单个 batch 并发操作两个会话；切换耗时约 150ms，切回宿主约 3ms。
+- 控制流嵌套深度上限 2、每层 30 步、while_not_text 最多 20 轮；`if_text`/`while_not_text` 的 OCR 判断建议绑定 `window`/`region` 并按需传 `min_score`/`exact`。
+- `read`/`expect`/`await_window` 本身只读不抢焦点；`await_window(focus=true)` 与 `switch`/`ensure_window` 受协作守卫保护。
+
 ## linux-v1.5.8 · 2027-01-02（P1：协作接管 latch / 长输入分块可中断 + OCR 预热 / 终端快路径 / 缓存）
 
 按 v1.5.7 复盘后的 P1 路线：先优化协作模式接管体验，再优化 OCR 首次冷启动与终端读屏路径。

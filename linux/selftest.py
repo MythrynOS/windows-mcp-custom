@@ -605,6 +605,98 @@ def _ocr_cache_meta_v158():
 
 check("OCR 缓存元数据与预热", _ocr_cache_meta_v158)
 
+
+def _batch_control_v160():
+    sw = batch._normalize({"op": "switch", "name": "foot"})
+    assert sw["op"] == "ensure_window" and sw["match"] == "foot", sw
+    n = batch._normalize({"op": "if_text", "target": "READY",
+                          "then": [{"op": "sleep", "ms": 1}]})
+    assert n["op"] == "if_text" and n["text"] == "READY", n
+    nested = batch._nested_actions('[{"op":"sleep","ms":1}]', "then")
+    assert nested[0]["op"] == "sleep", nested
+    try:
+        batch._nested_actions([{"op": "sleep"}] * 31, "then")
+        raise AssertionError("超过 30 步应报错")
+    except ValueError as exc:
+        assert "最多 30 步" in str(exc), exc
+    orig_find = batch._find_text_once
+    orig_ocr_lines = ocr.ocr_lines
+    orig_resolve = dstate.resolve_window
+    try:
+        hit = ("ocr", {"text": "READY", "matched": "READY", "x": 1, "y": 1, "score": 0.95})
+        batch._find_text_once = lambda *a, **k: hit
+        r = batch.run([{"op": "if_text", "text": "READY",
+                        "then": [{"op": "sleep", "ms": 1}],
+                        "else": [{"op": "sleep", "ms": 1}]}], state_mode="none")
+        assert r.get("ok") and r["steps"][0]["branch"] == "then" and len(r["steps"]) == 2, r
+        batch._find_text_once = lambda *a, **k: None
+        r = batch.run([{"op": "if_text", "text": "MISSING",
+                        "then": [{"op": "sleep", "ms": 1}],
+                        "else": [{"op": "sleep", "ms": 1}]}], state_mode="none")
+        assert r.get("ok") and r["steps"][0]["branch"] == "else" and len(r["steps"]) == 2, r
+        seq = [None, hit]
+
+        def fake_find(*_a, **_k):
+            return seq.pop(0) if seq else hit
+
+        batch._find_text_once = fake_find
+        r = batch.run([{"op": "while_not_text", "text": "READY", "max_iters": 3,
+                        "wait_between": 0, "steps": [{"op": "sleep", "ms": 1}]}],
+                      state_mode="none")
+        st0 = r["steps"][0]
+        assert r.get("ok") and st0["iterations"] == 1 and st0["found"] is True and st0["done"] is True, r
+        batch._find_text_once = lambda *a, **k: None
+        r = batch.run([{"op": "expect", "text": "NOPE", "timeout": 0.05}], state_mode="none")
+        assert not r.get("ok") and "[EXPECT_TIMEOUT]" in str(r["steps"][0].get("error")), r
+        r = batch.run([{"op": "sleep", "ms": 1}, {"op": "yield", "reason": "checkpoint"},
+                       {"op": "sleep", "ms": 1}], state_mode="none")
+        assert (r.get("ok") is False and r.get("yielded") is True
+                and r.get("abort_reason") == "yield"
+                and r.get("yield_reason") == "checkpoint" and len(r["steps"]) == 2), r
+        batch._find_text_once = lambda *a, **k: hit
+        r = batch.run([{"op": "if_text", "text": "x", "then": [
+            {"op": "if_text", "text": "x", "then": [
+                {"op": "if_text", "text": "x", "then": []}]}]}], state_mode="none")
+        assert not r.get("ok") and any("嵌套深度超过上限 2" in str(s.get("error", ""))
+                                       for s in r["steps"]), r
+        ocr.ocr_lines = lambda **k: [{"text": "READ-LINE", "left": 1, "top": 1, "w": 10, "h": 10}]
+        r = batch.run([{"op": "read", "source": "ocr", "limit": 5}], state_mode="none")
+        assert r.get("ok") and "READ-LINE" in r["steps"][0]["text"], r
+        dstate.resolve_window = lambda name: ({"address": "0x1", "class": "foot", "title": "T",
+                                               "pid": 1, "at": [0, 0], "size": [100, 100]}, None)
+        r = batch.run([{"op": "await_window", "name": "foot", "timeout": 0.1}], state_mode="none")
+        assert r.get("ok") and r["steps"][0]["window"]["class"] == "foot", r
+        return "if_text/while_not_text/expect/yield/read/await_window/switch 与嵌套深度上限通过"
+    finally:
+        batch._find_text_once = orig_find
+        ocr.ocr_lines = orig_ocr_lines
+        dstate.resolve_window = orig_resolve
+
+
+check("高级 batch 控制流（v1.6.0）", _batch_control_v160)
+
+
+def _multisession_v160():
+    assert session._norm_session_name("Work-2") == "work-2"
+    assert session._norm_session_name(None) == "default"
+    for bad in ("bad name", "-x", "a" * 25, "中文"):
+        try:
+            session._norm_session_name(bad)
+            raise AssertionError(f"非法会话名应报错: {bad!r}")
+        except ValueError:
+            pass
+    assert session._workspace_for(0) != session._workspace_for(1)
+    assert session._runtime_dir(0) != session._runtime_dir(1)
+    st = session.status()
+    assert "sessions" in st and isinstance(st["sessions"], list), st
+    assert session.switch("missing-session").get("ok") is False
+    assert session.stop(name="missing-session").get("ok") is False
+    assert session.status().get("active") is False
+    return "命名会话校验/独立 runtime+workspace/status.sessions/缺失会话报错通过"
+
+
+check("同进程多会话接口（v1.6.0）", _multisession_v160)
+
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{'PASS' if not failed else 'FAIL'}: {len(results) - len(failed)}/{len(results)}" + (f"  失败: {failed}" if failed else ""))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.5.8 隔离会话端到端基准与回归测试。
+"""Linux-MCP v1.6.0 隔离会话端到端基准与回归测试。
 
 在 `desktop_session(start)` 隔离 Hyprland 里启动 foot/zenity，真实走 MCP stdio
 验证终端输入（auto 粘贴 / 强制逐字 / 特殊字符 / 中文 / 长命令 / ctrl+c 恢复 /
@@ -141,7 +141,7 @@ async def main() -> int:
                 await call(session, "desktop_session", {"action": "stop"})
                 mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
                 out["host_monitors_after"] = mons
-                print("\n=== Linux-MCP v1.5.8 bench ===")
+                print("\n=== Linux-MCP v1.6.0 bench ===")
                 print(f"FAIL: desktop_session start failed; aborted before touching host: {str(st)[:300]}")
                 if args.json:
                     Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -292,6 +292,41 @@ async def main() -> int:
                 out["leftovers_after"] = leftovers
                 check("no isolated leftovers", leftovers == "", leftovers)
 
+            if not args.quick:
+                # 同进程多命名会话：共享离屏输出、独立 runtime/工作区，可切换/单独停止
+                try:
+                    ms, m1, err = await call(session, "desktop_session", {"action": "start", "name": "ms-a"})
+                    ms, m2, err = await call(session, "desktop_session", {"action": "start", "name": "ms-b"})
+                    msess = (m2 or {}).get("sessions") or [] if isinstance(m2, dict) else []
+                    out["multi_session"] = {"a": m1, "b": m2}
+                    check("multi-session start 2",
+                          bool(isinstance(m2, dict) and m2.get("ok") and m2.get("name") == "ms-b"
+                               and len(msess) == 2
+                               and len({s.get("workspace") for s in msess}) == 2
+                               and len({s.get("headless_output") for s in msess}) == 1),
+                          f"name={m2.get('name') if isinstance(m2, dict) else None} sessions={msess}"[:220])
+                    ms, msw, err = await call(session, "desktop_session", {"action": "switch", "name": "ms-a"})
+                    check("multi-session switch",
+                          bool(isinstance(msw, dict) and msw.get("ok") and msw.get("name") == "ms-a"
+                               and msw.get("active") is True), str(msw)[:160])
+                    ms, msh, err = await call(session, "desktop_session", {"action": "switch", "name": "host"})
+                    check("multi-session switch host keeps sessions",
+                          bool(isinstance(msh, dict) and msh.get("ok") and msh.get("mode") == "host"
+                               and len(msh.get("sessions") or []) == 2), str(msh)[:160])
+                    ms, msd, err = await call(session, "desktop_session", {"action": "stop", "name": "ms-a"})
+                    rem = [s.get("name") for s in (msd.get("sessions") or [])] if isinstance(msd, dict) else []
+                    check("multi-session stop one",
+                          bool(isinstance(msd, dict) and msd.get("ok") and rem == ["ms-b"]),
+                          f"remaining={rem} err={err}")
+                    ms, msa, err = await call(session, "desktop_session", {"action": "stop", "all": True})
+                    check("multi-session stop all",
+                          bool(isinstance(msa, dict) and msa.get("ok") and not msa.get("active")
+                               and not (msa.get("sessions") or [])), str(msa)[:160])
+                    mons2 = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
+                    check("multi-session host clean", mons2 == "['HDMI-A-1']", mons2)
+                finally:
+                    await call(session, "desktop_session", {"action": "stop", "all": True})
+
     shutil.rmtree(workdir, ignore_errors=True)
 
     # 校验所有输入用例
@@ -304,7 +339,7 @@ async def main() -> int:
         if not all(r.get("ok") and r.get("match") for r in rows):
             failures.append(f"input:{name}")
 
-    print("\n=== Linux-MCP v1.5.8 bench ===")
+    print("\n=== Linux-MCP v1.6.0 bench ===")
     for name, rows in out["runs"].items():
         if name == "paste_explicit_ctrl":
             print(f"{name:28s} ms={med(rows):7.1f} (expected rejected)")
