@@ -15,7 +15,8 @@ from .config import XDG_RUNTIME_DIR
 
 def hyprland_sig() -> str:
     """返回当前可用的 Hyprland 实例签名：环境变量有效则用，失效自动发现。"""
-    base = os.path.join(XDG_RUNTIME_DIR, "hypr")
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or XDG_RUNTIME_DIR
+    base = os.path.join(runtime, "hypr")
     env_sig = (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip()
     if env_sig:
         if os.path.exists(os.path.join(base, env_sig, ".socket.sock")):
@@ -252,13 +253,26 @@ def _intersects_any_monitor(x: int, y: int, w: int, h: int) -> bool:
     return False
 
 
+def _coop_yield() -> dict | None:
+    from . import user_activity
+    if user_activity.watcher.should_yield():
+        return {"ok": False,
+                "error": "[USER_INTERRUPTED] 检测到用户正在使用物理键鼠，暂不切换/抢占窗口焦点；"
+                         "等用户空闲后再继续，不要和用户抢焦点。"}
+    return None
+
+
 def ensure_window(match: str, bring_into_view: bool = True) -> dict:
     """把目标窗口切到前台（切工作区+聚焦），使 grim/OCR/视觉可见。
 
     对齐上游 ensure_window：视觉工具的「目标在别的工作区」盲区由这一步消除。
     v1.5.0 增强：窗口完全落在显示器外（Hyprland scrolling 布局实测会把窗口放到
     x=2739 之类的屏外坐标）时，自动浮动并移回焦点显示器内，避免「聚焦了但看不见」。
+    v1.5.6 协作模式：用户正在用键鼠时拒绝切窗/抢焦点。
     """
+    blocked = _coop_yield()
+    if blocked:
+        return blocked
     c, err = resolve_window(match)
     if not c:
         return {"ok": False, "error": err}
@@ -297,6 +311,9 @@ def ensure_window(match: str, bring_into_view: bool = True) -> dict:
     # dispatch 是异步的 → 短间隔轮询确认（实测竞态踩过；旧版固定 sleep 0.25-0.35s）。
     if not ok:
         for attempt in range(10):
+            blocked = _coop_yield()
+            if blocked:
+                return blocked
             _dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
             time.sleep(0.08 if attempt else 0.04)
             try:
@@ -336,8 +353,13 @@ def maximize_window(match: str) -> dict:
                 "at": c.get("at"), "size": c.get("size")}
     # 先聚焦确保窗口在当前工作区
     ens = ensure_window(match, bring_into_view=True)
-    if ens.get("ok") and ens.get("address"):
+    if not ens.get("ok"):
+        return ens
+    if ens.get("address"):
         addr = ens["address"]
+    blocked = _coop_yield()
+    if blocked:
+        return blocked
     _dispatch(f'hl.dsp.window.fullscreen({{ window = "address:{addr}", mode = 1 }})')
     time.sleep(0.3)
     c2 = _client_by_address(addr) or find_window(addr) or c

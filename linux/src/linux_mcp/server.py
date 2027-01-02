@@ -8,7 +8,7 @@ from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
 
 from . import batch as batch_mod
-from . import apps, clipboard, dstate, input, ocr, vision, x11socket
+from . import apps, clipboard, dstate, input, ocr, session, user_activity, vision, x11socket
 from . import window_state as winstate
 from . import a11y as a11y_mod
 from .screen import shoot
@@ -59,6 +59,13 @@ mcp = FastMCP(
         "key 动作用 {\"op\":\"key\",\"name\":\"ctrl+l\"}（兼容 \"key\" 字段）；"
         "点击可用 verify_effect=true 验证点击后区域有可见变化。\n"
         "- batch 执行期间物理 Esc 即急停：返回 aborted=true 后立即停止，禁止重试或切窗。\n"
+        "- 协作模式（默认开启，用户优先）：检测到用户物理键鼠活动时，会立即停止 AI 输入/切窗并返回 "
+        "[USER_INTERRUPTED]（aborted=true, abort_reason=user_interrupted）；此时立刻停手，"
+        "不要重试/重放/抢焦点，先让用户操作，等用户空闲后再继续。用户正在用电脑时不要 ensure_window。\n"
+        "- 隔离 AI 桌面（需要同时使用电脑时优先）：desktop_session(action='start') 会在当前 "
+        "Hyprland 内启动一个隐藏的嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket），"
+        "之后所有工具自动在隔离桌面内工作，用户可继续使用自己的桌面不受影响；"
+        "任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
         "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
         "把范围裁到内置浏览器面板等子区域，更快也更准。\n"
         "- 返回体默认增量（batch 的 state 首调全量、后续只回变化），可用 state_mode='none' 进一步省 token。"
@@ -84,7 +91,8 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
     / capture_template {name,region:[l,t,r,b]} / wait_template {name,region?,threshold?,timeout?}
     / click_template {name,region?,threshold?,timeout?,offset?,button?,count?,verify_effect?}。
     任意步可带 on_error:"skip"|"abort"、allow_dialog:true、pause_ms。
-    window=... 绑定目标窗口；state_mode: auto(首调全量后增量)/diff/full/none。"""
+    window=... 绑定目标窗口；state_mode: auto(首调全量后增量)/diff/full/none。
+    协作模式默认开启：用户键鼠有活动时返回 [USER_INTERRUPTED]，立即停手等用户空闲。"""
     return batch_mod.run(actions, screenshot_at_end=screenshot,
                          continue_on_error=continue_on_error, window=window,
                          state_mode=state_mode)
@@ -106,6 +114,14 @@ def _active_region() -> tuple[str | None, str | None, dict | None]:
     return aw.get("class") or aw.get("title"), region, aw
 
 
+def _coop_error() -> dict | None:
+    if user_activity.watcher.should_yield():
+        return {"ok": False,
+                "error": "[USER_INTERRUPTED] 检测到用户正在使用物理键鼠，已停止 AI 操作并让出控制权；"
+                         "不要重试/重放，等用户空闲后再继续。"}
+    return None
+
+
 @mcp.tool(output_schema=None)
 def click_text(text: str, min_score: float = 0.55, window: str | None = None,
                region: str | None = None, exact: bool = False,
@@ -116,6 +132,10 @@ def click_text(text: str, min_score: float = 0.55, window: str | None = None,
     exact=True 要求整行精确匹配；verify_effect=True 点击后做区域像素差分，
     无可见变化返回 [CLICK_NO_EFFECT]（不要盲目重放）。
     自动优先 AT-SPI 控件树；只有顶层 frame 时自动回退 OCR。"""
+    blocked = _coop_error()
+    if blocked:
+        return blocked
+
     def _click(x: int, y: int, hit: dict, source: str) -> dict:
         if verify_effect:
             from .batch import _click_effect_check
@@ -251,7 +271,28 @@ def desktop_state(max_windows: int = 12) -> dict:
     s = dstate.state(max_windows)
     s["cursor"] = dstate.cursor()
     s["x11_socket"] = x11socket.ensure_display_socket()
+    s["session"] = session.status()
+    s["cooperative"] = user_activity.watcher.status()
     return s
+
+
+@mcp.tool(output_schema=None)
+def desktop_session(action: str = "status", width: int = 1280, height: int = 720) -> dict:
+    """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主窗口隐藏到 special:lmcp-ai）。
+    action:
+    - start：启动隔离桌面并把后续所有工具切换到该会话（用户可继续使用自己的桌面）；
+    - stop：结束隔离会话、清理其应用并恢复宿主桌面；
+    - status：查看当前模式/会话信息。
+    隔离会话与宿主共享同一用户/AT-SPI 总线，但拥有独立 Wayland socket、Hyprland 焦点、
+    剪贴板与输入 seat；启动瞬间宿主窗口会短暂闪现约 0.3s 后隐藏并恢复宿主焦点。"""
+    act = (action or "status").strip().lower()
+    if act in ("start", "open", "on"):
+        return session.start(width=int(width), height=int(height))
+    if act in ("stop", "close", "off"):
+        return session.stop()
+    if act in ("status", "state"):
+        return session.status()
+    return {"ok": False, "error": f"未知 action: {action!r}（支持 start/stop/status）"}
 
 
 @mcp.tool(output_schema=None)
@@ -261,6 +302,9 @@ def a11y_invoke(text: str, match: str | None = None, action: str | None = None,
     """通过 AT-SPI Action 接口触发控件默认动作（press/click/activate/select 等）。
     适用 GTK/Qt/Electron-with-a11y（QQ、DSH 按钮实测有 press/click/activate）；
     action 省略时自动选最合适的动作（跳过 showContextMenu）。"""
+    blocked = _coop_error()
+    if blocked:
+        return blocked
     return a11y_mod.a11y_invoke(match, text, action=action, min_score=min_score,
                                  region=region, exact=exact)
 
@@ -271,6 +315,9 @@ def a11y_set_text(text: str, value: str, match: str | None = None,
                   exact: bool = False) -> dict:
     """通过 AT-SPI EditableText 接口直接设置文本控件内容（GTK/Qt 等支持的应用）。
     不支持 EditableText 的控件（如 Electron 输入框）会返回错误，可改用 click_text + type/paste。"""
+    blocked = _coop_error()
+    if blocked:
+        return blocked
     return a11y_mod.a11y_set_text(match, text, value, min_score=min_score,
                                    region=region, exact=exact)
 
@@ -280,6 +327,9 @@ def launch_app(command: str | list[str], wait_window: str | None = None,
                timeout: float = 5.0) -> dict:
     """启动应用/命令（不经 shell；字符串按 shlex 拆分；单个 .desktop 走 gtk-launch）。
     可选 wait_window=class/title 子串：轮询等待窗口出现（最多 30s），返回 pid/窗口信息。"""
+    blocked = _coop_error()
+    if blocked:
+        return blocked
     return apps.launch(command, wait_window=wait_window, timeout=timeout)
 
 
@@ -292,6 +342,9 @@ def clipboard_get(max_chars: int = 4000) -> dict:
 @mcp.tool(output_schema=None)
 def clipboard_set(text: str) -> dict:
     """写入系统剪贴板文本（wl-copy），并确认剪贴板已持有内容。"""
+    blocked = _coop_error()
+    if blocked:
+        return blocked
     return clipboard.set_text(text)
 
 
@@ -317,6 +370,9 @@ def visual_click(target: str, region: list[int] | None = None, do_click: bool = 
     refine 默认 True：全屏定位后裁 360x360 小图复核坐标（对齐上游 1.5.0 精确点击）。
     verify=True：额外双帧一致性校验（两帧独立定位相距 ≤25px 才点击，多一次远程调用）。
     window=窗口class/title子串：目标不在当前工作区时先切窗聚焦再找。"""
+    blocked = _coop_error()
+    if blocked:
+        return {**blocked, "found": False}
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -349,6 +405,9 @@ def visual_drag(from_target: str, to_target: str, region: list[int] | None = Non
                 window: str | None = None) -> dict:
     """快视觉小脑：单次截屏同时定位拖拽起点与终点并执行拖拽。
     window=窗口class/title子串：先切到该窗口所在工作区并聚焦。"""
+    blocked = _coop_error()
+    if blocked:
+        return {**blocked, "found": False}
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):

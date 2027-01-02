@@ -57,6 +57,12 @@ CLICK_SETTLE_MS = int(os.environ.get("LINUX_MCP_CLICK_SETTLE_MS", "60"))
 TEMPLATE_MAX = int(os.environ.get("LINUX_MCP_TEMPLATE_MAX", "8"))
 TEMPLATE_TTL = float(os.environ.get("LINUX_MCP_TEMPLATE_TTL", "600"))
 
+# 协作模式（v1.5.6）：用户优先。检测到物理键鼠活动时停止 AI 输入并让出控制权，
+# 不和用户抢光标/焦点/输入框。设置 LINUX_MCP_COOPERATIVE=0 可关闭。
+COOPERATIVE = os.environ.get("LINUX_MCP_COOPERATIVE", "1").strip().lower() not in (
+    "0", "false", "off", "no", "disabled")
+USER_IDLE_MS = int(os.environ.get("LINUX_MCP_USER_IDLE_MS", "350"))
+
 
 def ensure_cache() -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)

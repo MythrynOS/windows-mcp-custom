@@ -217,6 +217,15 @@ def _wtype(args: list[str], timeout: float = 8.0) -> None:
         raise RuntimeError(f"wtype {' '.join(args[:2])}… 失败: {err}")
 
 
+def _guard_user() -> None:
+    """协作模式：用户最近有物理键鼠操作时，AI 立即让出控制权。"""
+    from . import user_activity
+    if user_activity.watcher.should_yield():
+        raise user_activity.UserActive(
+            "[USER_INTERRUPTED] 检测到用户正在使用物理键鼠，已停止 AI 输入并让出控制权；"
+            "不要重试/重放，先让用户操作，等用户空闲后再继续。")
+
+
 def _move_abs_logical(x: int, y: int) -> None:
     w, h, min_x, min_y = _screen_extent()
     _vptr("abs", str(int(x - min_x)), str(int(y - min_y)), str(w), str(h))
@@ -234,11 +243,13 @@ def _cursor_logical() -> tuple[int, int] | None:
 
 
 def move(x: int, y: int) -> None:
+    _guard_user()
     _move_abs_logical(x, y)
 
 
 def move_trajectory(x: int, y: int, steps: int | None = None, gap_ms: int | None = None) -> None:
     """分步移动产生连续 mousemove 事件；瞬移+立即按下会被部分控件当合成点击丢弃。"""
+    _guard_user()
     steps = max(1, CLICK_TRAJECTORY_STEPS if steps is None else int(steps))
     gap_ms = CLICK_STEP_GAP_MS if gap_ms is None else int(gap_ms)
     start = _cursor_logical()
@@ -247,6 +258,7 @@ def move_trajectory(x: int, y: int, steps: int | None = None, gap_ms: int | None
         return
     sx0, sy0 = start
     for k in range(1, steps + 1):
+        _guard_user()
         mx = sx0 + round((x - sx0) * k / steps)
         my = sy0 + round((y - sy0) * k / steps)
         _move_abs_logical(mx, my)
@@ -255,6 +267,7 @@ def move_trajectory(x: int, y: int, steps: int | None = None, gap_ms: int | None
 
 
 def hover(x: int, y: int, duration_ms: int = 300) -> None:
+    _guard_user()
     move_trajectory(x, y)
     if duration_ms > 0:
         time.sleep(min(5000, duration_ms) / 1000.0)
@@ -264,6 +277,7 @@ def click(x: int, y: int, button: str = "left", count: int = 1,
           dwell_ms: int | None = None, hold_ms: int | None = None,
           trajectory: bool = True) -> None:
     """精确点击：轨迹移动 → 悬停 → 按下保持 → 松开 → 收尾停留。"""
+    _guard_user()
     if button not in _BUTTONS:
         raise ValueError(f"未知鼠标按键: {button!r}（可用: left/right/middle）")
     btn = _BUTTONS[button]
@@ -275,6 +289,7 @@ def click(x: int, y: int, button: str = "left", count: int = 1,
         move(x, y)
     if dwell:
         time.sleep(dwell / 1000.0)
+    _guard_user()
     for i in range(max(1, int(count))):
         _vptr("click", btn, str(hold))
         if i < max(1, int(count)) - 1:
@@ -286,12 +301,14 @@ def click(x: int, y: int, button: str = "left", count: int = 1,
 def drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left",
          duration_ms: int = 250, steps: int = 8) -> None:
     """真实拖拽：移动到起点 → 悬停 → 按下 → 分步移动 → 松开。"""
+    _guard_user()
     if button not in _BUTTONS:
         raise ValueError(f"未知鼠标按键: {button!r}（可用: left/right/middle）")
     btn = _BUTTONS[button]
     steps = max(2, int(steps))
     move_trajectory(from_x, from_y)
     time.sleep(max(0.04, CLICK_DWELL_MS / 1000.0))
+    _guard_user()
     _vptr(
         "drag",
         str(int(to_x - from_x)), str(int(to_y - from_y)),
@@ -303,6 +320,7 @@ def drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left",
 
 def scroll(dy: int, dx: int = 0) -> None:
     """滚轮：Wayland 虚拟指针 axis_discrete（dy>0 向下，dx>0 向右）。"""
+    _guard_user()
     dy, dx = int(dy), int(dx)
     if dy == 0 and dx == 0:
         return
@@ -317,6 +335,7 @@ PASTE_MODIFIERS = {
 
 def paste(text: str, modifier: str = "ctrl") -> None:
     """粘贴注入：系统剪贴板 wl-copy + Wayland 虚拟键盘 ctrl+v。"""
+    _guard_user()
     from . import clipboard
     from .x11socket import ensure_display_socket
     ensure_display_socket()
@@ -328,6 +347,7 @@ def paste(text: str, modifier: str = "ctrl") -> None:
     args = PASTE_MODIFIERS.get(modifier)
     if args is None:
         raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
+    _guard_user()
     _wtype(args)
 
 
@@ -426,6 +446,7 @@ def type_text(text: str, delay_ms: int = 12, method: str = "auto",
     / 'type' 强制 wtype type / 'paste' 强制剪贴板粘贴。"""
     if not text:
         return
+    _guard_user()
     if method == "paste" or (method in ("auto", "", None) and _active_prefers_paste()):
         paste(text, modifier)
         return
@@ -435,6 +456,7 @@ def type_text(text: str, delay_ms: int = 12, method: str = "auto",
 
 def key(name: str) -> None:
     """单个按键，如 'esc' / 'enter' / 'ctrl+s' / 'ctrl+shift+plus'（组合键按住-点击-松开）。"""
+    _guard_user()
     args = _wtype_args(name)
     if not args:
         return

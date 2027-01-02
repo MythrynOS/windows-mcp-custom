@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import time
 
-from . import dstate, estop, input, ocr, template
+from . import dstate, estop, input, ocr, template, user_activity
 from .config import STEP_DELAY_MS
 
 _BLIND_INPUT_OPS = frozenset({
@@ -26,6 +26,12 @@ _NO_GUARD_OPS = frozenset({
     "ensure_window", "maximize_window", "switch", "sleep", "wait", "state",
     "click_text", "invoke_text", "set_text", "wait_text", "visual_click", "visual_drag",
     "visual_check", "capture_template", "wait_template",
+})
+
+# 会改变界面/焦点/应用状态的步骤：协作模式下派发前检查用户是否正在用键鼠。
+_USER_GUARDED_OPS = _BLIND_INPUT_OPS | frozenset({
+    "click_text", "invoke_text", "set_text", "visual_click", "visual_drag",
+    "ensure_window", "maximize_window",
 })
 
 _LAST_SNAP: dict = {"snap": None}
@@ -373,6 +379,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
     results: list[dict] = []
     ok = True
     aborted_at = None
+    abort_reason = None
     bound: dict | None = None
     skip_pending = False
     current_i = 0
@@ -382,6 +389,12 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
 
     try:
         if window:
+            if user_activity.watcher.should_yield():
+                return {"ok": False,
+                        "error": "[USER_INTERRUPTED] 检测到用户正在使用物理键鼠，已暂停绑定/聚焦窗口；"
+                                 "不要和用户抢焦点，等用户空闲后再继续。",
+                        "steps": [], "aborted": True, "aborted_at": 0,
+                        "abort_reason": "user_interrupted", "estop_armed": estop_ok}
             ens = dstate.ensure_window(window)
             if not ens.get("ok"):
                 return {"ok": False, "error": f"绑定窗口失败: {ens.get('error')}",
@@ -410,6 +423,10 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
             try:
                 if not op:
                     raise ValueError("动作缺少 op 字段")
+                if op in _USER_GUARDED_OPS and user_activity.watcher.should_yield():
+                    raise user_activity.UserActive(
+                        "[USER_INTERRUPTED] 检测到用户正在使用物理键鼠，已停止本批后续步骤并让出控制权；"
+                        "不要重试/重放，先让用户操作，等用户空闲后再继续。")
                 # 显式 window 的盲输入步：先切窗聚焦并更新绑定
                 if op in _BLIND_INPUT_OPS and act.get("window"):
                     ens = dstate.ensure_window(act["window"])
@@ -681,12 +698,24 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                 results.append(step)
             except KeyboardInterrupt:
                 raise
+            except user_activity.UserActive as exc:
+                step["ok"] = False
+                step["error"] = str(exc)
+                results.append(step)
+                ok = False
+                aborted_at = i
+                abort_reason = "user_interrupted"
+                break
             except Exception as exc:  # noqa: BLE001 —— 逐步回传错误，不让单步炸掉整批
                 failed = True
                 step["ok"] = False
                 step["error"] = f"{type(exc).__name__}: {exc}"
                 ok = False
                 results.append(step)
+                if "[USER_INTERRUPTED]" in str(exc):
+                    aborted_at = i
+                    abort_reason = "user_interrupted"
+                    break
                 if act.get("on_error") == "skip":
                     step["skipped"] = True
                     skip_pending = True
@@ -699,6 +728,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                         _sleep_interruptible(pause_ms / 1000.0)
     except KeyboardInterrupt:
         aborted_at = current_i
+        abort_reason = "esc_estop"
         ok = False
     finally:
         estop.watcher.disarm()
@@ -707,7 +737,9 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
     if aborted_at is not None:
         out["aborted"] = True
         out["aborted_at"] = aborted_at
-        out["abort_reason"] = "esc_estop"
+        out["abort_reason"] = abort_reason or "esc_estop"
+        if abort_reason == "user_interrupted":
+            out["user_interrupted"] = True
     out["estop_armed"] = estop_ok
     st = _state_payload(state_mode)
     if st is not None:

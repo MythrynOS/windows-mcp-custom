@@ -3,6 +3,40 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.6 · 2027-01-02（协作模式：用户优先 + 隔离 AI 桌面：嵌套 Hyprland 离屏会话）
+
+按用户反馈「AI 一旦控制电脑，我就没法再控制电脑」定位并修复：Wayland 单 seat 下旧版虚拟指针/键盘与用户物理键鼠共享同一光标/焦点/输入框，AI 操作会和用户抢控制权。
+
+### 一、根因与设计
+
+1. **不是焦点守卫失效**：旧版只有 batch 绑定窗口后的焦点守卫和物理 Esc 急停；用户移动鼠标、点击、打字时没有抢占机制，AI 的下一步仍会继续移动光标/点击/输入，用户无法夺回控制。
+2. **单 seat 限制**：`zwlr_virtual_pointer` + `wtype` 注入的是当前 compositor 默认 seat，无法在同一桌面内变出第二个独立指针/焦点；因此采用两层方案：
+   - **协作模式（默认开启）**：检测到物理键鼠活动立即让出，绝不和用户抢；
+   - **隔离 AI 桌面**：给 AI 一个独立嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket/Hyprland IPC/剪贴板），放到宿主离屏 headless 输出上，用户桌面不受影响。
+
+### 二、实现
+
+1. **`user_activity.py`**：常驻只读监听物理 evdev 设备（不 grab、不消费；跳过 `ydotool`/`lmcp`/`uu-remote`/`wtype`/`virtual` 等合成/远程设备，跳过只有 abs 能力的键盘传感器节点与 WMI hotkeys）。按键/鼠标键/移动/滚轮/触摸均更新最近活动时间；`should_yield()` 在最近 350ms 内有活动时返回 True（`LINUX_MCP_COOPERATIVE=0` 可关，`LINUX_MCP_USER_IDLE_MS` 可调）。
+2. **全入口拦截**：`input.move/move_trajectory/hover/click/drag/scroll/paste/type_text/key`、`dstate.ensure_window/maximize_window`、`server.click_text/a11y_invoke/a11y_set_text/launch_app/clipboard_set/visual_click/visual_drag` 都在派发前检查；`batch` 对会改变界面/焦点的步骤（click/type/key/scroll/drag/click_text/invoke_text/set_text/visual_*/click_template/ensure_window/maximize_window）提前拦截，命中时中止整批并返回 `[USER_INTERRUPTED]`（`aborted=true, abort_reason="user_interrupted", user_interrupted=true`），不重试/不重放；只读步骤（read_ocr/read_a11y/wait_text/sleep/state）不受影响。
+3. **`session.py` + `desktop_session` 工具**：
+   - `start`：在宿主创建离屏 headless 输出 `LMCP-AI`；在短路径 runtime（`/tmp/lmcpai<uid>-<pid>`）启动嵌套 Hyprland（`--config` 最小 Lua 配置，禁用嵌套 Xwayland）；把嵌套窗口浮动并调整到目标尺寸、移到 `LMCP-AI` 的工作区 `99`，恢复宿主原显示器/原窗口焦点；把本进程 `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE` 切到嵌套实例，所有现有工具自动跟随。
+   - `stop`：杀掉嵌套 Hyprland 及以该 runtime 为 `XDG_RUNTIME_DIR` 的应用、移除 `LMCP-AI` 离屏输出、恢复宿主环境并清理 runtime。
+   - 隔离会话中 `user_activity` 自动停用（用户可在宿主桌面同时操作，互不干扰）；`desktop_state` 返回 `session` 与 `cooperative` 状态；进程正常退出时 atexit 自动 stop。
+   - `dstate.hyprland_sig()` 改为动态读取 `XDG_RUNTIME_DIR`（原为模块加载常量，切会话后会找错 hypr 目录）。
+
+### 三、验证
+
+- `selftest` **23/23 PASS**（新增「协作模式用户活动判定」「协作模式用户优先拦截」）。
+- 协作模式单测：模拟用户活动时 `batch` 立即返回 `aborted/user_interrupted` 且不调用 `input.click`；只读 sleep 不受影响；`ensure_window`/`maximize_window` 返回 `[USER_INTERRUPTED]` 不抢焦点；物理设备过滤只保留 Telink 键盘/鼠标事件节点。
+- 隔离会话真机验证：`desktop_session(start)` 后嵌套 monitors `1280x720`，`launch_app("foot --title=LMCP-ISOLATED-TEST")` 在嵌套 Hyprland 出现；`batch` 的 `type`+`Return`、`screen.shoot()`（grim 不再因隐藏而卡住）、`clipboard_set/get`、`input.socket_ok()`、`read_ocr(source="ocr")` 全部通过；`stop` 后宿主环境/活动窗口/显示器恢复（仅 `HDMI-A-1`），无残留 `lmcpai*` 进程、无 `LMCP-AI` 输出、无 foot 残留。
+- 宿主焦点：启动后宿主活动窗口保持原 Capy 窗口（隐藏嵌套窗口并恢复焦点），用户显示器无额外输出。
+
+### 四、边界
+
+- 隔离会话需要宿主也是 Hyprland；启动瞬间嵌套宿主窗口会闪现约 0.3s 后移走。
+- 同一用户建议同时只开一个隔离会话（固定离屏输出 `LMCP-AI` / 工作区 `99`）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
+- 协作模式是「用户一操作 AI 就让出」；若需要 AI 与用户同时操作互不打扰，用隔离会话。
+
 ## linux-v1.5.5 · 2027-01-02（多用户输入隔离根因修复：ydotool/uinput → 当前 Wayland 会话虚拟指针/虚拟键盘）
 
 按用户质询「为什么操控电脑能操到另一个账户的桌面系统上去、触发了什么 bug」取证并修复。

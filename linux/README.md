@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.5**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.6**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面）。
 
 ## 架构映射（Windows → Linux）
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 21 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds
+uv run python selftest.py   # 只读链路 23 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -83,7 +83,8 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `a11y_set_text` | 通过 AT-SPI EditableText 接口直接设置文本控件（GTK/Qt 等；不支持时返回错误） |
 | `clipboard_get` / `clipboard_set` | 读取/写入系统剪贴板文本（wl-paste / wl-copy，写入会确认已持有） |
 | `launch_app` | 按命令或 `.desktop` 启动应用，可选 `wait_window` 等窗口出现 |
-| `desktop_state` | 窗口清单 + 活动窗口 + 光标位置 + X11 socket 自愈状态（精简回传，控 token 体量） |
+| `desktop_state` | 窗口清单 + 活动窗口 + 光标位置 + X11 socket 自愈状态 + 协作/隔离会话状态（精简回传，控 token 体量） |
+| `desktop_session` | 管理隔离 AI 桌面会话：`start` 启动隐藏的嵌套 Hyprland 并把后续所有工具切过去，`stop` 结束并回到宿主，`status` 查看状态 |
 | `window_state` | 窗口状态增量化（首帧全量，后续 diff） |
 | `screenshot` | 截屏返回路径 |
 | `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine` 默认开启裁剪复核；a11y 命中语义防混 `[VISUAL_MISMATCH]`） |
@@ -189,6 +190,26 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
   在 Electron 输入框仍可能丢字符/串字符（可用 `type` 的 `method:"paste"` 等价）。
 - 滚轮 `dy>0` 向下、`dy<0` 向上；`batch` 里可传 `x,y` 先移过去再滚，避免滚到别的滚动容器。
 
+### 协作模式与隔离 AI 桌面（v1.5.6）
+
+**问题**：Wayland 单 seat 下，旧版通过当前 compositor 的 `zwlr_virtual_pointer` + `wtype` 注入输入，AI 的虚拟指针/键盘和用户的物理键鼠共享同一个光标与焦点。用户一开始使用电脑，AI 的下一步移动/点击/输入就会和用户抢鼠标、抢焦点、抢输入框，表现为「AI 一控制电脑，我就没法用电脑了」。
+
+**解决思路（两层）**：
+
+1. **协作模式（默认开启，用户优先）**：同一桌面内不追求「物理上不碰光标」，而是保证用户永远能随时接管。
+   - `user_activity.py` 常驻只读监听物理 evdev 键鼠（不 grab、不消费事件；跳过 `ydotool`/`lmcp`/`uu-remote`/`wtype` 等合成/远程设备；跳过只有 abs 的键盘传感器节点）。
+   - 用户有物理键鼠活动（按键、鼠标键、移动、滚轮、触摸）时，所有输入入口（`input.click/move/type/key/scroll/drag/paste`）、`ensure_window`/`maximize_window`、`click_text`/`a11y_invoke`/`a11y_set_text`/`visual_click`/`visual_drag`/`launch_app`/`clipboard_set` 都会立即让出；`batch` 直接中止并返回 `[USER_INTERRUPTED]`（`aborted=true, abort_reason="user_interrupted", user_interrupted=true`），不重试、不重放、不抢焦点。
+   - 只读步骤（`read_ocr`/`read_a11y`/`wait_text`/`sleep`/`state`）不受影响；用户正在操作时 `ensure_window` 不会切窗/抢焦点。
+   - 默认空闲阈值 350ms（`LINUX_MCP_USER_IDLE_MS`）；可设 `LINUX_MCP_COOPERATIVE=0` 关闭协作模式（自动化脚本在无人值守时也可关闭）。
+   - `desktop_state` 返回 `cooperative` 状态（`enabled`/`active`/`idle_ms`/`last_device`）。
+
+2. **隔离 AI 桌面（真正不影响用户界面）**：`desktop_session(action="start")` 在当前 Hyprland 内启动一个嵌套 Hyprland（Aquamarine Wayland backend，独立 seat/焦点/Wayland socket/Hyprland IPC/剪贴板）。
+   - 启动时宿主创建一个离屏 headless 输出 `LMCP-AI`，把嵌套窗口移到其工作区 `99`，并恢复用户原来的显示器与窗口焦点；嵌套窗口在离屏显示器上持续渲染，因此 `grim`/OCR/视觉截图不会卡住，用户物理显示器完全不受影响。
+   - 本进程环境切到嵌套会话（`XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE`），所有现有 MCP 工具（`batch`、`click_text`、`read_ocr`、`read_a11y`、`visual_*`、`clipboard_*`、`launch_app`、`screenshot`、`window_state`…）无需改动即可在隔离桌面内工作；`user_activity` 在隔离会话中自动停用，用户可在宿主桌面同时操作，互不干扰。
+   - `desktop_session(action="stop")` 杀掉嵌套 Hyprland 及其应用、移除 `LMCP-AI` 离屏输出、恢复宿主环境；`desktop_state` 返回 `session`（`mode: isolated/host`、`pid`、`runtime_dir`、`size`、`headless_output`）。
+   - 真机验证：隔离会话内 `launch_app("foot ...")` → 窗口出现在嵌套 Hyprland；`batch` 的 `type`/`key`、`screen.shoot`（`grim`）、`clipboard_set/get`、`input.socket_ok`、`read_ocr(source="ocr")` 全部通过；`stop` 后宿主环境/焦点/显示器恢复，无残留进程或 `LMCP-AI` 输出。
+   - 边界：需要宿主也是 Hyprland；嵌套 Hyprland 启动瞬间宿主窗口会闪现约 0.3s 后移走；同一用户同一时间建议只开一个隔离会话（固定离屏输出 `LMCP-AI` / 工作区 `99`）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
+
 ## 配置（环境变量，全部可选）
 
 | 变量 | 默认 | 说明 |
@@ -200,6 +221,8 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `LINUX_MCP_STEP_DELAY_MS` | `120` | Batch 步间节奏 |
 | `LINUX_MCP_CLICK_DWELL_MS` / `HOLD_MS` / `SETTLE_MS` | `40` / `60` / `60` | 精确点击各阶段时长 |
 | `LINUX_MCP_TEMPLATE_MAX` / `TEMPLATE_TTL` | `8` / `600` | 内存模板数量 / TTL（秒） |
+| `LINUX_MCP_COOPERATIVE` | `1` | 协作模式（用户优先）；`0` 关闭 |
+| `LINUX_MCP_USER_IDLE_MS` | `350` | 用户最近有物理键鼠活动多少毫秒内视为「正在使用」 |
 | `HYPRLAND_INSTANCE_SIGNATURE` | 自动探测 | 环境变量失效时自动发现当前存活实例 |
 
 ## 状态
@@ -212,9 +235,10 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.5.6**：协作模式（物理键鼠活动即让出，`[USER_INTERRUPTED]`，用户优先）+ 隔离 AI 桌面（`desktop_session` 嵌套 Hyprland 离屏输出，所有工具自动切换，宿主界面不受影响）；selftest **23/23 PASS**
 - [x] **1.5.5**：多用户输入隔离根因修复：ydotool/uinput 全局注入 → 当前 Wayland 会话内虚拟指针/虚拟键盘；停用 ydotoold，滚轮不再创建 uinput 设备；Qt 真机 + MCP stdio + selftest 21/21 验证
 - [x] **1.5.4**：定位并修复 QQ Ctrl+C 崩溃根因（XOpenDisplay(NULL) 因 /tmp/.X11-unix/X3 符号链接被清理返回 NULL → wrapper.node+0x667676f 崩在 0xe8）；qq-fixed 运行期看护 + systemd 用户服务 + MCP x11socket 自愈；新增 AT-SPI `a11y_invoke` / `a11y_set_text`（batch `invoke_text` / `set_text`）、`clipboard_get` / `clipboard_set`、`launch_app`；QQ Ctrl+C 真机验证通过，selftest 21/21 PASS
-- [ ] 真实识图模型闭环（等用户在 vision.toml 填入魔搭免费 token；见下方「快视觉小脑」）
+- [x] 真实识图模型闭环（`~/.config/linux-mcp/vision.toml` 已配置；2027-01-02 实测 `vision_status` 返回 `ok:true`，耗时 1.02s）
 
 ## 快视觉小脑（可选，零侵入）
 

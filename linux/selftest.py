@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
-from linux_mcp import a11y, batch, clipboard, dstate, estop, input as inp, ocr, template, x11socket  # noqa: E402
+from linux_mcp import a11y, batch, clipboard, dstate, estop, input as inp, ocr, template, user_activity, x11socket  # noqa: E402
 from linux_mcp.screen import shoot  # noqa: E402
 
 results = []
@@ -325,6 +325,47 @@ def _a11y_bounds_v154():
 
 
 check("a11y 目标窗口 bounds 判定", _a11y_bounds_v154)
+
+
+def _user_activity_filter_v156():
+    assert user_activity._is_ignored_name("ydotoold virtual device")
+    assert user_activity._is_ignored_name("lmcp-wheel")
+    assert user_activity._is_ignored_name("uu-remote-linux keyboard")
+    assert not user_activity._is_ignored_name("Telink Wireless Gaming Keyboard")
+    assert user_activity._is_user_event(0x01, 30, 1)
+    assert not user_activity._is_user_event(0x01, 30, 0)
+    assert user_activity._is_user_event(0x02, 0, 1)
+    assert not user_activity._is_user_event(0x04, 0, 1)
+    return "合成/远程设备过滤 + 物理键鼠活动判定正确"
+
+
+check("协作模式用户活动判定", _user_activity_filter_v156)
+
+
+def _cooperative_guard_v156():
+    orig_should = user_activity.watcher.should_yield
+    orig_click = inp.click
+    called = {"n": 0}
+
+    def fake_click(*_a, **_k):
+        called["n"] += 1
+
+    try:
+        user_activity.watcher.should_yield = lambda *a, **k: True
+        inp.click = fake_click
+        r = batch.run([{"op": "click", "x": 10, "y": 10}], state_mode="none")
+        assert r.get("aborted") and r.get("abort_reason") == "user_interrupted", r
+        assert r.get("user_interrupted") is True, r
+        assert called["n"] == 0, "用户活动时不应派发 input.click"
+        r2 = batch.run([{"op": "sleep", "ms": 20}], state_mode="none")
+        assert r2.get("ok"), r2
+        return "用户活动时 batch 立即中止且不派发点击；只读 sleep 不受影响"
+    finally:
+        user_activity.watcher.should_yield = orig_should
+        inp.click = orig_click
+
+
+check("协作模式用户优先拦截", _cooperative_guard_v156)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]
