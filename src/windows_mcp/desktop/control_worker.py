@@ -65,6 +65,13 @@ def _wait_seconds(owner: Any, health_done: float | None) -> float:
         return _FIRST_WAIT
     now = time.monotonic()
     due = health_done + _health_interval(owner)
+    esc_paused_at = getattr(owner, "esc_paused_at", None)
+    if getattr(owner, "esc_paused", False) and esc_paused_at is not None:
+        # Wake at the Esc auto-unlock deadline so the tick clears and
+        # notifies then, not up to a whole idle interval later.
+        unlock_at = esc_paused_at + getattr(owner, "esc_auto_unlock_seconds", 10.0)
+        if unlock_at > now:
+            due = min(due, unlock_at)
     if owner._state == "user" and not owner._pressed and not owner._mouse_down:
         # Leave "user" exactly when the idle countdown ends; held input defers it
         # until its release event (or stale-hold recovery) wakes the worker.

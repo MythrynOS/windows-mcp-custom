@@ -1009,6 +1009,49 @@ def test_esc_pause_blocks_retry_until_user_physical_input_and_idle():
     assert ctrl.after_cancel_input is False
 
 
+def test_esc_pause_auto_unlocks_after_ten_seconds():
+    """Esc 锁 10 秒后自动过期：未到期报倒计时，到期 status 直接解锁；
+    键鼠还按着或仍有调用在跑时不解锁。解锁不恢复旧任务。"""
+    import time
+
+    from windows_mcp.desktop.control import ControlCoordinator
+
+    ctrl = ControlCoordinator()
+    ctrl.enabled = True
+    ctrl.cooperative = True
+    ctrl._state = "ready"
+    ctrl._last_user = 0.0
+    ctrl._last_physical_event = 0.0
+    assert ctrl.esc_auto_unlock_seconds == 10.0
+
+    now = time.monotonic()
+    ctrl.esc_paused = True
+    ctrl.esc_paused_at = now - 9.0
+    ctrl.after_cancel_input = True
+    status = ctrl.status()
+    assert status["esc_paused"] is True
+    assert 0 < status["esc_unlock_in_seconds"] <= 1.0
+    assert "自动解锁" in status["instruction"]
+
+    # Held input keeps the lock past the deadline.
+    ctrl.esc_paused_at = now - 11.0
+    ctrl._pressed = {0x1B}
+    assert ctrl.status()["esc_paused"] is True
+    ctrl._pressed = set()
+
+    # A still-running call keeps the lock past the deadline.
+    ctrl._active_calls = 1
+    assert ctrl.status()["esc_paused"] is True
+    ctrl._active_calls = 0
+
+    status = ctrl.status()
+    assert "esc_paused" not in status
+    assert status["state"] == "ready"
+    assert ctrl.esc_paused is False
+    assert ctrl.esc_paused_at is None
+    assert ctrl.after_cancel_input is False
+
+
 def test_route_a_four_leak_fixes(monkeypatch):
     """覆盖路线 A 拔除的 4 处漏网拦截：双击EditControl走瞬时双击、多窗口优先锁定前台、无window直连前台Excel、步间0.12s。"""
     owner = SimpleNamespace(
