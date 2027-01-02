@@ -32,7 +32,7 @@ _NO_GUARD_OPS = frozenset({
 # 会改变界面/焦点/应用状态的步骤：协作模式下派发前检查用户是否正在用键鼠。
 _USER_GUARDED_OPS = _BLIND_INPUT_OPS | frozenset({
     "click_text", "invoke_text", "set_text", "visual_click", "visual_drag",
-    "ensure_window", "maximize_window",
+    "ensure_window", "maximize_window", "select_cell", "paste_grid",
 })
 
 _MAX_NESTED_STEPS = 30
@@ -175,6 +175,26 @@ def _normalize(act: dict) -> dict:
     elif op == "hover":
         if "loc" not in a and "x" in a and "y" in a:
             a["loc"] = [a["x"], a["y"]]
+    elif op == "select_cell":
+        if not a.get("cell"):
+            for k in ("range", "address", "target"):
+                if a.get(k):
+                    a["cell"] = a[k]
+                    break
+    elif op == "paste_grid":
+        if "rows" not in a and "data" in a:
+            a["rows"] = a["data"]
+        if not a.get("start"):
+            for k in ("cell", "address"):
+                if a.get(k):
+                    a["start"] = a[k]
+                    break
+    elif op == "read_cells":
+        if not a.get("cells") and not a.get("range"):
+            for k in ("addresses", "address"):
+                if a.get(k):
+                    a["cells"] = a[k]
+                    break
     elif op == "visual_click":
         if not a.get("target"):
             for k in ("text", "description", "query"):
@@ -600,6 +620,31 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                             region=act.get("region"), exact=act.get("exact", False))
                     if not res.get("ok"):
                         raise RuntimeError(res.get("error") or f"{op} 失败")
+                    step["result"] = res
+                elif op in ("select_cell", "paste_grid", "read_cells"):
+                    from . import calc as calc_mod
+                    eff_win = act.get("window") or _bound_match(bound)
+                    if op == "select_cell":
+                        res = calc_mod.select_cell(
+                            act.get("cell") or act.get("range") or act.get("address") or "",
+                            sheet=act.get("sheet"), window=eff_win)
+                    elif op == "paste_grid":
+                        res = calc_mod.paste_grid(
+                            act.get("start") or act.get("cell") or "",
+                            act.get("rows") or act.get("data") or [],
+                            sheet=act.get("sheet"),
+                            pad_rows=bool(act.get("pad_rows", False)),
+                            window=eff_win,
+                            verify=bool(act.get("verify", True)))
+                    else:
+                        res = calc_mod.read_cells(
+                            cells=act.get("cells"), range=act.get("range"),
+                            sheet=act.get("sheet"), window=eff_win)
+                    if not res.get("ok"):
+                        err = res.get("error") or f"{op} 失败"
+                        if res.get("user_interrupted"):
+                            raise user_activity.UserActive(err)
+                        raise RuntimeError(err)
                     step["result"] = res
                 elif op == "ensure_window":
                     ens = dstate.ensure_window(act["match"])

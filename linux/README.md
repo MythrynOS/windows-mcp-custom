@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.1**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.2**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak + LibreOffice Calc 表格动作 select_cell/paste_grid/read_cells）。
 
 ## 架构映射（Windows → Linux）
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 35 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热/OCR 语言快路径与多语言预热/高级 batch 控制流/同进程多会话接口/会话失败回切故障注入
+uv run python selftest.py   # 只读链路 36 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热/OCR 语言快路径与多语言预热/高级 batch 控制流/同进程多会话接口/会话失败回切故障注入/Calc 表格解析与 TSV 校验
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -73,7 +73,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 
 | 工具 | 用途 |
 | --- | --- |
-| `batch` | 批量动作 + 增量状态回传。动作：click/click_text/invoke_text/set_text/move/type/paste/key/scroll/drag/hover/ensure_window/switch/maximize_window/wait_text/sleep/state/await_window/expect/read/yield/if_text/while_not_text/visual_click/visual_drag/visual_check/capture_template/wait_template/click_template |
+| `batch` | 批量动作 + 增量状态回传。动作：click/click_text/invoke_text/set_text/move/type/paste/key/scroll/drag/hover/ensure_window/switch/maximize_window/wait_text/sleep/state/await_window/expect/read/yield/if_text/while_not_text/select_cell/paste_grid/read_cells/visual_click/visual_drag/visual_check/capture_template/wait_template/click_template |
 | `ensure_window` | 跨工作区按 class/title 聚焦目标窗口；完全在屏外的窗口自动浮动并移回可见区 |
 | `click_text` | a11y 优先 / OCR 兜底，按匹配字词并集中心点击（非整行中心）；支持 `window` + `region` + `exact` + `verify_effect` |
 | `wait_text` | 轮询等待文字出现（a11y 优先 / 只有 frame 时自动 OCR，支持 `window` + `region` + `exact`） |
@@ -89,6 +89,9 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `screenshot` | 截屏返回路径 |
 | `visual_click` / `visual_drag` / `visual_check` | 快视觉小脑：识图模型定位/拖拽/验收（`refine` 默认开启裁剪复核；a11y 命中语义防混 `[VISUAL_MISMATCH]`） |
 | `vision_status` | 快视觉配置与连通性 |
+| `select_cell` | 在 LibreOffice Calc 选中单元格/连续区域（Name Box；支持 `Sheet2.A1` / `'My Sheet'.A1`；阻塞对话框 `[CALC_DIALOG]`、无效引用 `[CALC_REF_INVALID]`） |
+| `paste_grid` | 把二维数组以 TSV 粘贴到 Calc 并读回校验（1000 行/256 列/10000 格；默认拒绝不等宽行，`pad_rows=true` 补齐；不一致 `[GRID_UNVERIFIED]` 不自动重贴） |
+| `read_cells` | 读取 Calc 单元格/区域显示值（`cells` 最多 64 个地址或 `range='A1:D4'`；返回与请求区域同形状 `rows`，地址列表附 `cells` 映射） |
 
 ### Batch 关键语义（v1.5.0）
 
@@ -273,6 +276,34 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - 本机可用：`/usr/bin/soffice`（LibreOffice 26.8.3.1）；系统 `python3`（3.14）可 `import uno`；但项目 `.venv` 是 Python 3.13，无法导入系统 3.14 的 pyuno 扩展；且当前没有带 `--accept` UNO socket 的 soffice 实例，新建隔离 profile 启动 Calc 还会弹首次启动向导（`--nofirststartwizard` 实测仍出现）。
 - 结论：本轮不硬塞 `select_cell`/`paste_grid`/`read_cells`；现有 Calc 路径继续走「a11y 大表跳过/熔断 + OCR/剪贴板」且已验证可用。后续若要补表格动作，建议独立设计（例如系统 python3 UNO 子进程桥 + 明确连接/启动协议，或先验证 Calc Name Box 的可靠键盘/点击路径），避免依赖脆弱坐标。
 
+### LibreOffice Calc 表格动作（v1.6.2）
+
+**1. 新增工具与 batch 动作**
+
+- `select_cell(cell, sheet?, window?)`：在 LibreOffice Calc 选中单元格/连续区域（`A1`、`A1:D4`），支持 `Sheet2.A1`、`'My Sheet'.A1`、`Sheet2!A1`；内部走 Name Box（`Ctrl+Shift+F5`）+ wtype 输入引用。
+- `read_cells(cells|range, sheet?, window?)`：读取显示值。`cells` 可为最多 64 个地址的列表或单个地址/区域字符串，`range='A1:D4'` 为区域别名（与 `cells` 二选一）；返回与请求区域同形状的 `rows` 二维数组（Calc 剪贴板省略尾部空行/列或全空时用 `""` 补齐），地址列表额外返回 `cells` 映射。
+- `paste_grid(start, rows, sheet?, pad_rows?, verify?, window?)`：把二维数组以 TSV 粘贴到 Calc（最多 1000 行/256 列/10000 格）；默认拒绝不等宽行，`pad_rows=true` 用空白补齐；自动处理 Text Import 对话框（默认 Tab/UTF-8）；`verify=true` 时读回显示值校验（≤500 格全量、>500 抽样 16 格），不一致返回 `[GRID_UNVERIFIED]` 且不自动重贴；公式只核对结果非空且非错误显示；保存并尽量恢复原文本剪贴板。
+- `batch` 支持同名动作（`select_cell` / `paste_grid` / `read_cells`），同样受 Esc 急停与协作守卫保护。
+
+**2. 启动竞态、焦点与校验加固**
+
+- **就绪握手**：Calc 主窗口出现时 UI 可能尚未就绪，且启动时 `Tip of the Day` 会延迟数秒弹出并抢焦点；直接发送 Name Box 键可能把引用文本打进单元格。首次操作某 Calc 窗口先做一次无害的 `Ctrl+H`（Find and Replace）探测并自动 Escape 关闭，同时自动关闭 `Tip of the Day`（按窗口地址等待其真正消失），再保持 0.5s 安静期；超时返回 `[CALC_NOT_READY]` 且不发送任何表格输入。其他阻塞对话框返回 `[CALC_DIALOG]`。
+- **粘贴校验不经 Name Box**：粘贴后活动单元格是左上角锚点，用 `Shift+Right/Down`（`input.key_repeat` 单次 wtype 调用）扩展选区再 `Ctrl+C` 读回，避免焦点竞态把引用文本写入单元格。
+- **虚拟输出识别**：会话选择宿主显示器时同时排除 `LMCP-AI-*` 与 `HEADLESS-*`（修复一次测试期间宿主出现外部 `HEADLESS-1` 时被误选为 `host_monitor` 的边界）；bench 以启动前显示器清单为基线校验恢复，selftest 模板匹配按截图实际尺寸裁剪区域以兼容多显示器。
+
+**3. 实测**
+
+- `selftest` **36/36 PASS**（新增「Calc 表格解析/TSV/校验（v1.6.2）」：地址/区域/工作表引用、rows 校验、TSV 往返、读回形状补齐、全量/抽样比较与公式容错）。
+- 定向 Calc（隔离会话 + 临时 profile + 标准库生成最小 xlsx）：`select_cell B3` 0.57s；`read_cells A1:C3` 0.42s（`Name/Qty/Formula`、`ITEM-001/20/40`、`ITEM-002/30/60`）；`paste_grid` 2×2 **1.04–1.11s**（`verified=true`，`checked=4`，原剪贴板恢复）；公式粘贴 `formula_cells=1`；带空格 sheet `My Sheet` 1×1 粘贴 **1.06s**；`pad_rows=true`、不等宽 2–4ms 报错、batch select+read+paste 2.4s 通过；无效 sheet 返回 `[CALC_REF_INVALID]`；空区域 `D1:F3` 返回 3×3 空串、`A1:C5` 补齐到 5 行。
+- `bench_mcp.py --quick` **39.8s / 22 checks PASS**（新增 6 项 Calc 检查）；完整 `bench_mcp.py` **56.6s / 29 checks PASS**（宿主高负载下：`calc_read_cells` 1.72s 首次、`calc_paste_grid` 1.14s、`calc_read_pasted` 0.44s、带空格 sheet 粘贴 1.06s/读取 0.44s、`calc_batch` 0.96s；宿主显示器基线/恢复均为 `['HDMI-A-1']`）。
+- `soak_mcp.py --iterations 60 --session-churn 4` **33.9s / 20 checks PASS**（多会话 churn 4 轮全过、宿主干净、线程 4→4）。
+
+**4. 边界**
+
+- 仅支持 LibreOffice Calc 主窗口、单区域（不支持逗号多区域）；操作会改变活动工作表/选区并尽量恢复原文本剪贴板（非文本剪贴板无法恢复）；读回为显示值，不校验公式原文；无效引用可能留下无标题错误框，需用户关闭后重试。
+- 首次操作某 Calc 窗口含一次性就绪握手（高负载下实测约 1.6–4.7s；此前未握手时曾出现启动竞态把引用写进单元格），后续读取约 0.33–0.5s、粘贴约 1.0–1.2s；大表（>500 格）只抽样校验 16 格，1000 行/10000 格边界与含引号/换行单元格未做真机大样本验证。
+- 首次启动向导/宏安全等阻塞对话框不会自动处理，返回 `[CALC_DIALOG]`。
+
 ### 同进程多命名会话与高级 batch 控制流（v1.6.0）
 
 **1. 同进程多命名隔离会话**
@@ -330,6 +361,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.6.2**：LibreOffice Calc 表格动作 `select_cell` / `paste_grid` / `read_cells`（Name Box + TSV + Text Import 自动接受；读回显示值校验 ≤500 全量/>500 抽样 16，不一致 `[GRID_UNVERIFIED]` 不自动重贴；batch 同名动作；首次操作 Ctrl+H 就绪握手 + 自动关闭 Tip of the Day + Shift+方向键扩选校验；空区域补齐/带空格 sheet/公式/剪贴板恢复/无效引用边界）；虚拟输出 `HEADLESS-*` 过滤与 bench 基线显示器校验；`selftest` **36/36 PASS**、quick **22 checks PASS**、完整 `bench_mcp.py` **29 checks PASS**、`soak_mcp.py` 60 轮+4 churn **PASS**
 - [x] **1.6.1**：OCR 语言快路径（`read_ocr(lang="eng")` 密集终端 1155→408ms，约 2.8×；默认+`eng` 后台预热；非法/缺失语言明确报错）；多会话聚焦原子化（`hyprctl eval` 单次校验后派发 + 重试 + `focus_debug`，修复 soak 暴露的偶发 focus 校验失败）；`ensure_window` 高负载加固（2.5s 截止/30 次重试/异常捕获/活动窗口诊断）；新增 `bench/soak_mcp.py`（60 轮 + 4 churn PASS，宿主干净/线程稳定）；Calc UNO 评估完成（暂不落地表格动作）；`selftest` **35/35 PASS**、完整 `bench_mcp.py` **22 checks PASS**
 - [x] **1.6.0**：同进程多命名隔离会话（start/switch/stop name/all，共享离屏输出 + 独立 runtime/工作区/应用，status.sessions）；高级 batch 控制流（if_text/while_not_text/expect/await_window/read/yield/switch，嵌套≤2、循环≤20、受 Esc/协作守卫保护）；`selftest` **33/33 PASS**
 - [x] **1.5.8**：协作接管 latch（用户活动后需连续安静 1200ms 才恢复，`LINUX_MCP_USER_RESUME_MS`）+ 长文本逐字输入分块可中断（`batch` 返回 `user_interrupted`）；OCR 启动预热 + 30s 同图缓存 + 终端/自绘界面跳过 a11y 探测 + `cache_hit`；`selftest` **31/31 PASS**、完整 `bench_mcp.py` **15 checks PASS**

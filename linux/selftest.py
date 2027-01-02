@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
-from linux_mcp import a11y, batch, clipboard, dstate, estop, input as inp, ocr, session, template, user_activity, x11socket  # noqa: E402
+from linux_mcp import a11y, batch, calc, clipboard, dstate, estop, input as inp, ocr, session, template, user_activity, x11socket  # noqa: E402
 from linux_mcp.screen import shoot  # noqa: E402
 
 results = []
@@ -78,15 +78,18 @@ check("文字定位回查（OCR→定位闭环）", _find)
 
 def _template_roundtrip():
     # 动态选一块当前屏幕上有文字纹理的区域（固定坐标在深色空白页上会退化为纯色）
+    from PIL import Image
+    W, H = Image.open(shot).size
     lines = ocr.ocr_lines(shot)
-    region = [300, 300, 480, 380]
+    region = [min(300, W - 180), min(300, H - 80), min(480, W - 1), min(380, H - 1)]
     for ln in sorted(lines, key=lambda d: -len(d["text"])):
         l, t = int(ln["left"]), int(ln["top"])
         w, h = int(ln["w"]), int(ln["h"])
         if 60 <= w <= 460 and 10 <= h <= 80:
             region = [max(0, l - 12), max(0, t - 8),
-                      min(1920, l + w + 12), min(1080, t + h + 8)]
-            break
+                      min(W, l + w + 12), min(H, t + h + 8)]
+            if region[2] > region[0] and region[3] > region[1]:
+                break
     info = template.capture("selftest", region)
     m = template.wait_match({"name": "selftest", "region": region,
                              "threshold": 0.9, "timeout": 2})
@@ -242,6 +245,9 @@ def _session_guard_v157():
         assert r.get("ok") is False and r.get("user_interrupted") is True, r
         assert r.get("abort_reason") == "user_interrupted", r
         assert session.is_active() is False
+        assert session._is_virtual_output("LMCP-AI-123")
+        assert session._is_virtual_output("HEADLESS-1")
+        assert not session._is_virtual_output("HDMI-A-1")
         assert "unix:path=" in session.host_dbus_address()
         assert session._pid_alive(os.getpid())
         assert not session._pid_alive(99999999)
@@ -796,6 +802,58 @@ def _session_failover_v161():
 
 
 check("会话失败回切故障注入（v1.6.1）", _session_failover_v161)
+
+
+def _calc_grid_parsing_v162():
+    assert calc.normalize_cell("a1")["full"] == "A1"
+    assert calc.normalize_cell("$B$3")["cell"] == "B3"
+    assert calc.normalize_ref("A1:D4")["range"] == "A1:D4"
+    assert calc.normalize_ref("D4:A1")["range"] == "A1:D4"
+    assert calc.normalize_ref("'My Sheet'.A1:B2")["full"] == "'My Sheet'.A1:B2"
+    assert calc.normalize_ref("Sheet2!A1")["full"] == "Sheet2.A1"
+    assert calc.normalize_ref("A1", sheet="My Sheet")["full"] == "'My Sheet'.A1"
+    for bad in ("", "A0", "1A", "A1:B2,C3:D4", "A1:B2:C3", "Sheet1."):
+        try:
+            calc.normalize_ref(bad)
+            raise AssertionError(f"非法引用应报错: {bad!r}")
+        except ValueError:
+            pass
+    grid, nr, nc = calc._validate_rows([["A", "B"], ["1", 2]], pad_rows=False)
+    assert nr == 2 and nc == 2 and grid[1][1] == "2", (grid, nr, nc)
+    try:
+        calc._validate_rows([["A"], ["1", "2"]])
+        raise AssertionError("不等宽行应报错")
+    except ValueError:
+        pass
+    grid, nr, nc = calc._validate_rows([["A"], ["1", "2"]], pad_rows=True)
+    assert grid[0] == ["A", ""] and nr == 2 and nc == 2, grid
+    try:
+        calc._validate_rows([["a\tb"]])
+        raise AssertionError("含制表符单元格应报错")
+    except ValueError:
+        pass
+    try:
+        calc._validate_rows([["x"]] * 1001)
+        raise AssertionError("超过 1000 行应报错")
+    except ValueError:
+        pass
+    rows = [["Name", "Qty"], ["ITEM-001", "20"], ["=1+2", "Hello"]]
+    parsed = calc._parse_tsv(calc._build_tsv(rows) + "\n")
+    assert parsed == rows, (parsed, rows)
+    cmp_ok = calc.compare_grid(rows, [["Name", "Qty"], ["ITEM-001", "20"], ["3", "Hello"]])
+    assert cmp_ok["ok"] and cmp_ok["mode"] == "display" and cmp_ok["formula_cells"] == 1, cmp_ok
+    bad = calc.compare_grid(rows, [["Name", "Qty"], ["ITEM-002", "20"], ["#VALUE!", "Hello"]])
+    assert not bad["ok"] and len(bad["mismatches"]) == 2, bad
+    big = [[str(i), str(i + 1)] for i in range(300)]
+    cmp_big = calc.compare_grid(big, [r[:] for r in big])
+    assert cmp_big["ok"] and cmp_big["mode"] == "sample" and cmp_big["checked"] == 16, cmp_big
+    assert calc._fit_grid([["Name"]], 3, 2) == [["Name", ""], ["", ""], ["", ""]]
+    assert calc._fit_grid([[""]], 2, 2) == [["", ""], ["", ""]]
+    assert calc._fit_grid([["A", "B", "C"]], 1, 2) == [["A", "B"]]
+    return "地址/区域/工作表引用、rows 校验、TSV 往返、读回形状补齐、全量/抽样比较与公式容错通过"
+
+
+check("Calc 表格解析/TSV/校验（v1.6.2）", _calc_grid_parsing_v162)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]

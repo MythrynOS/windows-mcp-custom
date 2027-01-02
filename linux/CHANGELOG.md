@@ -3,6 +3,32 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.57.2 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.6.2 · 2027-01-02（LibreOffice Calc 表格动作 select_cell / paste_grid / read_cells）
+
+按 v1.6.1 复盘继续推进：落地 LibreOffice Calc 表格动作（`calc.py` + MCP 工具 + batch 动作），并解决启动竞态/焦点/Tip of the Day 与粘贴校验可靠性问题。
+
+### 一、Calc 表格动作（`src/linux_mcp/calc.py` / `server.py` / `batch.py`）
+
+1. **`select_cell(cell, sheet?, window?)`**：通过 Calc Name Box（`Ctrl+Shift+F5`）+ wtype 输入归一化引用（`A1` / `A1:D4` / `Sheet2.A1` / `'My Sheet'.A1` / `Sheet2!A1`），支持单区域定位；无效引用返回 `[CALC_REF_INVALID]`，阻塞对话框返回 `[CALC_DIALOG]`。
+2. **`read_cells(cells|range, sheet?, window?)`**：`cells` 支持最多 64 个地址列表或地址/区域字符串，`range='A1:D4'` 为区域别名；选中后 `Ctrl+C` 读取显示值 TSV 并解析；返回与请求区域同形状 `rows` 二维数组（`_fit_grid` 对尾部空行/列/全空补齐为 `""`），地址列表额外返回 `cells` 映射；保存并尽量恢复原文本剪贴板。
+3. **`paste_grid(start, rows, sheet?, pad_rows?, verify?, window?)`**：校验二维数组（1–1000 行、1–256 列、≤10000 格；默认拒绝不等宽，`pad_rows=true` 空白补齐；单元格仅 str/int/float/bool/None，拒绝制表符/换行/NUL），生成 TSV 写入剪贴板后 `Ctrl+V` 粘贴；多行粘贴自动处理 `Text Import` 对话框（Return 接受默认 Tab/UTF-8）；粘贴后读回显示值校验（≤500 格全量，>500 抽样 16 格；公式仅核对结果非空且非错误），不一致返回 `[GRID_UNVERIFIED]` 且不自动重贴。
+4. **batch 支持**：`batch` 新增同名动作及归一化别名（`range`/`address`/`target`、`data`、`addresses` 等），纳入 `_USER_GUARDED_OPS` 受协作守卫/Esc 急停保护；`server.py` instructions 与工具 docstring 同步。
+
+### 二、竞态与焦点加固（`calc.py` / `input.py` / `session.py` / `selftest.py` / `bench_mcp.py`）
+
+1. **启动就绪握手**：真机高负载测试发现 Calc 主窗口出现时 UI 可能尚未就绪，且 `Tip of the Day` 会延迟数秒弹出并抢焦点，直接发 Name Box 键可能把引用文本写进单元格（曾把 `A1` 从 `Name` 改成 `A1:C5`）。现在首次操作某 Calc 窗口先发送无害 `Ctrl+H`（Find and Replace）探测，检测到对话框后 Escape 关闭并保持 0.5s 安静期，同时按窗口地址等待 `Tip of the Day` 真正消失；探测至少间隔 1.2s 避免排队重复对话框；超时返回 `[CALC_NOT_READY]` 不发送表格输入；其他阻塞对话框返回 `[CALC_DIALOG]`。首次握手结果按窗口地址缓存，后续操作不再重复。
+2. **粘贴校验改用键盘扩选**：粘贴后活动单元格为左上角锚点，验证不再经 Name Box 重新选区（曾出现焦点竞态把 `Sheet1.K1:L1` 写入 K1）；新增 `input.key_repeat(name, count)`（单次 wtype 调用重复按键），用 `Shift+Right`/`Shift+Down` 扩展出 `nrows × ncols` 选区后 `Ctrl+C` 读回。
+3. **虚拟输出过滤**：测试期间宿主出现外部 `HEADLESS-1` 输出（FreeRDP 全屏窗口在其工作区 1021；来源未完全定位），旧 `session._start_impl` 只排除 `LMCP-AI-*`，会误把 `HEADLESS-1` 当宿主显示器 `host_monitor`。现新增 `_is_virtual_output()` 同时排除 `HEADLESS-*`；已手动将 FreeRDP 窗口移回工作区 4/HDMI-A-1 并移除该输出。bench 改为以启动前显示器清单为基线，selftest 模板匹配按截图实际尺寸裁剪区域以兼容多显示器。
+4. **边界**：仅支持 Calc 主窗口、单区域；操作会改变活动表/选区；非文本剪贴板无法恢复；读回显示值不校验公式原文；无效引用可能留下无标题错误框；首次向导等阻塞对话框不自动关闭。大表（>500 格抽样 16 格）、1000 行/10000 格与含引号/换行单元格未做真机大样本验证。
+
+### 三、验证
+
+- `selftest` **36/36 PASS**（新增「Calc 表格解析/TSV/校验（v1.6.2）」；`_session_guard_v157` 增加虚拟输出过滤断言；模板匹配按截图尺寸裁剪）。
+- 定向 Calc（隔离会话 + 临时 profile + 标准库生成 xlsx）：`select_cell B3` 0.57s；`read_cells A1:C3` 0.42s；`read_cells` 列表 0.36s；`paste_grid` 2×2 **1.04–1.11s**（`verified=true, checked=4`，原剪贴板 `CLIP-OLD` 恢复）；公式粘贴 `formula_cells=1`；`My Sheet` 1×1 粘贴 **1.06s**；`pad_rows=true` 通过；不等宽 2–4ms 报错；batch select+read+paste 2.4s 通过；无效 sheet 返回 `[CALC_REF_INVALID]`；空区域 `D1:F3` 返回 3×3 空串、`A1:C5` 补齐 5 行；启动探测失败场景修复后多次立即读取返回正确数据、`A1` 不再被污染（首次操作含握手 1.6–4.7s，高负载下偶发 ~10s）。
+- `bench_mcp.py --quick` **39.8s / 22 checks PASS**（新增 6 项 Calc 检查：launch LibreOffice Calc、read_cells、paste_grid verified、read back、带空格 sheet 粘贴/读取、batch select+read）；完整 `bench_mcp.py` **56.6s / 29 checks PASS**（宿主高负载：`calc_read_cells` 1715.9ms 首次、`calc_paste_grid` 1142.2ms、`calc_read_pasted` 438.4ms、`calc_paste_spaced_sheet` 1057.7ms、`calc_read_spaced_sheet` 441.9ms、`calc_batch` 964.4ms；宿主显示器基线/恢复 `['HDMI-A-1']`）。
+- `soak_mcp.py --iterations 60 --session-churn 4` **33.9s / 20 checks PASS**（churn 4 轮全过、foot 存活、宿主仅 `HDMI-A-1`、无临时目录/进程残留、线程 4→4）。
+- 版本同步部署为 `1.6.2`；旧 MCP 进程重启后验证新版本。
+
 ## linux-v1.6.1 · 2027-01-02（OCR 语言快路径/多语言预热 + 会话聚焦原子化 + soak 稳定性）
 
 按上一轮复盘的可优化点推进：OCR 语言快路径与多语言预热、多会话失败回切故障注入与 soak 稳定性；同时评估 Calc/Excel UNO 通道（本轮暂不落地表格动作）。

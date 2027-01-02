@@ -135,6 +135,12 @@ def _runtime_dir(slot: int) -> str:
     return f"/tmp/lmcpai{_uid()}-{os.getpid()}-{int(slot)}"
 
 
+def _is_virtual_output(name: str) -> bool:
+    """判断输出是否为虚拟/离屏输出（本工具的 LMCP-AI-* 或其它 HEADLESS-*）。"""
+    n = (name or "").strip().upper()
+    return n.startswith(_HEADLESS_PREFIX.upper()) or n.startswith("HEADLESS-")
+
+
 def _workspace_for(slot: int) -> str:
     # 同一进程的多个隔离会话共享一个离屏输出，各占其上的独立工作区。
     return str(1000 + (os.getpid() % 100000) * 8 + int(slot))
@@ -660,7 +666,7 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
             mons = _host_monitors(host_env, host_sig)
             # 忽略其它并发隔离会话的离屏输出，宿主显示器只选用户真实显示器。
             real_mons = [m for m in mons
-                         if not str(m.get("name") or "").startswith(_HEADLESS_PREFIX)]
+                         if not _is_virtual_output(str(m.get("name") or ""))]
             if not host_monitor or not any(m.get("name") == host_monitor for m in real_mons):
                 focused = next((m for m in real_mons if m.get("focused")), None)
                 chosen = focused or (real_mons[0] if real_mons else {})

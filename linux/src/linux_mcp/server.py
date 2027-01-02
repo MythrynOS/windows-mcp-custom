@@ -8,7 +8,7 @@ from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
 
 from . import batch as batch_mod
-from . import apps, clipboard, dstate, input, ocr, session, user_activity, vision, x11socket
+from . import apps, calc, clipboard, dstate, input, ocr, session, user_activity, vision, x11socket
 from . import window_state as winstate
 from . import a11y as a11y_mod
 from .screen import shoot
@@ -56,6 +56,11 @@ mcp = FastMCP(
         "（嵌套≤2 层、每层≤30 步、循环≤20 轮）、expect{text|absent}、await_window{name}、"
         "read{window,region,limit}、yield{reason}（暂停整批，返回 yielded=true）、switch（=ensure_window）；"
         "全部受 Esc 急停与协作守卫保护。\n"
+        "- 表格（LibreOffice Calc）：select_cell{cell,sheet?,window?} 用 Name Box 选区；"
+        "paste_grid{start,rows,sheet?,pad_rows?,verify?} 粘贴矩形数据并读回校验（不匹配返回 "
+        "[GRID_UNVERIFIED]，不要自动重贴）；read_cells{cells|range,sheet?,window?} 读取显示值；"
+        "batch 也支持同名动作。仅支持 LibreOffice Calc 主窗口，操作前需关闭阻塞对话框；"
+        "首次操作某 Calc 窗口会做一次无害 Ctrl+H 就绪探测（自动关闭查找框/Tip of the Day）。\n"
         "控件有 AT-SPI Action/EditableText 时可优先用 a11y_invoke / a11y_set_text（或 batch 的 "
         "invoke_text / set_text），比坐标点击更稳；clipboard_get / clipboard_set 读写系统剪贴板；"
         "launch_app 可按命令或 .desktop 启动应用并等待窗口。"
@@ -105,6 +110,7 @@ def batch(actions: list[dict], screenshot: bool = False, continue_on_error: bool
     / switch {name|window} / await_window {name,timeout?,interval?,focus?}
     / expect {text?,absent?,timeout?,window?,region?,exact?} / read {window?,region?,limit?,source?,as?}
     / yield {reason?,ms?} / if_text {text,then:[...],else:[...]} / while_not_text {text,steps:[...],max_iters?}
+    / select_cell {cell,sheet?,window?} / paste_grid {start,rows,sheet?,pad_rows?,verify?,window?} / read_cells {cells|range,sheet?,window?}
     / visual_click {target,window?,region?,verify?,refine?} / visual_drag {from_target,to_target,region?}
     / capture_template {name,region:[l,t,r,b]} / wait_template {name,region?,threshold?,timeout?}
     / click_template {name,region?,threshold?,timeout?,offset?,button?,count?,verify_effect?}。
@@ -286,6 +292,39 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
             "cache_hit": bool(meta.get("cache_hit", False)),
             "lang": meta.get("lang") or ocr._langs(),
             "lines": lines}
+
+
+@mcp.tool(output_schema=None)
+def select_cell(cell: str, sheet: str | None = None,
+                window: str | None = None) -> dict:
+    """在 LibreOffice Calc 中选中单元格或连续区域（如 A1、A1:D4；可带 sheet）。
+    通过 Name Box（Ctrl+Shift+F5）定位；sheet 名含空格时自动使用 'Sheet Name'.A1 语法。
+    仅支持 LibreOffice Calc 主窗口；有阻塞对话框时返回 [CALC_DIALOG]。"""
+    return calc.select_cell(cell, sheet=sheet, window=window)
+
+
+@mcp.tool(output_schema=None)
+def paste_grid(start: str, rows: list[list[object]], sheet: str | None = None,
+               pad_rows: bool = False, window: str | None = None,
+               verify: bool = True) -> dict:
+    """把二维数组 rows 从 Calc 的 start 单元格开始粘贴（TSV，自动处理 Text Import 对话框）。
+    最多 1000 行、256 列、10000 格；默认要求各行等宽（pad_rows=true 用空白补齐）。
+    verify=true 时读回显示值核对（>500 格抽样 16 格）；不一致返回 [GRID_UNVERIFIED]，
+    不会自动重贴。公式仅核对结果非空且非错误显示，不校验公式原文。
+    会保存并尽量恢复原文本剪贴板。"""
+    return calc.paste_grid(start, rows, sheet=sheet, pad_rows=pad_rows,
+                           window=window, verify=verify)
+
+
+@mcp.tool(output_schema=None)
+def read_cells(cells: list[str] | str | None = None, range: str | None = None,
+               sheet: str | None = None, window: str | None = None) -> dict:
+    """读取 LibreOffice Calc 单元格/区域的显示值。
+    cells 可为地址列表（最多 64 个，如 ['A1','C3']）或地址/区域字符串；
+    range='A1:D4' 为区域别名（与 cells 二选一）。返回 rows 二维数组；地址列表额外
+    返回 cells 映射。通过 Name Box 选中并 Ctrl+C 读取，会改变当前选区/活动工作表，
+    并尽量恢复原文本剪贴板；公式返回显示结果而非公式原文。"""
+    return calc.read_cells(cells=cells, range=range, sheet=sheet, window=window)
 
 
 @mcp.tool(output_schema=None)

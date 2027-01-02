@@ -540,6 +540,20 @@ def type_text(text: str, delay_ms: int = 12, method: str = "auto",
                timeout=max(8.0, len(chunk) * 0.05 + 5))
 
 
+def key_repeat(name: str, count: int) -> None:
+    """重复同一按键/组合键 count 次（单次 wtype 调用，用于 Calc 扩展选区）。"""
+    n = int(count)
+    if n <= 0:
+        return
+    _guard_user()
+    args = _wtype_args(name)
+    if not args:
+        return
+    from .x11socket import ensure_display_socket
+    ensure_display_socket()
+    _wtype(args * n, timeout=max(8.0, n * 0.02 + 5.0))
+
+
 def key(name: str) -> None:
     """单个按键，如 'esc' / 'enter' / 'ctrl+s' / 'ctrl+shift+plus'（组合键按住-点击-松开）。"""
     _guard_user()

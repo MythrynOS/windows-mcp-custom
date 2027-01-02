@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.6.1 隔离会话端到端基准与回归测试。
+"""Linux-MCP v1.6.2 隔离会话端到端基准与回归测试。
 
 在 `desktop_session(start)` 隔离 Hyprland 里启动 foot/zenity，真实走 MCP stdio
 验证终端输入（auto 粘贴 / 强制逐字 / 特殊字符 / 中文 / 长命令 / ctrl+c 恢复 /
@@ -48,6 +48,76 @@ def wait_file(path: str, timeout: float = 1.5) -> str:
                 pass
         time.sleep(0.02)
     return ""
+
+
+def write_xlsx(path: str, sheets: dict[str, list[list[object]]]) -> None:
+    """用标准库写最小 xlsx fixture（字符串/数字/公式），供 Calc 端到端测试使用。"""
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    def col(idx: int) -> str:
+        s = ""
+        while idx > 0:
+            idx, rem = divmod(idx - 1, 26)
+            s = chr(65 + rem) + s
+        return s
+
+    def attr(v: str) -> str:
+        return escape(v, {'"': "&quot;"})
+
+    names = list(sheets)
+    ct = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+        '<Default Extension="xml" ContentType="application/xml"/>',
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    ]
+    for i in range(1, len(names) + 1):
+        ct.append(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>')
+    ct.append("</Types>")
+    wb = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>',
+    ]
+    rels = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    ]
+    for i, name in enumerate(names, 1):
+        wb.append(f'<sheet name="{attr(name)}" sheetId="{i}" r:id="rId{i}"/>')
+        rels.append(f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>')
+    wb.append("</sheets></workbook>")
+    rels.append("</Relationships>")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", "".join(ct))
+        z.writestr("_rels/.rels",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                   '</Relationships>')
+        z.writestr("xl/workbook.xml", "".join(wb))
+        z.writestr("xl/_rels/workbook.xml.rels", "".join(rels))
+        for i, (name, rows) in enumerate(sheets.items(), 1):
+            row_xml = []
+            for ri, row in enumerate(rows, 1):
+                cells = []
+                for ci, val in enumerate(row, 1):
+                    if val is None or val == "":
+                        continue
+                    ref = f"{col(ci)}{ri}"
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        cells.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    elif isinstance(val, str) and val.startswith("="):
+                        cells.append(f'<c r="{ref}"><f>{escape(val[1:])}</f></c>')
+                    else:
+                        cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(val))}</t></is></c>')
+                row_xml.append(f'<row r="{ri}">{"".join(cells)}</row>')
+            z.writestr(f"xl/worksheets/sheet{i}.xml",
+                       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                       '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                       + "".join(row_xml) + "</sheetData></worksheet>")
 
 
 def rm(path: str) -> None:
@@ -130,6 +200,8 @@ async def main() -> int:
         return row
 
     env = dict(os.environ)
+    mons_before = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
+    out["host_monitors_before"] = mons_before
     async with stdio_client(StdioServerParameters(command=bin_path, args=[], env=env)) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -142,7 +214,7 @@ async def main() -> int:
                 await call(session, "desktop_session", {"action": "stop"})
                 mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
                 out["host_monitors_after"] = mons
-                print("\n=== Linux-MCP v1.6.1 bench ===")
+                print("\n=== Linux-MCP v1.6.2 bench ===")
                 print(f"FAIL: desktop_session start failed; aborted before touching host: {str(st)[:300]}")
                 if args.json:
                     Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -295,13 +367,83 @@ async def main() -> int:
                     check("a11y_invoke OK", bool(isinstance(ri, dict) and ri.get("ok") and ri.get("action") == "click" and ri.get("text") == "OK"), str(ri)[:160])
                     got = wait_file(zout, timeout=2.0)
                     check("zenity output", got == "lmcp-bench-ok", repr(got[:80]))
+                # LibreOffice Calc 表格读写（v1.6.2）
+                calc_ok = bool(shutil.which("libreoffice"))
+                out["calc_installed"] = calc_ok
+                if calc_ok:
+                    xlsx = os.path.join(workdir, "grid.xlsx")
+                    write_xlsx(xlsx, {
+                        "Sheet1": [["Name", "Qty", "Formula"], ["ITEM-001", 20, "=B2*2"], ["ITEM-002", 30, "=B3*2"]],
+                        "Sheet2": [["SECOND"]],
+                        "My Sheet": [["SPACED"]],
+                    })
+                    profile = os.path.join(workdir, "lo-profile")
+                    cfg_dst = Path(profile) / "user" / "registrymodifications.xcu"
+                    cfg_dst.parent.mkdir(parents=True, exist_ok=True)
+                    user_cfg = Path.home() / ".config" / "libreoffice" / "4" / "user" / "registrymodifications.xcu"
+                    if user_cfg.exists():
+                        shutil.copy2(user_cfg, cfg_dst)
+                    else:
+                        cfg_dst.write_text(
+                            '<?xml version="1.0" encoding="UTF-8"?>'
+                            '<oor:items xmlns:oor="http://openoffice.org/2001/registry" '
+                            'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+                            'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+                            '<item oor:path="/org.openoffice.Office.Common/Misc">'
+                            '<prop oor:name="FirstRun" oor:op="fuse"><value>false</value></prop>'
+                            '</item></oor:items>',
+                            encoding="utf-8")
+                    cmd = f"libreoffice -env:UserInstallation=file://{profile} --norestore --calc {xlsx}"
+                    ms, la, err = await call(session, "launch_app",
+                                             {"command": cmd, "wait_window": "grid.xlsx", "timeout": 20})
+                    out["launch_calc"] = {"ms": ms, "data": la, "err": err}
+                    check("launch LibreOffice Calc", bool(isinstance(la, dict) and la.get("ok")), str(la)[:160])
+                    await asyncio.sleep(0.8)
+                    if isinstance(la, dict) and la.get("ok"):
+                        ms, rc, err = await call(session, "read_cells", {"range": "A1:C3"})
+                        out["runs"]["calc_read_cells"] = [{"ms": ms, "ok": bool(isinstance(rc, dict) and rc.get("ok"))}]
+                        want = [["Name", "Qty", "Formula"], ["ITEM-001", "20", "40"], ["ITEM-002", "30", "60"]]
+                        check("calc read_cells", bool(isinstance(rc, dict) and rc.get("ok") and rc.get("rows") == want), str(rc)[:240])
+                        ms, pg, err = await call(session, "paste_grid", {"start": "E1", "rows": [["X", "Y"], [1, 2]]})
+                        out["runs"]["calc_paste_grid"] = [{"ms": ms, "ok": bool(isinstance(pg, dict) and pg.get("ok"))}]
+                        out["calc_paste"] = pg
+                        check("calc paste_grid verified",
+                              bool(isinstance(pg, dict) and pg.get("ok") and pg.get("verified") is True and pg.get("checked") == 4),
+                              str(pg)[:240])
+                        ms, rb, err = await call(session, "read_cells", {"range": "E1:F2"})
+                        out["runs"]["calc_read_pasted"] = [{"ms": ms, "ok": bool(isinstance(rb, dict) and rb.get("ok"))}]
+                        check("calc read back pasted grid",
+                              bool(isinstance(rb, dict) and rb.get("ok") and rb.get("rows") == [["X", "Y"], ["1", "2"]]),
+                              str(rb)[:200])
+                        ms, ps, err = await call(session, "paste_grid", {"start": "A2", "rows": [["SPACED-PASTE"]], "sheet": "My Sheet"})
+                        out["runs"]["calc_paste_spaced_sheet"] = [{"ms": ms, "ok": bool(isinstance(ps, dict) and ps.get("ok"))}]
+                        check("calc paste_grid sheet with space",
+                              bool(isinstance(ps, dict) and ps.get("ok") and ps.get("verified") is True), str(ps)[:200])
+                        ms, rs, err = await call(session, "read_cells", {"range": "A1:A2", "sheet": "My Sheet"})
+                        out["runs"]["calc_read_spaced_sheet"] = [{"ms": ms, "ok": bool(isinstance(rs, dict) and rs.get("ok"))}]
+                        check("calc read_cells sheet with space",
+                              bool(isinstance(rs, dict) and rs.get("ok") and rs.get("rows") == [["SPACED"], ["SPACED-PASTE"]]),
+                              str(rs)[:200])
+                        ms, bt, err = await call(session, "batch", {
+                            "actions": [{"op": "select_cell", "cell": "Sheet1.A1"},
+                                        {"op": "read_cells", "range": "A1:B2", "sheet": "Sheet1"}],
+                            "state_mode": "none",
+                        })
+                        out["runs"]["calc_batch"] = [{"ms": ms, "ok": bool(isinstance(bt, dict) and bt.get("ok"))}]
+                        steps = bt.get("steps") if isinstance(bt, dict) else None
+                        step_rows = (steps[1].get("result") or {}).get("rows") if isinstance(steps, list) and len(steps) == 2 and isinstance(steps[1], dict) else None
+                        check("calc batch select+read",
+                              bool(isinstance(bt, dict) and bt.get("ok") and isinstance(steps, list) and len(steps) == 2
+                                   and all(s.get("ok") for s in steps)
+                                   and step_rows == [["Name", "Qty"], ["ITEM-001", "20"]]),
+                              str(bt)[:240])
             finally:
                 ms, stop, err = await call(session, "desktop_session", {"action": "stop"})
                 out["stop"] = {"ms": ms, "data": stop, "err": err}
                 check("desktop_session stop", bool(isinstance(stop, dict) and stop.get("ok")), str(stop)[:160])
                 mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
                 out["host_monitors_after"] = mons
-                check("host monitors restored", mons == "['HDMI-A-1']", mons)
+                check("host monitors restored", mons == mons_before and "LMCP-AI-" not in mons, mons)
                 leftovers = sh("ps -eo pid,args | grep -E 'lmcpai|LMCP-BENCH|LMCP-A11Y-BENCH|zenity --entry' | grep -v grep | head -5")
                 out["leftovers_after"] = leftovers
                 check("no isolated leftovers", leftovers == "", leftovers)
@@ -337,7 +479,7 @@ async def main() -> int:
                           bool(isinstance(msa, dict) and msa.get("ok") and not msa.get("active")
                                and not (msa.get("sessions") or [])), str(msa)[:160])
                     mons2 = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
-                    check("multi-session host clean", mons2 == "['HDMI-A-1']", mons2)
+                    check("multi-session host clean", mons2 == mons_before and "LMCP-AI-" not in mons2, mons2)
                 finally:
                     await call(session, "desktop_session", {"action": "stop", "all": True})
 
@@ -349,12 +491,14 @@ async def main() -> int:
                     "ensure_window", "screenshot", "clipboard_set", "clipboard_get",
                     "read_ocr_foot_force", "read_ocr_foot_auto", "read_ocr_foot_eng",
                     "read_ocr_region_cache",
-                    "read_a11y", "click_text_zenity", "a11y_set_text", "a11y_invoke"):
+                    "read_a11y", "click_text_zenity", "a11y_set_text", "a11y_invoke",
+                    "calc_read_cells", "calc_paste_grid", "calc_read_pasted",
+                    "calc_paste_spaced_sheet", "calc_read_spaced_sheet", "calc_batch"):
             continue
         if not all(r.get("ok") and r.get("match") for r in rows):
             failures.append(f"input:{name}")
 
-    print("\n=== Linux-MCP v1.6.1 bench ===")
+    print("\n=== Linux-MCP v1.6.2 bench ===")
     for name, rows in out["runs"].items():
         if name == "paste_explicit_ctrl":
             print(f"{name:28s} ms={med(rows):7.1f} (expected rejected)")
