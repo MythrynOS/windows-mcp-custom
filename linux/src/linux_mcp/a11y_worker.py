@@ -196,6 +196,8 @@ def collect(match, pid=None, bounds=None, max_ms=None, with_nodes=False):
     except Exception as e:
         return {"ok": False, "error": f"a11y 树遍历失败: {e}"}
     lines = []
+    no_extent_lines = []
+    outside_lines = []
     for role, text, node in raw:
         if time.monotonic() > deadline:
             truncated = True
@@ -203,31 +205,54 @@ def collect(match, pid=None, bounds=None, max_ms=None, with_nodes=False):
         ext = extents(node)
         no_extent = ext is None
         if no_extent:
-            if not with_nodes:
-                continue
             x = y = w = h = 0
         else:
             x, y, w, h = ext
         line = {"text": text.strip()[:400], "role": role,
                 "left": x, "top": y, "w": w, "h": h}
-        if not no_extent and not _in_bounds(line, bounds):
-            continue
         role_l = (role or "").lower()
         line["_interactive"] = (role_l in CLICKABLE
                                 or role_l in ("text", "entry", "password text", "combo box"))
+        if no_extent:
+            line["no_extent"] = True
+            if with_nodes:
+                line["_node"] = node
+                line["_no_extent"] = True
+            no_extent_lines.append(line)
+            continue
+        if not _in_bounds(line, bounds):
+            # 保留作兜底：zenity 等返回窗口局部坐标 (0,0,w,h)，按屏幕 bounds 会被全过滤；
+            # 这些坐标不可靠，不能用于点击，只用于 read_a11y 文本/语义动作。
+            line["no_extent"] = True
+            line["extent_unreliable"] = True
+            if with_nodes:
+                line["_node"] = node
+                line["_no_extent"] = True
+            outside_lines.append(line)
+            continue
         if with_nodes:
             line["_node"] = node
-            if no_extent:
-                line["_no_extent"] = True
         lines.append(line)
+    fallback = False
+    if with_nodes:
+        lines.extend(no_extent_lines)
+        lines.extend(outside_lines)
+    elif not lines and (no_extent_lines or outside_lines):
+        # 所有可见节点都被 bounds 过滤（zenity 局部坐标/GTK4 extents=0）：
+        # read_a11y 返回文本并标 no_extent:true；click_text 因无可靠坐标自动回退 OCR。
+        lines = no_extent_lines + outside_lines
+        fallback = True
     elapsed = round((time.perf_counter() - t0) * 1000, 1)
     if truncated:
         return {"ok": False, "truncated": True,
                 "error": (f"a11y 树遍历超时/节点过多（>{max_ms}ms，已遍历 {len(raw)} 个节点），"
                           "已中止并建议改用 read_ocr/OCR 兜底"),
                 "elapsed_ms": elapsed}
-    return {"ok": True, "app": app.get_name(), "lines": _dedupe(lines),
-            "elapsed_ms": elapsed}
+    out = {"ok": True, "app": app.get_name(), "lines": _dedupe(lines),
+           "elapsed_ms": elapsed}
+    if fallback:
+        out["no_extent_fallback"] = True
+    return out
 
 
 CLICKABLE = {"push button", "toggle button", "check box", "radio button",

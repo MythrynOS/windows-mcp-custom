@@ -3,6 +3,30 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.5.7 · 2027-01-02（稳定性收口：a11y 桥/零坐标回退 + 多隔离会话/启停优化 + 终端键位防呆 + 仓库基准）
+
+按 v1.5.6 实测复盘后的 P0 清单继续收口。
+
+### 一、修复与增强
+
+1. **a11y 宿主 D-Bus 回退**：`a11y._worker_call()` 之前用当前 `XDG_RUNTIME_DIR` 拼 `unix:path=.../bus`；隔离会话下指向 `/tmp/lmcpai...`（没有 session bus），worker 直接 EOF（“worker 无响应”）。现在通过 `session.host_runtime_dir()` / `host_dbus_address()` 取宿主 `/run/user/<uid>/bus`（启动隔离前保存 host env）；`apps.launch()` 给子进程补 `DBUS_SESSION_BUS_ADDRESS` 与 `XDG_RUNTIME_DIR`。实测把 MCP 进程 env 里的 DBUS 去掉后启动隔离会话：zenity 子进程仍拿到宿主 bus，`a11y_set_text` / `a11y_invoke` 正常。
+2. **zenity/GTK4 局部/零 extents 回退**：`read_a11y` 之前空树——zenity 返回窗口局部坐标 `(0,0,w,h)`，被屏幕 bounds 全部过滤。worker 与进程内通道现在保留被过滤节点作兜底并标记 `no_extent:true` / `extent_unreliable:true` / `no_extent_fallback:true`；`read_a11y` 返回 `Name?`/`OK` 等文本且 `usable=true`。`a11y_find` 过滤无可靠坐标节点，`click_text`/`wait_text` 自动回退 OCR（实测 zenity `click_text("Name?")` 返回 `source:"ocr"`，429.5ms）；`a11y_set_text`（verified true）/ `a11y_invoke("OK")` 语义动作不受影响，zenity 输出 `lmcp-bench-ok`。
+3. **隔离会话多进程唯一化 + stale 清理 + 跨进程锁**：离屏输出改为 `LMCP-AI-<pid>`、工作区 `1000 + pid%100000`、新增 `session_id`；registry 写 `/tmp/lmcpai-sessions-<uid>/<pid>.json`；`start`/`stop` 用 `flock` 跨进程串行化。`start` 清理已死进程遗留的 registry/runtime/离屏输出（按输出名里的 pid 判活，不误删正在启动的活跃会话）；宿主显示器选择跳过 `LMCP-AI-*` 离屏输出并校验 `prev_active` 属于宿主显示器。两进程并发 start 各自得到独立输出/工作区（两个 aquamarine 窗口分别在各自离屏输出，host_monitor 均为 HDMI-A-1、host_focus_restored=true），stop 后宿主仅 `HDMI-A-1`；并发 start 因串行锁约 1.5–4.4s。
+4. **离屏放置校验（真机发现并修复）**：full bench 中曾出现嵌套窗口落回宿主显示器、导致 grim 卡 15s 超时的竞态。现在 start 先 focus 离屏输出+工作区并轮询校验，再启动嵌套 Hyprland；移动窗口后校验宿主 client 的 monitor/workspace 确实在离屏输出，失败则终止并清理，绝不把 AI 窗口留在用户显示器。连续 4 次启停校验嵌套窗口均在离屏 monitor（id=1）。
+5. **stop 提速**：`_kill_session_procs` 不再把僵尸进程当存活，主动 `proc.wait` reap；stop 从固定 2.53s 降到典型 **0.07–1.1s**（空启停 0.38–0.63s；含应用/并发偶发 ~1.7s）。
+6. **start 遵守协作守卫**：用户正在使用物理键鼠时 `desktop_session(start)` 返回 `[USER_INTERRUPTED]`（`aborted=true, abort_reason=user_interrupted, user_interrupted=true`），不抢焦点；`selftest` 用 mock 验证。
+7. **终端键位细分与防呆**：xterm/uxterm/rxvt/urxvt 自动 `shift_insert`（Shift+Insert），其余终端 `ctrl_shift`；新增 `PASTE_MODIFIERS["shift_insert"]`。终端里显式传 `modifier:"ctrl"` 直接 `ValueError` 并提示终端键位，不再静默进入 quoted-insert 污染输入；后续 auto 命令立即恢复。foot 实测显式 `shift_insert` 成功；多行粘贴 `M1\nM2` 成功。
+8. **文档/接口**：`server.py`/`session.py` 更新 `LMCP-AI-<pid>`、唯一工作区、`session_id`、协作守卫、a11y `no_extent` 说明；新增仓库内基准脚本 `bench/bench_mcp.py`（隔离会话真实 MCP stdio，任何断言失败退出码非 0）。
+
+### 二、验证
+
+- `selftest` **26/26 PASS**（新增「隔离会话协作守卫与 host 环境辅助」「a11y 零 extents 文本回退」；终端键位测试扩到 shift_insert/xterm/显式 ctrl 报错）。
+- `linux/.venv/bin/python linux/bench/bench_mcp.py --quick` 13.0s PASS；完整 `bench_mcp.py` 44.2s PASS（12 项 checks 全 PASS）：
+  - 终端 auto：短 300.8ms、长 303.1ms、特殊 301.0ms、中文 299.0ms；强制 type：1277.9/3310.6/1448.3/1297.1ms；`ctrl+c` 后 303.9ms；显式 ctrl 147.2ms 被拒绝且后续 300.5ms 恢复；shift_insert 293.2ms；多行 303.4ms。
+  - 桌面：`key Return` 147.9ms、`desktop_state` 15.3ms、`window_state` 15.3ms、`ensure_window` 16.1ms、`screenshot` 38.4ms、`clipboard_set/get` 4.8/4.4ms、`read_ocr(foot)` 2369.1ms、`read_a11y(zenity)` 345.7ms（usable=true）、`click_text` OCR 429.5ms、`a11y_set_text` 64.2ms、`a11y_invoke` 33.2ms。
+  - 隔离：4 次连续 start 0.70–0.99s、stop 0.38–0.63s；并发两进程各自输出/工作区（串行 start 1.5–4.4s）、host_monitor=HDMI-A-1；stale fake output/runtime/registry 被清理；stop 后宿主仅 `HDMI-A-1`、无残留。
+- 边界：本机未安装 xterm，`shift_insert` 映射由单测 + foot 显式 `shift_insert` 验证；`read_ocr` 仍 1.2–2.4s（P1 待优化）；start 瞬间仍会短暂抢焦点约 0.3s（仅用户活跃时被协作守卫阻止）；同一 MCP 进程同时只维护一个隔离会话（多进程可各自一个）。
+
 ## linux-v1.5.6 · 2027-01-02（协作模式：用户优先 + 隔离 AI 桌面：嵌套 Hyprland 离屏会话）
 
 按用户反馈「AI 一旦控制电脑，我就没法再控制电脑」定位并修复：Wayland 单 seat 下旧版虚拟指针/键盘与用户物理键鼠共享同一光标/焦点/输入框，AI 操作会和用户抢控制权。

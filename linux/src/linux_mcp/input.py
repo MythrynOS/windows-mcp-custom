@@ -330,16 +330,22 @@ def scroll(dy: int, dx: int = 0) -> None:
 PASTE_MODIFIERS = {
     "ctrl": ["-M", "ctrl", "-k", "v", "-m", "ctrl"],
     "ctrl_shift": ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"],
+    "shift_insert": ["-M", "shift", "-k", "Insert", "-m", "shift"],
 }
 
 
 def paste(text: str, modifier: str | None = None) -> None:
     """粘贴注入：系统剪贴板 wl-copy + Wayland 虚拟键盘粘贴。
 
-    modifier=None/auto 时按活动窗口自动选择：终端 Ctrl+Shift+V，其余 Ctrl+V。
-    显式传 ctrl / ctrl_shift 可覆盖自动判断。
+    modifier=None/auto 时按活动窗口自动选择：终端 Ctrl+Shift+V（xterm/rxvt 类用
+    Shift+Insert），其余 GUI 用 Ctrl+V。显式传 ctrl / ctrl_shift / shift_insert 可覆盖；
+    在终端里显式传 ctrl 会直接报错，避免 Ctrl+V 进入 quoted-insert 静默污染输入。
     """
     _guard_user()
+    modifier = _resolve_paste_modifier(modifier)
+    args = PASTE_MODIFIERS.get(modifier)
+    if args is None:
+        raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
     from . import clipboard
     from .x11socket import ensure_display_socket
     ensure_display_socket()
@@ -348,11 +354,6 @@ def paste(text: str, modifier: str | None = None) -> None:
         raise RuntimeError(res.get("error") or "wl-copy 写入剪贴板失败")
     if not res.get("confirmed"):
         time.sleep(0.15)
-    if modifier in (None, "", "auto"):
-        modifier = _default_paste_modifier()
-    args = PASTE_MODIFIERS.get(modifier)
-    if args is None:
-        raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
     _guard_user()
     _wtype(args)
 
@@ -443,6 +444,14 @@ _TERMINAL_LIKE = (
     "hyper", "tabby", "terminology", "blackbox",
 )
 
+# 各终端默认粘贴键位不同：xterm/rxvt 默认 Shift+Insert，其余主流 Wayland 终端
+# （foot/kitty/alacritty/wezterm/gnome-terminal/konsole）默认 Ctrl+Shift+V。
+_TERMINAL_PASTE_OVERRIDES = {
+    "xterm": "shift_insert", "uxterm": "shift_insert",
+    "rxvt": "shift_insert", "urxvt": "shift_insert",
+    "urxvt-unicode": "shift_insert",
+}
+
 
 def _active_window_class() -> str:
     try:
@@ -453,15 +462,37 @@ def _active_window_class() -> str:
         return ""
 
 
+def _is_terminal_class(cls: str) -> bool:
+    return bool(cls) and any(cls == k or cls.startswith(k + "-") for k in _TERMINAL_LIKE)
+
+
+def _terminal_paste_modifier(cls: str) -> str:
+    for key, mod in _TERMINAL_PASTE_OVERRIDES.items():
+        if cls == key or cls.startswith(key + "-"):
+            return mod
+    return "ctrl_shift"
+
+
 def _active_is_terminal() -> bool:
+    return _is_terminal_class(_active_window_class())
+
+
+def _resolve_paste_modifier(modifier: str | None) -> str:
     cls = _active_window_class()
-    if not cls:
-        return False
-    return any(cls == k or cls.startswith(k + "-") for k in _TERMINAL_LIKE)
+    terminal = _is_terminal_class(cls)
+    explicit = modifier not in (None, "", "auto")
+    if not explicit:
+        return _terminal_paste_modifier(cls) if terminal else "ctrl"
+    if terminal and modifier == "ctrl":
+        raise ValueError(
+            "终端粘贴键位不是 Ctrl+V（foot/kitty/alacritty/wezterm/gnome-terminal/konsole "
+            "等用 Ctrl+Shift+V，xterm/rxvt 用 Shift+Insert）；请省略 modifier 使用自动选择，"
+            "或显式传 ctrl_shift/shift_insert。")
+    return modifier
 
 
 def _default_paste_modifier() -> str:
-    return "ctrl_shift" if _active_is_terminal() else "ctrl"
+    return _resolve_paste_modifier(None)
 
 
 def _active_prefers_paste() -> bool:
@@ -479,8 +510,8 @@ _ELECTRON_LIKE = (
 def type_text(text: str, delay_ms: int = 12, method: str = "auto",
               modifier: str | None = None) -> None:
     """文本输入：method='auto'（默认，Electron/Chromium/终端自动走 paste；
-    终端自动用 Ctrl+Shift+V，其余 Ctrl+V）/ 'type' 强制 wtype type /
-    'paste' 强制剪贴板粘贴。"""
+    终端自动用 Ctrl+Shift+V，xterm/rxvt 用 Shift+Insert，其余 Ctrl+V）/
+    'type' 强制 wtype type / 'paste' 强制剪贴板粘贴。"""
     if not text:
         return
     _guard_user()

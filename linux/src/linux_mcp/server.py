@@ -56,7 +56,8 @@ mcp = FastMCP(
         "invoke_text / set_text），比坐标点击更稳；clipboard_get / clipboard_set 读写系统剪贴板；"
         "launch_app 可按命令或 .desktop 启动应用并等待窗口。"
         "文本输入 type 默认 method='auto'：Electron/DSH 内置浏览器与终端自动走剪贴板粘贴"
-        "（终端自动用 Ctrl+Shift+V，其余 Ctrl+V；也可显式 modifier='ctrl'|'ctrl_shift'），"
+        "（foot/kitty 等终端用 Ctrl+Shift+V，xterm/rxvt 用 Shift+Insert，其余 Ctrl+V；"
+        "也可显式 modifier='ctrl'|'ctrl_shift'|'shift_insert'，终端里显式 ctrl 会报错避免 quoted-insert），"
         "method='type' 强制 wtype 逐字输入；"
         "key 动作用 {\"op\":\"key\",\"name\":\"ctrl+l\"}（兼容 \"key\" 字段）；"
         "点击可用 verify_effect=true 验证点击后区域有可见变化。\n"
@@ -66,7 +67,8 @@ mcp = FastMCP(
         "不要重试/重放/抢焦点，先让用户操作，等用户空闲后再继续。用户正在用电脑时不要 ensure_window。\n"
         "- 隔离 AI 桌面（需要同时使用电脑时优先）：desktop_session(action='start') 会在当前 "
         "Hyprland 内启动嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket/剪贴板），"
-        "宿主创建离屏 headless 输出 LMCP-AI 承载嵌套窗口并恢复原显示器与焦点；"
+        "宿主创建按进程唯一的离屏 headless 输出 LMCP-AI-<pid> 承载嵌套窗口并恢复原显示器与焦点；"
+        "start 前遵守协作守卫（用户正在操作时不抢焦点），start 时清理已死会话遗留；"
         "之后所有工具自动在隔离桌面内工作，用户可继续使用自己的桌面不受影响；"
         "任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
         "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
@@ -260,8 +262,10 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
 def read_a11y(match: str | None = None, clickable: bool = False,
               region: str | None = None) -> dict:
     """读目标应用的 a11y 控件树文本（毫秒级，GTK/Qt/Electron-with-a11y 适用）。
-    match 省略时读当前活动窗口；clickable=True 只列可交互节点（button/menu item/link 等，含坐标）。
-    region='x,y,w,h' 只保留该屏幕区域内的可见节点；目标不在 a11y 总线上时返回 ok=false。"""
+    match 省略时读当前活动窗口；clickable=True 只列可交互节点（button/menu item/link 等）。
+    region='x,y,w,h' 只保留该屏幕区域内的可见节点；GTK4/zenity 等 extents 全 0 的节点
+    会带 no_extent:true 返回文本（不能用于坐标点击，click_text 自动回退 OCR）；
+    目标不在 a11y 总线上时返回 ok=false。"""
     if clickable:
         return a11y_mod.a11y_clickable(match, region=region)
     return a11y_mod.a11y_texts(match, region=region)
@@ -281,14 +285,15 @@ def desktop_state(max_windows: int = 12) -> dict:
 
 @mcp.tool(output_schema=None)
 def desktop_session(action: str = "status", width: int = 1280, height: int = 720) -> dict:
-    """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主离屏 headless 输出 LMCP-AI）。
+    """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主离屏 headless 输出 LMCP-AI-<pid>）。
     action:
     - start：启动隔离桌面并把后续所有工具切换到该会话（用户可继续使用自己的桌面）；
+      用户正在使用物理键鼠时返回 [USER_INTERRUPTED]，不抢焦点；自动清理已死会话残留；
     - stop：结束隔离会话、清理其应用并恢复宿主桌面；
-    - status：查看当前模式/会话信息。
+    - status：查看当前模式/会话信息（session_id/headless_output/workspace 等）。
     隔离会话与宿主共享同一用户/AT-SPI 总线，但拥有独立 Wayland socket、Hyprland 焦点、
-    剪贴板与输入 seat；宿主创建离屏输出 LMCP-AI 承载嵌套窗口并恢复原显示器/焦点，
-    启动瞬间宿主窗口会短暂闪现约 0.3s。"""
+    剪贴板与输入 seat；每个进程使用唯一离屏输出与工作区，支持多进程并发；
+    启动瞬间宿主窗口会短暂闪现约 0.3s 后移走并恢复原焦点。"""
     act = (action or "status").strip().lower()
     if act in ("start", "open", "on"):
         return session.start(width=int(width), height=int(height))

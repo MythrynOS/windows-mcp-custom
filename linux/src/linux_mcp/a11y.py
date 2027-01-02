@@ -67,13 +67,15 @@ def _worker_call(req: dict, timeout: float = 15.0) -> dict:
             worker_py = pathlib.Path(__file__).resolve().parent / "a11y_worker.py"
             import sys as _sys
             import os as _os
-            # ★ MCP server 进程可能缺会话环境（实测 uv run 链路丢 DBUS_SESSION_BUS_ADDRESS），
-            #   worker 连不上 a11y 总线 → 显式补齐
-            xdg = _os.environ.get("XDG_RUNTIME_DIR") or "/run/user/1000"
+            # ★ MCP server 进程可能缺会话环境（实测 uv run 链路丢 DBUS_SESSION_BUS_ADDRESS）；
+            #   隔离会话里 XDG_RUNTIME_DIR 是 /tmp/lmcpai...，不能拿它拼 host bus。
+            #   a11y worker 永远连宿主 session bus/AT-SPI。
+            from . import session
+            xdg = session.host_runtime_dir()
+            dbus = _os.environ.get("DBUS_SESSION_BUS_ADDRESS") or session.host_dbus_address()
             env = {**_os.environ,
                    "XDG_RUNTIME_DIR": xdg,
-                   "DBUS_SESSION_BUS_ADDRESS": _os.environ.get(
-                       "DBUS_SESSION_BUS_ADDRESS", f"unix:path={xdg}/bus"),
+                   "DBUS_SESSION_BUS_ADDRESS": dbus,
                    "WAYLAND_DISPLAY": _os.environ.get("WAYLAND_DISPLAY", "wayland-1")}
             exe = "/usr/bin/python3"
             p = subprocess.Popen(
@@ -386,7 +388,18 @@ def a11y_find(match: str | None, query: str, min_score: float = 0.55, region=Non
         bx, by, bw, bh = bounds
         total_area = max(1, bw * bh)
         content = [ln for ln in content if (ln.get("w", 0) * ln.get("h", 0)) < 0.85 * total_area]
-    best, best_score = _pick_best(content, query, min_score, exact=exact)
+    # extents 为 0 的节点只能用于语义动作/读文本，不能用于坐标点击（否则会点 (0,0)）；
+    # click_text/wait_text 收到空坐标结果后自动回退 OCR。
+    coord_content = [ln for ln in content
+                     if not ln.get("no_extent")
+                     and int(ln.get("w") or 0) > 0 and int(ln.get("h") or 0) > 0]
+    if not coord_content:
+        return {"ok": False,
+                "error": f"a11y 节点无可用屏幕坐标（extents 为 0），无法定位 {query!r}；请回退 OCR",
+                "tree": r.get("tree"), "content_count": len(content),
+                "no_extent": bool(content),
+                "elapsed_ms": r.get("elapsed_ms")}
+    best, best_score = _pick_best(coord_content, query, min_score, exact=exact)
     if best is None:
         return {"ok": False, "error": f"a11y 树中未找到文字: {query!r}",
                 "tree": r.get("tree"), "content_count": len(content),
@@ -480,16 +493,28 @@ def _inproc_texts(match: str, bounds: list[int] | None = None, pid: int | None =
     except Exception as e:
         return {"ok": False, "error": f"a11y 树遍历失败: {e}"}
     lines = []
+    no_extent_lines = []
+    outside_lines = []
     for role, text, node in raw:
         ext = _extents(node)
         if ext is None:
+            line = {"text": text.strip()[:400], "role": role,
+                    "left": 0, "top": 0, "w": 0, "h": 0, "no_extent": True}
+            no_extent_lines.append(line)
             continue
         x, y, w, h = ext
         line = {"text": text.strip()[:400], "role": role,
                 "left": x, "top": y, "w": w, "h": h}
         if not _in_bounds(line, bounds):
+            line["no_extent"] = True
+            line["extent_unreliable"] = True
+            outside_lines.append(line)
             continue
         lines.append(line)
+    fallback = False
+    if not lines and (no_extent_lines or outside_lines):
+        lines = no_extent_lines + outside_lines
+        fallback = True
     ms = (time.perf_counter() - t0) * 1000
     deduped = []
     for line in lines:
@@ -508,8 +533,11 @@ def _inproc_texts(match: str, bounds: list[int] | None = None, pid: int | None =
                 break
         if not dup:
             deduped.append(line)
-    return {"ok": True, "app": app.get_name(), "lines": deduped,
-            "elapsed_ms": round(ms, 1)}
+    out = {"ok": True, "app": app.get_name(), "lines": deduped,
+           "elapsed_ms": round(ms, 1)}
+    if fallback:
+        out["no_extent_fallback"] = True
+    return out
 
 
 def _norm_app(s: str) -> str:

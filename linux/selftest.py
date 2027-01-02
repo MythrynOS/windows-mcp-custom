@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
-from linux_mcp import a11y, batch, clipboard, dstate, estop, input as inp, ocr, template, user_activity, x11socket  # noqa: E402
+from linux_mcp import a11y, batch, clipboard, dstate, estop, input as inp, ocr, session, template, user_activity, x11socket  # noqa: E402
 from linux_mcp.screen import shoot  # noqa: E402
 
 results = []
@@ -203,6 +203,9 @@ def _wtype_modifier_release_v156():
     assert inp.PASTE_MODIFIERS["ctrl_shift"] == [
         "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"
     ]
+    assert inp.PASTE_MODIFIERS["shift_insert"] == [
+        "-M", "shift", "-k", "Insert", "-m", "shift"
+    ]
     tp = batch._normalize({"op": "type", "text": "hi"})
     assert "modifier" not in tp, tp
     pp = batch._normalize({"op": "paste", "text": "hi"})
@@ -211,14 +214,56 @@ def _wtype_modifier_release_v156():
     try:
         inp._active_window_class = lambda: "foot"
         assert inp._default_paste_modifier() == "ctrl_shift"
+        inp._active_window_class = lambda: "xterm"
+        assert inp._default_paste_modifier() == "shift_insert"
         inp._active_window_class = lambda: "capy"
         assert inp._default_paste_modifier() == "ctrl"
-        return "wtype 组合键显式 -m 逆序释放；终端粘贴自动 ctrl_shift，GUI 保持 ctrl"
+        assert inp._resolve_paste_modifier("ctrl") == "ctrl"
+        inp._active_window_class = lambda: "foot"
+        assert inp._resolve_paste_modifier("shift_insert") == "shift_insert"
+        try:
+            inp._resolve_paste_modifier("ctrl")
+            raise AssertionError("终端显式 ctrl 应报错")
+        except ValueError as exc:
+            assert "Ctrl+Shift+V" in str(exc)
+        return "wtype 组合键显式 -m 逆序释放；终端自动 ctrl_shift/shift_insert，终端显式 ctrl 报错"
     finally:
         inp._active_window_class = orig
 
 
 check("wtype 修饰键释放与终端粘贴自动键位", _wtype_modifier_release_v156)
+
+
+def _session_guard_v157():
+    orig = user_activity.watcher.should_yield
+    try:
+        user_activity.watcher.should_yield = lambda *a, **k: True
+        r = session.start()
+        assert r.get("ok") is False and r.get("user_interrupted") is True, r
+        assert r.get("abort_reason") == "user_interrupted", r
+        assert session.is_active() is False
+        assert "unix:path=" in session.host_dbus_address()
+        assert session._pid_alive(os.getpid())
+        assert not session._pid_alive(99999999)
+        return "用户活动时 start 返回 USER_INTERRUPTED 且不建会话；host DBUS/pid 判定正常"
+    finally:
+        user_activity.watcher.should_yield = orig
+
+
+check("隔离会话协作守卫与 host 环境辅助", _session_guard_v157)
+
+
+def _a11y_no_extent_v157():
+    r = a11y._quality({"ok": True, "lines": [
+        {"text": "Name?", "role": "text", "left": 0, "top": 0, "w": 0, "h": 0, "no_extent": True},
+        {"text": "OK", "role": "push button", "left": 0, "top": 0, "w": 0, "h": 0, "no_extent": True},
+    ]}, bounds=[0, 0, 300, 252])
+    assert r["usable"] is True and r["content_count"] == 2, r
+    assert r["tree"] == "content", r
+    return "extents 全 0 的 a11y 节点仍可读文本（usable=true），坐标点击由 a11y_find 回退 OCR"
+
+
+check("a11y 零 extents 文本回退", _a11y_no_extent_v157)
 
 
 def _ocr_selection_preprocess_v152():

@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.6**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.5.7**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口）。
 
 ## 架构映射（Windows → Linux）
 
@@ -205,11 +205,11 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
    - `desktop_state` 返回 `cooperative` 状态（`enabled`/`active`/`idle_ms`/`last_device`）。
 
 2. **隔离 AI 桌面（真正不影响用户界面）**：`desktop_session(action="start")` 在当前 Hyprland 内启动一个嵌套 Hyprland（Aquamarine Wayland backend，独立 seat/焦点/Wayland socket/Hyprland IPC/剪贴板）。
-   - 启动时宿主创建一个离屏 headless 输出 `LMCP-AI`，把嵌套窗口移到其工作区 `99`，并恢复用户原来的显示器与窗口焦点；嵌套窗口在离屏显示器上持续渲染，因此 `grim`/OCR/视觉截图不会卡住，用户物理显示器完全不受影响。
+   - 启动时宿主创建一个离屏 headless 输出（v1.5.7 起按进程唯一为 `LMCP-AI-<pid>`、唯一工作区，并校验嵌套窗口确实落在离屏输出上），并恢复用户原来的显示器与窗口焦点；嵌套窗口在离屏显示器上持续渲染，因此 `grim`/OCR/视觉截图不会卡住，用户物理显示器完全不受影响。
    - 本进程环境切到嵌套会话（`XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE`），所有现有 MCP 工具（`batch`、`click_text`、`read_ocr`、`read_a11y`、`visual_*`、`clipboard_*`、`launch_app`、`screenshot`、`window_state`…）无需改动即可在隔离桌面内工作；`user_activity` 在隔离会话中自动停用，用户可在宿主桌面同时操作，互不干扰。
-   - `desktop_session(action="stop")` 杀掉嵌套 Hyprland 及其应用、移除 `LMCP-AI` 离屏输出、恢复宿主环境；`desktop_state` 返回 `session`（`mode: isolated/host`、`pid`、`runtime_dir`、`size`、`headless_output`）。
+   - `desktop_session(action="stop")` 杀掉嵌套 Hyprland 及其应用、移除 `LMCP-AI-<pid>` 离屏输出、恢复宿主环境；`desktop_state` 返回 `session`（`mode: isolated/host`、`pid`、`session_id`、`runtime_dir`、`size`、`headless_output`、`workspace`）。
    - 真机验证：隔离会话内 `launch_app("foot ...")` → 窗口出现在嵌套 Hyprland；`batch` 的 `type`/`key`、`screen.shoot`（`grim`）、`clipboard_set/get`、`input.socket_ok`、`read_ocr(source="ocr")` 全部通过；`stop` 后宿主环境/焦点/显示器恢复，无残留进程或 `LMCP-AI` 输出。
-   - 边界：需要宿主也是 Hyprland；嵌套 Hyprland 启动瞬间宿主窗口会闪现约 0.3s 后移走；同一用户同一时间建议只开一个隔离会话（固定离屏输出 `LMCP-AI` / 工作区 `99`）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
+   - 边界：需要宿主也是 Hyprland；启动瞬间仍会短暂抢焦点约 0.3s（用户活跃时 start 返回 `[USER_INTERRUPTED]`）；v1.5.7 起每个 MCP 进程使用唯一离屏输出/工作区，可多进程并发（同一进程同时只维护一个会话）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
 
 ### 终端命令行输入实测与根因修复（v1.5.6）
 
@@ -232,7 +232,18 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 
 其他同会话延迟：`key Return` 156ms；`clipboard_set/get` 6.3/6.8ms；`desktop_state` 17.7ms；`window_state` 18.4ms；`ensure_window` 15.6ms；`screenshot` 54.5ms；`read_ocr(window="foot")` 74–2297ms（中位 1186ms）；`launch_app` foot 110–1109ms、zenity 328–435ms；`desktop_session` start 464–1252ms（3 次空启停 464/561/743ms）、stop 2.53–2.54s；协作守卫 `should_yield` 0.0016ms / `status` 0.0019ms（200 次中位）。zenity a11y：`a11y_set_text` 41ms（`verified:true`）、`a11y_invoke("OK")` 38ms，输出 `lmcp-a11y-ok`；`read_a11y` 28ms 但 zenity extents 全 0 导致树为空（已知边界，语义动作不受影响）。
 
-**边界**：显式传 `modifier:"ctrl"` 给 foot 仍会进入 quoted-insert（终端键位差异，用默认 auto 或 `ctrl_shift`）；终端自动粘贴会覆盖系统剪贴板（与 Electron 自动粘贴一致）。`selftest` 新增「wtype 修饰键释放与终端粘贴自动键位」，**24/24 PASS**。
+**边界**：v1.5.7 起显式传 `modifier:"ctrl"` 给终端会直接报错并提示键位（不再进入 quoted-insert）；终端自动粘贴会覆盖系统剪贴板（与 Electron 自动粘贴一致）。`selftest` 新增「wtype 修饰键释放与终端粘贴自动键位」，**24/24 PASS**（v1.5.7 扩到 26/26）。
+
+### 稳定性收口与回归基准（v1.5.7）
+
+- **a11y 宿主 D-Bus 回退**：隔离会话的 `XDG_RUNTIME_DIR` 是 `/tmp/lmcpai...`，旧版 a11y worker 缺 DBUS 时会拼错 bus 路径直接 EOF；现在统一走 `session.host_runtime_dir()/host_dbus_address()`（宿主 `/run/user/<uid>/bus`），`launch_app` 子进程也补 `DBUS_SESSION_BUS_ADDRESS`。把 MCP env 的 DBUS 去掉实测仍能正常控制 zenity。
+- **zenity/GTK4 局部/零 extents 回退**：`read_a11y` 之前对 zenity 返回空树（局部坐标 `(0,0,w,h)` 被屏幕 bounds 全过滤）。现在保留兜底节点并标 `no_extent:true` / `extent_unreliable:true`，`read_a11y` 返回 `Name?`/`OK` 且 `usable=true`；`a11y_find` 过滤无可靠坐标节点，`click_text`/`wait_text` 自动回退 OCR；`a11y_set_text`/`a11y_invoke` 语义动作正常（zenity 输出验证通过）。
+- **多隔离会话与 stale 清理**：输出 `LMCP-AI-<pid>`、工作区 `1000+pid%100000`、`session_id`、registry `/tmp/lmcpai-sessions-<uid>/<pid>.json`；start/stop 用 flock 跨进程串行化；start 清理已死进程的 runtime/output（按输出名 pid 判活，不误删活跃会话），宿主显示器跳过 `LMCP-AI-*`；两进程并发 start 实测各自独立输出/工作区、host_monitor 均为 HDMI-A-1，stop 后仅 `HDMI-A-1`。
+- **离屏放置校验**：start 先聚焦离屏输出/工作区并轮询校验，再启动嵌套 Hyprland；移动后校验宿主 client 的 monitor/workspace 确实在离屏输出，失败则中止清理，绝不把窗口留在用户显示器（修复竞态导致 grim 15s 超时）。
+- **启停提速与协作守卫**：stop 不再把僵尸当存活并主动 reap，典型 0.07–1.1s（旧版固定 2.53s）；用户正在操作物理键鼠时 `desktop_session(start)` 返回 `[USER_INTERRUPTED]` 不抢焦点。
+- **终端键位细分/防呆**：xterm/uxterm/rxvt/urxvt 自动 Shift+Insert（`shift_insert`），其余终端 Ctrl+Shift+V；终端里显式 `modifier:"ctrl"` 直接报错并提示键位，不再静默污染输入；foot 实测 `shift_insert`、多行粘贴 `M1\nM2` 通过。
+- **仓库内基准/回归**：`linux/.venv/bin/python linux/bench/bench_mcp.py --quick`（13.0s）或完整模式（44.2s，12 项 checks），在隔离会话中真实走 MCP stdio，逐项校验文件/输出并检查宿主显示器与残留，失败退出码非 0。完整模式实测：终端 auto 短/长/特殊/中文 300.8/303.1/301.0/299.0ms（强制逐字 1277.9/3310.6/1448.3/1297.1ms）；`ctrl+c` 后 303.9ms；`screenshot` 38.4ms；`read_a11y` zenity 345.7ms；`click_text` OCR 429.5ms；`selftest` **26/26 PASS**。
+- 边界：本机未安装 xterm，shift_insert 映射由单测 + foot 显式 shift_insert 验证；`read_ocr` 仍 1.2–2.4s（P1 待优化）；start 瞬间仍短暂抢焦点约 0.3s；同一进程同时只维护一个隔离会话。
 
 ## 配置（环境变量，全部可选）
 
@@ -259,6 +270,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.5.7**：稳定性收口：a11y 宿主 DBUS 回退 + zenity/GTK4 局部/零 extents 回退（read_a11y 可用、click_text 自动回退 OCR）；隔离会话唯一输出/工作区 + 多进程并发 + stale 清理 + 离屏放置校验 + stop 提速（2.53s→典型 0.07–1.1s）+ start 协作守卫；终端 xterm Shift+Insert/其余 Ctrl+Shift+V 细分 + 显式 ctrl 报错防呆；仓库内 `bench/bench_mcp.py` 基准回归；selftest **26/26 PASS**
 - [x] **1.5.6**：协作模式（物理键鼠活动即让出，`[USER_INTERRUPTED]`，用户优先）+ 隔离 AI 桌面（`desktop_session` 嵌套 Hyprland 离屏输出，所有工具自动切换，宿主界面不受影响）；终端输入修复（wtype 修饰键显式释放、终端粘贴自动 Ctrl+Shift+V、auto 终端走粘贴快路径，短/长命令 312/323ms，较强制逐字快 3.7×/9.6×）；selftest **24/24 PASS**
 - [x] **1.5.5**：多用户输入隔离根因修复：ydotool/uinput 全局注入 → 当前 Wayland 会话内虚拟指针/虚拟键盘；停用 ydotoold，滚轮不再创建 uinput 设备；Qt 真机 + MCP stdio + selftest 21/21 验证
 - [x] **1.5.4**：定位并修复 QQ Ctrl+C 崩溃根因（XOpenDisplay(NULL) 因 /tmp/.X11-unix/X3 符号链接被清理返回 NULL → wrapper.node+0x667676f 崩在 0xe8）；qq-fixed 运行期看护 + systemd 用户服务 + MCP x11socket 自愈；新增 AT-SPI `a11y_invoke` / `a11y_set_text`（batch `invoke_text` / `set_text`）、`clipboard_get` / `clipboard_set`、`launch_app`；QQ Ctrl+C 真机验证通过，selftest 21/21 PASS

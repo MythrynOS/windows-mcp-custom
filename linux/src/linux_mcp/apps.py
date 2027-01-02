@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import time
@@ -25,10 +26,16 @@ def launch(command, wait_window: str | None = None, timeout: float = 5.0) -> dic
         desktop = argv[0].rsplit("/", 1)[-1]
         argv = ["gtk-launch", desktop]
     t0 = time.monotonic()
+    from . import session
+    env = dict(os.environ)
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = session.host_dbus_address()
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = session.host_runtime_dir()
     try:
         p = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=True,
+            stderr=subprocess.DEVNULL, start_new_session=True, env=env,
         )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"启动失败: {exc}", "argv": argv}
