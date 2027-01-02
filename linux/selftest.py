@@ -906,7 +906,25 @@ def _silent_placement_v164():
         assert session._hidden_workspace_for(0) != session._workspace_for(0)
         assert session._hidden_workspace_for(0) != session._hidden_workspace_for(1)
         assert session._lua_str('a"b\\c') == '"a\\"b\\\\c"'
-        return "静默工作区切换/隐藏窗口规则均不调用 focus；错误返回 False；隐藏工作区与隔离工作区不冲突"
+        orig_sessions = session._SESSIONS
+        orig_active = session._ACTIVE_NAME
+        orig_silent = session._set_headless_workspace_silent
+        try:
+            session._SESSIONS = {"old": {"workspace": "777"}}
+            session._ACTIVE_NAME = "old"
+            rcalls = []
+            session._set_headless_workspace_silent = (
+                lambda env, sig, out, ws: rcalls.append((out, ws)) or True)
+            session._restore_active_output_workspace({}, "sig", "LMCP-AI-1")
+            assert rcalls == [("LMCP-AI-1", "777")], rcalls
+            session._set_headless_workspace_silent = (
+                lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+            session._restore_active_output_workspace({}, "sig", "LMCP-AI-1")
+        finally:
+            session._SESSIONS = orig_sessions
+            session._ACTIVE_NAME = orig_active
+            session._set_headless_workspace_silent = orig_silent
+        return "静默工作区切换/隐藏窗口规则均不调用 focus；错误返回 False；失败回切活动会话工作区静默且异常被吞；隐藏/隔离工作区不冲突"
     finally:
         session._host_hyprctl = orig_hypr
         session._host_monitors = orig_monitors

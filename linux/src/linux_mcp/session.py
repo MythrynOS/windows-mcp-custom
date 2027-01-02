@@ -476,6 +476,18 @@ def _set_headless_workspace_silent(host_env: dict, host_sig: str,
     return False
 
 
+def _restore_active_output_workspace(host_env: dict, host_sig: str,
+                                     output_name: str) -> None:
+    """启动失败时静默把共享离屏输出切回当前活动会话工作区（不触碰宿主焦点）。"""
+    if _ACTIVE_NAME and _ACTIVE_NAME in _SESSIONS:
+        ws = _SESSIONS[_ACTIVE_NAME].get("workspace")
+        if ws:
+            try:
+                _set_headless_workspace_silent(host_env, host_sig, output_name, str(ws))
+            except Exception:
+                pass
+
+
 def _hidden_workspace_for(slot: int) -> str:
     """宿主显示器上的临时隐藏工作区：先让嵌套窗口落在非活动工作区，再移到离屏输出。"""
     return str(900000 + (os.getpid() % 100000) * 8 + int(slot))
@@ -727,6 +739,7 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
         # 1) 静默把离屏输出切到目标工作区；2) 临时窗口规则让嵌套 Hyprland 窗口先
         #    落在当前宿主显示器的非活动隐藏工作区，再移到离屏输出目标工作区。
         if not _set_headless_workspace_silent(host_env, host_sig, output_name, workspace):
+            _restore_active_output_workspace(host_env, host_sig, output_name)
             if created_output and not _SESSIONS:
                 try:
                     _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
@@ -747,6 +760,7 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
         rule_monitor = focused_monitor or host_monitor
         if not rule_monitor or not _add_nested_window_rule(
                 host_env, host_sig, rule_key, rule_monitor, hidden_workspace):
+            _restore_active_output_workspace(host_env, host_sig, output_name)
             if created_output and not _SESSIONS:
                 try:
                     _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
@@ -774,6 +788,7 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
             if rule_active:
                 _remove_nested_window_rule(host_env, host_sig, rule_key)
                 rule_active = False
+            _restore_active_output_workspace(host_env, host_sig, output_name)
             if created_output and not _SESSIONS:
                 try:
                     _host_hyprctl(host_env, host_sig, "output", "remove", output_name)

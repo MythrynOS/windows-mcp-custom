@@ -11,7 +11,7 @@ v1.6.3 让隔离桌面默认生效，但启动/切换仍需先聚焦宿主上的
 
 1. **静默切换离屏工作区**：新增 `_set_headless_workspace_silent()`，通过 Hyprland Lua `mon:set_workspace(...)` 直接设置 `LMCP-AI-*` 离屏输出的当前工作区并轮询校验；不聚焦该输出/显示器、不改变宿主 `activewindow`/`activeworkspace`/`focused monitor`。`_switch_impl` 只调用它切换命名会话；失败返回错误且不改变活动会话/状态。
 2. **隐藏窗口规则 + 显式移动**：`_start_impl` 先在当前聚焦的真实显示器上选非活动隐藏工作区（`900000 + pid%100000*8 + slot`，避开已有工作区），用临时 `hl.window_rule`（匹配 `^(aquamarine|Hyprland)$`、`monitor=当前真实显示器`、`workspace=隐藏工作区`、`no_initial_focus/no_focus/focus_on_activate=false/float=true`）让嵌套 Hyprland 窗口静默落在隐藏工作区；找到宿主窗口后立即 `set_enabled(false)` 移除规则，再用显式 `window=address:...` 的 float/resize/move（`follow=false`）移到离屏输出目标工作区并校验 `_client_on_output` + workspace。
-3. **全程不 focus / 不 restore**：移除旧 `_focus_headless_workspace` / `_focus_headless_with_retry` / `_restore_active_workspace` / `_restore_host_focus`；启动/切换/失败清理不再调用任何 focus/restore dispatch。失败时只终止嵌套进程、清 runtime、禁用规则、移除离屏输出，绝不把窗口留在用户显示器，也不触碰宿主焦点。start 响应新增 `host_focus_untouched: true`。
+3. **全程不 focus / 不 restore**：移除旧 `_focus_headless_workspace` / `_focus_headless_with_retry` / `_restore_active_workspace` / `_restore_host_focus`；启动/切换/失败清理不再调用任何 focus/restore dispatch。失败时只终止嵌套进程、清 runtime、禁用规则、移除离屏输出，并在已有活动会话时静默切回其工作区（`_restore_active_output_workspace`），绝不把窗口留在用户显示器，也不触碰宿主焦点。start 响应新增 `host_focus_untouched: true`。
 4. **兼容性**：需要 Hyprland Lua API `window_rule` 与 `mon:set_workspace`（本机 Hyprland 0.57.2 验证）；API 不可用时 fail-closed 返回错误，不退回抢焦点路径。
 
 ### 二、并发与测试加固
