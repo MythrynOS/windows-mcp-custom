@@ -434,75 +434,79 @@ def _find_nested_client(host_env: dict, host_sig: str, pid: int) -> str | None:
     return None
 
 
-def _focus_headless_workspace(host_env: dict, host_sig: str,
-                              output_name: str, workspace: str,
-                              debug: dict | None = None) -> bool:
-    """把宿主焦点切到离屏输出并选中其工作区，逐步校验（Hyprland dispatch 异步）。
+def _lua_str(value: object) -> str:
+    s = str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{s}"'
 
-    v1.6.1：用单次 hyprctl eval 在 compositor 内原子校验当前显示器后再派发，
-    避免两阶段之间宿主焦点被用户/其它事件抢走时把工作区切到宿主显示器或卡死。
-    每轮统一检查/补聚焦，旧版 Hyprland 无 eval 时回退 dispatch。"""
-    last: dict = {}
-    for _ in range(40):
+
+def _hyprctl_lua(host_env: dict, host_sig: str, code: str) -> str:
+    """执行 Hyprland Lua 并尽量返回结果；旧版无 repl 时回退 eval。"""
+    try:
+        return _host_hyprctl(host_env, host_sig, "repl", code).strip()
+    except Exception:
+        try:
+            return _host_hyprctl(host_env, host_sig, "eval", code).strip()
+        except Exception:
+            return ""
+
+
+def _set_headless_workspace_silent(host_env: dict, host_sig: str,
+                                   output_name: str, workspace: str) -> bool:
+    """静默切换离屏输出当前工作区：不聚焦该输出/显示器，也不改变宿主焦点。"""
+    code = (
+        f'local m = hl.get_monitor({_lua_str(output_name)}); '
+        'if not m then return "no-monitor" end; '
+        f'local ok, err = pcall(function() m:set_workspace({_lua_str(workspace)}) end); '
+        'if not ok then return "error:" .. tostring(err) end; return "ok"')
+    res = _hyprctl_lua(host_env, host_sig, code)
+    if res.lower().startswith("error:"):
+        return False
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
         try:
             mons = _host_monitors(host_env, host_sig)
-            focused = next((m for m in mons if m.get("focused")), None)
             mon = next((m for m in mons if m.get("name") == output_name), None)
             aw = (mon or {}).get("activeWorkspace") or {}
-            fname = (focused or {}).get("name")
-            aw_id = str(aw.get("id")) if aw.get("id") is not None else ""
-            aw_name = str(aw.get("name") or "")
-            last = {"focused": fname, "active_workspace": aw_id or aw_name}
-            if fname == output_name and (aw_id == str(workspace) or aw_name == str(workspace)):
+            if mon and (str(aw.get("id")) == str(workspace)
+                        or str(aw.get("name")) == str(workspace)):
                 return True
-            if fname == output_name:
-                code = (
-                    'local m = hl.get_active_monitor(); '
-                    f'if m and m.name == "{output_name}" then '
-                    f'hl.dispatch(hl.dsp.focus({{ workspace = "{workspace}", '
-                    'on_current_monitor = true })) end')
-            else:
-                code = (
-                    'local m = hl.get_active_monitor(); '
-                    f'if not (m and m.name == "{output_name}") then '
-                    f'hl.dispatch(hl.dsp.focus({{ monitor = "{output_name}" }})) end')
-            try:
-                _host_hyprctl(host_env, host_sig, "eval", code)
-            except Exception:
-                if fname == output_name:
-                    _host_hyprctl(host_env, host_sig, "dispatch",
-                                  f'hl.dsp.focus({{ workspace = "{workspace}" }})')
-                else:
-                    _host_hyprctl(host_env, host_sig, "dispatch",
-                                  f'hl.dsp.focus({{ monitor = "{output_name}" }})')
         except Exception:
             pass
-        time.sleep(0.05)
-    if debug is not None:
-        debug.update(last)
+        time.sleep(0.03)
     return False
 
 
-def _focus_headless_with_retry(host_env: dict, host_sig: str,
-                               output_name: str, workspace: str,
-                               debug: dict | None = None) -> bool:
-    """聚焦离屏输出工作区；Hyprland dispatch 偶发竞态时再试一次。"""
-    if _focus_headless_workspace(host_env, host_sig, output_name, workspace):
-        return True
-    return _focus_headless_workspace(host_env, host_sig, output_name, workspace, debug=debug)
+def _hidden_workspace_for(slot: int) -> str:
+    """宿主显示器上的临时隐藏工作区：先让嵌套窗口落在非活动工作区，再移到离屏输出。"""
+    return str(900000 + (os.getpid() % 100000) * 8 + int(slot))
 
 
-def _restore_active_workspace(host_env: dict, host_sig: str) -> None:
-    """启动/切换失败时把共享离屏输出切回当前活动会话的工作区，避免旧会话停渲染。"""
-    if _ACTIVE_NAME and _ACTIVE_NAME in _SESSIONS:
-        st = _SESSIONS[_ACTIVE_NAME]
-        out = st.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
-        ws = st.get("workspace")
-        if ws:
-            try:
-                _focus_headless_with_retry(host_env, host_sig, out, str(ws))
-            except Exception:
-                pass
+def _nested_rule_key(slot: int) -> str:
+    return f"{os.getpid()}_{int(slot)}"
+
+
+def _add_nested_window_rule(host_env: dict, host_sig: str, key: str,
+                            monitor: str, hidden_workspace: str) -> bool:
+    """临时规则：让新启动的嵌套 Hyprland 窗口静默落在宿主显示器隐藏工作区，不抢焦点。"""
+    code = (
+        'hl._lmcp_rules = hl._lmcp_rules or {}; '
+        f'hl._lmcp_rules[{_lua_str(key)}] = hl.window_rule({{ '
+        f'name = {_lua_str("lmcp-" + key)}, '
+        'match = { class = "^(aquamarine|Hyprland)$" }, '
+        f'monitor = {_lua_str(monitor)}, workspace = {_lua_str(hidden_workspace)}, '
+        'no_initial_focus = true, no_focus = true, focus_on_activate = false, '
+        'float = true }); return "ok"')
+    res = _hyprctl_lua(host_env, host_sig, code)
+    return "ok" in res.lower()
+
+
+def _remove_nested_window_rule(host_env: dict, host_sig: str, key: str) -> bool:
+    code = (
+        f'if hl._lmcp_rules and hl._lmcp_rules[{_lua_str(key)}] then '
+        f'pcall(function() hl._lmcp_rules[{_lua_str(key)}]:set_enabled(false) end); '
+        f'hl._lmcp_rules[{_lua_str(key)}] = nil; return "removed" end; return "none"')
+    res = _hyprctl_lua(host_env, host_sig, code)
+    return ("removed" in res) or ("none" in res) or (res.strip() == "ok")
 
 
 def _client_workspace_id(c: dict) -> str:
@@ -520,20 +524,6 @@ def _client_on_output(c: dict, mons: list[dict], output_name: str) -> bool:
         return True
     aw = out.get("activeWorkspace") or {}
     return str(_client_workspace_id(c)) == str(aw.get("id"))
-
-
-def _restore_host_focus(host_env: dict, host_sig: str,
-                        host_monitor: str | None, prev_active: str | None,
-                        host_addr: str | None = None) -> None:
-    try:
-        if host_monitor:
-            _host_hyprctl(host_env, host_sig, "dispatch",
-                          f'hl.dsp.focus({{ monitor = "{host_monitor}" }})')
-        if prev_active and prev_active != host_addr:
-            _host_hyprctl(host_env, host_sig, "dispatch",
-                          f'hl.dsp.focus({{ window = "address:{prev_active}" }})')
-    except Exception:
-        pass
 
 
 def _cleanup_runtime(runtime: str) -> None:
@@ -594,24 +584,12 @@ def _switch_impl(name: str | None) -> dict:
     st = _SESSIONS[raw]
     host_env = _HOST.get("env") or st.get("host_env") or {}
     host_sig = _HOST.get("sig") or st.get("host_sig") or ""
-    host_monitor = _HOST.get("monitor") or st.get("host_monitor")
-    prev_active = None
-    try:
-        prev = json.loads(_host_hyprctl(host_env, host_sig, "activewindow", "-j"))
-        prev_active = prev.get("address") if isinstance(prev, dict) else None
-    except Exception:
-        prev_active = None
     output_name = st.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
     workspace = str(st.get("workspace"))
-    focus_debug: dict = {}
-    if not _focus_headless_with_retry(host_env, host_sig, output_name, workspace,
-                                      debug=focus_debug):
-        _restore_active_workspace(host_env, host_sig)
+    if not _set_headless_workspace_silent(host_env, host_sig, output_name, workspace):
         return {"ok": False,
-                "error": f"切换会话 {raw!r} 失败：离屏输出/工作区聚焦校验失败",
-                "focus_debug": focus_debug,
+                "error": f"切换会话 {raw!r} 失败：无法静默切换离屏输出工作区（不抢宿主焦点）",
                 "active": _ACTIVE_NAME, "sessions": list(_SESSIONS)}
-    _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
     _apply_session_env(st)
     _STATE = st
     _ACTIVE_NAME = raw
@@ -676,13 +654,16 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
             prev_active = None
         host_monitor = _HOST.get("monitor")
         host_monitor_id = None
+        focused_monitor = None
         try:
             mons = _host_monitors(host_env, host_sig)
             # 忽略其它并发隔离会话的离屏输出，宿主显示器只选用户真实显示器。
             real_mons = [m for m in mons
                          if not _is_virtual_output(str(m.get("name") or ""))]
+            focused = next((m for m in real_mons if m.get("focused")), None)
+            if focused:
+                focused_monitor = focused.get("name")
             if not host_monitor or not any(m.get("name") == host_monitor for m in real_mons):
-                focused = next((m for m in real_mons if m.get("focused")), None)
                 chosen = focused or (real_mons[0] if real_mons else {})
                 host_monitor = chosen.get("name")
             host_monitor_id = next(
@@ -741,156 +722,167 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
                     _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
                 except Exception:
                     pass
-            _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
             return {"ok": False, "error": "宿主无法创建离屏 headless 输出（hyprctl output create headless 失败）"}
-        # 先把离屏输出及其工作区设为当前焦点，再启动嵌套 Hyprland：
-        # 这样嵌套窗口直接 map 在离屏输出上，不会出现在用户显示器。
-        focus_debug: dict = {}
-        if not _focus_headless_with_retry(host_env, host_sig, output_name, workspace,
-                                          debug=focus_debug):
-            _restore_active_workspace(host_env, host_sig)
+        # v1.6.4：全程不切宿主焦点/活动工作区。
+        # 1) 静默把离屏输出切到目标工作区；2) 临时窗口规则让嵌套 Hyprland 窗口先
+        #    落在当前宿主显示器的非活动隐藏工作区，再移到离屏输出目标工作区。
+        if not _set_headless_workspace_silent(host_env, host_sig, output_name, workspace):
             if created_output and not _SESSIONS:
                 try:
                     _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
                 except Exception:
                     pass
-            _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
-            return {"ok": False,
-                    "error": "无法把离屏输出设为当前工作区（hyprctl focus 校验失败）",
-                    "focus_debug": focus_debug}
-
+            return {"ok": False, "error": "无法静默设置离屏输出工作区（不抢宿主焦点）"}
+        hidden_workspace = _hidden_workspace_for(slot)
+        try:
+            existing_ws = {
+                str(w.get("id")) for w in json.loads(
+                    _host_hyprctl(host_env, host_sig, "workspaces", "-j"))
+                if isinstance(w, dict)}
+            while hidden_workspace in existing_ws:
+                hidden_workspace = str(int(hidden_workspace) + 1)
+        except Exception:
+            pass
+        rule_key = _nested_rule_key(slot)
+        rule_monitor = focused_monitor or host_monitor
+        if not rule_monitor or not _add_nested_window_rule(
+                host_env, host_sig, rule_key, rule_monitor, hidden_workspace):
+            if created_output and not _SESSIONS:
+                try:
+                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
+                except Exception:
+                    pass
+            return {"ok": False, "error": "无法添加静默放置窗口规则（Hyprland Lua window_rule 不可用）"}
+        rule_active = True
         runtime = _runtime_dir(slot)
-        if os.path.exists(runtime):
-            _cleanup_runtime(runtime)
-        os.makedirs(runtime, mode=0o700, exist_ok=True)
-        cfg = Path(runtime) / "hyprland.lua"
-        cfg.write_text(
-            f'hl.monitor({{ output = "", mode = "{int(width)}x{int(height)}", position = "auto", scale = 1 }})\n'
-            'hl.config({ xwayland = { enabled = false } })\n'
-            'hl.env("GNOME_ACCESSIBILITY", "1")\n'
-        )
-        log_path = Path(runtime) / "hyprland.log"
-        log = open(log_path, "wb")
-        env = dict(os.environ)
-        for k, v in host_env.items():
-            if v is not None:
-                env[k] = v
-        env.update({
-            "XDG_RUNTIME_DIR": runtime,
-            "WAYLAND_DISPLAY": host_wayland,
-            "AQ_LIBINPUT_NO_PLUGINS": "1",
-            "AQ_NO_MODIFIERS": "1",
-            "GNOME_ACCESSIBILITY": "1",
-        })
-        env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
-        env.pop("DISPLAY", None)
-        env.pop("SWAYSOCK", None)
-        proc = subprocess.Popen(
-            ["Hyprland", "--config", str(cfg)],
-            env=env, stdout=log, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, start_new_session=True,
-        )
-        log.close()
-        sig = None
-        sock = None
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            hypr_dir = Path(runtime) / "hypr"
-            if hypr_dir.is_dir():
-                for d in hypr_dir.iterdir():
-                    s = d / ".socket.sock"
-                    if s.exists():
-                        sig, sock = d.name, s
-                        break
-            if sig:
-                break
-            time.sleep(0.08)
-        if not sig:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            if created_output and not _SESSIONS:
-                try:
-                    _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
-                except Exception:
-                    pass
-            _cleanup_runtime(runtime)
-            _restore_active_workspace(host_env, host_sig)
-            _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
-            try:
-                tail = log_path.read_text(errors="replace")[-800:]
-            except OSError:
-                tail = ""
-            return {"ok": False, "error": "隔离 Hyprland 启动失败（未出现 IPC socket）", "log_tail": tail}
+        proc = None
 
-        # 把嵌套 Hyprland 的宿主窗口移到离屏 headless 显示器的工作区；校验它确实
-        # 落在离屏输出上（Hyprland dispatch 异步 + 焦点竞态曾把窗口落回宿主显示器）。
-        host_addr = None
-        for _ in range(40):
-            host_addr = _find_nested_client(host_env, host_sig, proc.pid)
-            if host_addr:
-                break
-            time.sleep(0.05)
-        hidden = False
-        if host_addr:
-            for attempt in range(8):
-                mons = _host_monitors(host_env, host_sig)
-                if not any(m.get("name") == output_name for m in mons):
-                    break
-                if attempt == 0 or not hidden:
+        def _cleanup_failed_start() -> None:
+            nonlocal rule_active
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
                     try:
-                        _focus_headless_workspace(host_env, host_sig, output_name, workspace)
-                        _host_hyprctl(host_env, host_sig, "dispatch",
-                                      f'hl.dsp.window.float({{ action = "on", window = "address:{host_addr}" }})')
-                        _host_hyprctl(host_env, host_sig, "dispatch",
-                                      f'hl.dsp.window.resize({{ x = {int(width)}, y = {int(height)}, relative = false, window = "address:{host_addr}" }})')
-                        _host_hyprctl(host_env, host_sig, "dispatch",
-                                      f'hl.dsp.window.move({{ workspace = "{workspace}", follow = false, window = "address:{host_addr}" }})')
+                        proc.kill()
                     except Exception:
                         pass
-                    time.sleep(0.08)
-                mons = _host_monitors(host_env, host_sig)
-                clients = _host_clients(host_env, host_sig)
-                c = next((x for x in clients if isinstance(x, dict)
-                          and str(x.get("address") or "").lower() == str(host_addr).lower()), None)
-                if (c and _client_on_output(c, mons, output_name)
-                        and _client_workspace_id(c) == str(workspace)):
-                    hidden = True
-                    break
-        if not hidden:
-            # 绝不把 AI 窗口留在用户显示器：清理并中止启动。
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            if rule_active:
+                _remove_nested_window_rule(host_env, host_sig, rule_key)
+                rule_active = False
             if created_output and not _SESSIONS:
                 try:
                     _host_hyprctl(host_env, host_sig, "output", "remove", output_name)
                 except Exception:
                     pass
             _cleanup_runtime(runtime)
-            _restore_active_workspace(host_env, host_sig)
-            _restore_host_focus(host_env, host_sig, host_monitor, prev_active, host_addr)
-            return {"ok": False, "error": "无法把嵌套 Hyprland 窗口移到离屏输出（已中止，避免遮挡宿主桌面）"}
-        _restore_host_focus(host_env, host_sig, host_monitor, prev_active, host_addr)
 
+        try:
+            if os.path.exists(runtime):
+                _cleanup_runtime(runtime)
+            os.makedirs(runtime, mode=0o700, exist_ok=True)
+            cfg = Path(runtime) / "hyprland.lua"
+            cfg.write_text(
+                f'hl.monitor({{ output = "", mode = "{int(width)}x{int(height)}", position = "auto", scale = 1 }})\n'
+                'hl.config({ xwayland = { enabled = false } })\n'
+                'hl.env("GNOME_ACCESSIBILITY", "1")\n'
+            )
+            log_path = Path(runtime) / "hyprland.log"
+            log = open(log_path, "wb")
+            env = dict(os.environ)
+            for k, v in host_env.items():
+                if v is not None:
+                    env[k] = v
+            env.update({
+                "XDG_RUNTIME_DIR": runtime,
+                "WAYLAND_DISPLAY": host_wayland,
+                "AQ_LIBINPUT_NO_PLUGINS": "1",
+                "AQ_NO_MODIFIERS": "1",
+                "GNOME_ACCESSIBILITY": "1",
+            })
+            env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+            env.pop("DISPLAY", None)
+            env.pop("SWAYSOCK", None)
+            proc = subprocess.Popen(
+                ["Hyprland", "--config", str(cfg)],
+                env=env, stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )
+            log.close()
+            sig = None
+            sock = None
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                hypr_dir = Path(runtime) / "hypr"
+                if hypr_dir.is_dir():
+                    for d in hypr_dir.iterdir():
+                        s = d / ".socket.sock"
+                        if s.exists():
+                            sig, sock = d.name, s
+                            break
+                if sig:
+                    break
+                time.sleep(0.08)
+            if not sig:
+                try:
+                    tail = log_path.read_text(errors="replace")[-800:]
+                except OSError:
+                    tail = ""
+                _cleanup_failed_start()
+                return {"ok": False, "error": "隔离 Hyprland 启动失败（未出现 IPC socket）", "log_tail": tail}
+
+            # 嵌套窗口由临时规则静默落在宿主隐藏工作区；找到后立即移除规则，
+            # 再用显式 window 地址移到离屏输出目标工作区（不跟随、不聚焦）。
+            host_addr = None
+            for _ in range(40):
+                host_addr = _find_nested_client(host_env, host_sig, proc.pid)
+                if host_addr:
+                    break
+                time.sleep(0.05)
+            hidden = False
+            if host_addr:
+                if _remove_nested_window_rule(host_env, host_sig, rule_key):
+                    rule_active = False
+                for attempt in range(8):
+                    mons = _host_monitors(host_env, host_sig)
+                    if not any(m.get("name") == output_name for m in mons):
+                        break
+                    if attempt == 0 or not hidden:
+                        try:
+                            _host_hyprctl(host_env, host_sig, "dispatch",
+                                          f'hl.dsp.window.float({{ action = "on", window = "address:{host_addr}" }})')
+                            _host_hyprctl(host_env, host_sig, "dispatch",
+                                          f'hl.dsp.window.resize({{ x = {int(width)}, y = {int(height)}, relative = false, window = "address:{host_addr}" }})')
+                            _host_hyprctl(host_env, host_sig, "dispatch",
+                                          f'hl.dsp.window.move({{ workspace = "{workspace}", follow = false, window = "address:{host_addr}" }})')
+                        except Exception:
+                            pass
+                        time.sleep(0.08)
+                    mons = _host_monitors(host_env, host_sig)
+                    clients = _host_clients(host_env, host_sig)
+                    c = next((x for x in clients if isinstance(x, dict)
+                              and str(x.get("address") or "").lower() == str(host_addr).lower()), None)
+                    if (c and _client_on_output(c, mons, output_name)
+                            and _client_workspace_id(c) == str(workspace)):
+                        hidden = True
+                        break
+            if not hidden:
+                # 绝不把 AI 窗口留在用户显示器：清理并中止启动（不触碰宿主焦点）。
+                _cleanup_failed_start()
+                return {"ok": False, "error": "无法把嵌套 Hyprland 窗口移到离屏输出（已中止，避免遮挡宿主桌面）"}
+        except Exception as exc:  # noqa: BLE001
+            _cleanup_failed_start()
+            return {"ok": False, "error": f"隔离会话启动异常: {type(exc).__name__}: {exc}"}
+        finally:
+            if rule_active:
+                _remove_nested_window_rule(host_env, host_sig, rule_key)
+                rule_active = False
         st = dict(_EMPTY_STATE)
         st.update({
             "active": True,
@@ -924,7 +916,8 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
         except Exception:
             size = [int(width), int(height)]
         st["size"] = size
-        return {"ok": True, **status(), "hidden": hidden, "host_focus_restored": bool(prev_active and host_addr)}
+        return {"ok": True, **status(), "hidden": hidden, "host_focus_untouched": True,
+                "host_focus_restored": bool(prev_active and host_addr)}
 
 def stop(name: str | None = None, all: bool = False) -> dict:
     """停止指定/当前隔离会话并恢复宿主环境（跨进程串行）。

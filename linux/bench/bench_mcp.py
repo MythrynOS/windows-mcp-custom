@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.6.3 隔离会话端到端基准与回归测试。
+"""Linux-MCP v1.6.4 隔离会话端到端基准与回归测试。
 
 在 `desktop_session(start)` 隔离 Hyprland 里启动 foot/zenity，真实走 MCP stdio
 验证终端输入（auto 粘贴 / 强制逐字 / 特殊字符 / 中文 / 长命令 / ctrl+c 恢复 /
@@ -147,6 +147,55 @@ def med(rows: list[dict]) -> float:
     return round(statistics.median(vals), 1) if vals else 0.0
 
 
+async def hypr_json(*args, env: dict | None = None):
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "hyprctl", *args, env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await proc.communicate()
+        return json.loads(out.decode(errors="replace") or "{}")
+    except Exception:
+        return None
+
+
+async def focus_snapshot(env: dict | None = None):
+    aw, ws, mons = await asyncio.gather(
+        hypr_json("activewindow", "-j", env=env),
+        hypr_json("activeworkspace", "-j", env=env),
+        hypr_json("monitors", "-j", env=env))
+    aw = aw if isinstance(aw, dict) else {}
+    ws = ws if isinstance(ws, dict) else {}
+    focused = None
+    if isinstance(mons, list):
+        focused = next((m.get("name") for m in mons
+                        if isinstance(m, dict) and m.get("focused")), None)
+    return {"aw_addr": aw.get("address"), "aw_class": aw.get("class"),
+            "ws": ws.get("id"), "focused_monitor": focused}
+
+
+def focus_stolen(samples: list[dict], workspace: object = None) -> bool:
+    for s in samples:
+        if str(s.get("focused_monitor") or "").startswith("LMCP-AI-"):
+            return True
+        if workspace is not None and str(s.get("ws")) == str(workspace):
+            return True
+        if s.get("aw_class") in ("aquamarine", "Hyprland"):
+            return True
+    return False
+
+
+async def poll_focus(stop_evt: asyncio.Event, env: dict | None = None) -> list[dict]:
+    samples: list[dict] = []
+    last = None
+    while not stop_evt.is_set():
+        cur = await focus_snapshot(env=env)
+        if cur != last:
+            samples.append(cur)
+            last = cur
+        await asyncio.sleep(0.015)
+    return samples
+
+
 async def run_case(session, text: str, file: str, expect: str,
                    extra: dict | None = None, clear: bool = False) -> dict:
     rm(file)
@@ -205,16 +254,28 @@ async def main() -> int:
     async with stdio_client(StdioServerParameters(command=bin_path, args=[], env=env)) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
+            start_stop = asyncio.Event()
+            start_poll = asyncio.create_task(poll_focus(start_stop))
+            await asyncio.sleep(0.03)
             ms, st, err = await call(session, "desktop_session", {"action": "start", "width": 1280, "height": 720})
+            await asyncio.sleep(0.15)
+            start_stop.set()
+            start_focus = await start_poll
+            out["host_focus_samples_start"] = start_focus
             out["start"] = {"ms": ms, "data": st, "err": err}
             started = bool(isinstance(st, dict) and st.get("ok"))
             check("desktop_session start", started, str(st)[:160])
+            if started:
+                check("desktop_session start keeps host focus",
+                      not focus_stolen(start_focus, st.get("workspace"))
+                      and st.get("host_focus_untouched") is True,
+                      f"samples={start_focus} untouched={st.get('host_focus_untouched')} ws={st.get('workspace')}"[:300])
             if not started:
                 # 关键安全边界：start 失败时绝不能继续在宿主桌面执行输入/点击。
                 await call(session, "desktop_session", {"action": "stop"})
                 mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
                 out["host_monitors_after"] = mons
-                print("\n=== Linux-MCP v1.6.3 bench ===")
+                print("\n=== Linux-MCP v1.6.4 bench ===")
                 print(f"FAIL: desktop_session start failed; aborted before touching host: {str(st)[:300]}")
                 if args.json:
                     Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -446,13 +507,25 @@ async def main() -> int:
                         env_in["WAYLAND_DISPLAY"] = st_outer["wayland_display"]
                         env_in["HYPRLAND_INSTANCE_SIGNATURE"] = st_outer["hyprland_sig"]
                     env_in.pop("LINUX_MCP_AUTO_ISOLATE", None)
+                    env_focus = dict(os.environ)
+                    if isinstance(st_outer, dict) and st_outer.get("active"):
+                        env_focus["XDG_RUNTIME_DIR"] = st_outer["runtime_dir"]
+                        env_focus["WAYLAND_DISPLAY"] = st_outer["wayland_display"]
+                        env_focus["HYPRLAND_INSTANCE_SIGNATURE"] = st_outer["hyprland_sig"]
                     async with stdio_client(StdioServerParameters(command=bin_path, args=[], env=env_in)) as (ir, iw):
                         async with ClientSession(ir, iw) as inner:
                             await inner.initialize()
                             ms, ist, err = await call(inner, "desktop_session", {"action": "status"})
+                            inner_stop = asyncio.Event()
+                            inner_poll = asyncio.create_task(poll_focus(inner_stop, env=env_focus))
+                            await asyncio.sleep(0.03)
                             ms, ids, err = await call(inner, "desktop_state", {})
+                            await asyncio.sleep(0.15)
+                            inner_stop.set()
+                            inner_focus = await inner_poll
                             isess = (ids or {}).get("session", {}) if isinstance(ids, dict) else {}
-                            out["auto_isolate"] = {"before": ist, "state_session": isess}
+                            out["auto_isolate"] = {"before": ist, "state_session": isess,
+                                                   "focus_samples": inner_focus}
                             check("default auto-isolate gate",
                                   bool(isinstance(ist, dict) and ist.get("mode") == "host"
                                        and ist.get("auto_isolate") is True and ist.get("host_opt_in") is False
@@ -460,6 +533,9 @@ async def main() -> int:
                                        and isess.get("mode") == "isolated"
                                        and isess.get("auto_isolate") is True and isess.get("host_opt_in") is False),
                                   f"before={ist} after={isess}"[:240])
+                            check("auto-isolate start keeps host focus",
+                                  not focus_stolen(inner_focus, isess.get("workspace")),
+                                  f"samples={inner_focus} ws={isess.get('workspace')}"[:300])
                             await call(inner, "desktop_session", {"action": "stop"})
                     env_bad = dict(os.environ)
                     env_bad["PATH"] = "/nonexistent"
@@ -474,6 +550,53 @@ async def main() -> int:
                                        and "ISOLATION_REQUIRED" in str(bres.get("error", ""))
                                        and bres.get("isolation") == "required"),
                                   str(bres)[:240])
+                    if not args.quick:
+                        async def _mp_worker(idx: int):
+                            async with stdio_client(StdioServerParameters(
+                                    command=bin_path, args=[], env=env_in)) as (mr, mw):
+                                async with ClientSession(mr, mw) as ms_:
+                                    await ms_.initialize()
+                                    ms_t, ds_, err_ = await call(ms_, "desktop_state", {})
+                                    sess_ = (ds_ or {}).get("session", {}) if isinstance(ds_, dict) else {}
+                                    ok_ = bool(isinstance(ds_, dict) and ds_.get("ok") is not False
+                                               and sess_.get("active") is True
+                                               and sess_.get("mode") == "isolated")
+                                    await call(ms_, "desktop_session", {"action": "stop", "all": True})
+                                    return {"idx": idx, "ok": ok_, "ms": ms_t,
+                                            "pid": sess_.get("pid"),
+                                            "headless_output": sess_.get("headless_output"),
+                                            "workspace": sess_.get("workspace"),
+                                            "error": err_ or (ds_.get("error") if isinstance(ds_, dict) else None)}
+
+                        mp_before = await hypr_json("monitors", "-j", env=env_focus)
+                        mp_before_names = ([m.get("name") for m in mp_before if isinstance(m, dict)]
+                                           if isinstance(mp_before, list) else [])
+                        mp_stop = asyncio.Event()
+                        mp_poll = asyncio.create_task(poll_focus(mp_stop, env=env_focus))
+                        await asyncio.sleep(0.03)
+                        mp_res = await asyncio.gather(*[_mp_worker(i) for i in range(3)],
+                                                      return_exceptions=True)
+                        await asyncio.sleep(0.2)
+                        mp_stop.set()
+                        mp_focus = await mp_poll
+                        rows = [r for r in mp_res if isinstance(r, dict)]
+                        outs = {r.get("headless_output") for r in rows}
+                        wss = {str(r.get("workspace")) for r in rows}
+                        mp_mons = await hypr_json("monitors", "-j", env=env_focus)
+                        mp_names = ([m.get("name") for m in mp_mons if isinstance(m, dict)]
+                                    if isinstance(mp_mons, list) else [])
+                        out["multi_process_auto"] = {"workers": rows, "focus_samples": mp_focus,
+                                                     "outer_monitors_before": mp_before_names,
+                                                     "outer_monitors_after": mp_names}
+                        check("multi-process auto-isolate concurrent",
+                              len(rows) == 3 and all(r.get("ok") for r in rows)
+                              and len(outs) == 3 and len(wss) == 3
+                              and all(x and str(x).startswith("LMCP-AI-") for x in outs)
+                              and not focus_stolen(mp_focus)
+                              and not any(str(s.get("ws")) in wss for s in mp_focus)
+                              and mp_names == mp_before_names
+                              and not any(str(n).startswith("LMCP-AI-") for n in mp_names),
+                              f"rows={rows} outs={outs} wss={wss} focus={mp_focus} mons={mp_names}"[:300])
                 except Exception as exc:  # noqa: BLE001
                     check("default auto-isolate gate", False, f"{type(exc).__name__}: {exc}")
             finally:
@@ -490,6 +613,9 @@ async def main() -> int:
             if not args.quick:
                 # 同进程多命名会话：共享离屏输出、独立 runtime/工作区，可切换/单独停止
                 try:
+                    ms_stop = asyncio.Event()
+                    ms_poll = asyncio.create_task(poll_focus(ms_stop))
+                    await asyncio.sleep(0.03)
                     ms, m1, err = await call(session, "desktop_session", {"action": "start", "name": "ms-a"})
                     ms, m2, err = await call(session, "desktop_session", {"action": "start", "name": "ms-b"})
                     msess = (m2 or {}).get("sessions") or [] if isinstance(m2, dict) else []
@@ -501,9 +627,18 @@ async def main() -> int:
                                and len({s.get("headless_output") for s in msess}) == 1),
                           f"name={m2.get('name') if isinstance(m2, dict) else None} sessions={msess}"[:220])
                     ms, msw, err = await call(session, "desktop_session", {"action": "switch", "name": "ms-a"})
+                    await asyncio.sleep(0.15)
+                    ms_stop.set()
+                    ms_focus = await ms_poll
+                    out["multi_session_focus_samples"] = ms_focus
                     check("multi-session switch",
                           bool(isinstance(msw, dict) and msw.get("ok") and msw.get("name") == "ms-a"
                                and msw.get("active") is True), str(msw)[:160])
+                    ms_ws = {str(s.get("workspace")) for s in msess}
+                    check("multi-session start/switch keeps host focus",
+                          not focus_stolen(ms_focus)
+                          and not any(str(s.get("ws")) in ms_ws for s in ms_focus),
+                          f"samples={ms_focus} workspaces={sorted(ms_ws)}"[:300])
                     ms, msh, err = await call(session, "desktop_session", {"action": "switch", "name": "host"})
                     check("multi-session switch host keeps sessions",
                           bool(isinstance(msh, dict) and msh.get("ok") and msh.get("mode") == "host"
@@ -537,7 +672,7 @@ async def main() -> int:
         if not all(r.get("ok") and r.get("match") for r in rows):
             failures.append(f"input:{name}")
 
-    print("\n=== Linux-MCP v1.6.3 bench ===")
+    print("\n=== Linux-MCP v1.6.4 bench ===")
     for name, rows in out["runs"].items():
         if name == "paste_explicit_ctrl":
             print(f"{name:28s} ms={med(rows):7.1f} (expected rejected)")

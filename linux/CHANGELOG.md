@@ -3,6 +3,32 @@
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
 > 所有「实测」均为本机（Arch + Hyprland 0.57.2 + Wayland，1920×1080，2x 缩放）真机数据。
 
+## linux-v1.6.4 · 2027-01-02（静默放置消除启动/切换焦点抢占 + 多进程并发自动隔离 + soak 清理加固）
+
+v1.6.3 让隔离桌面默认生效，但启动/切换仍需先聚焦宿主上的 `LMCP-AI-*` 离屏输出/工作区再恢复宿主焦点，实测会短暂抢占宿主 focused monitor/activeworkspace（约 0.3–0.6s）。本轮改为全程不触碰宿主焦点的静默放置，并补齐多进程并发自动隔离验证与测试脚本清理。
+
+### 一、静默放置（`session.py`）
+
+1. **静默切换离屏工作区**：新增 `_set_headless_workspace_silent()`，通过 Hyprland Lua `mon:set_workspace(...)` 直接设置 `LMCP-AI-*` 离屏输出的当前工作区并轮询校验；不聚焦该输出/显示器、不改变宿主 `activewindow`/`activeworkspace`/`focused monitor`。`_switch_impl` 只调用它切换命名会话；失败返回错误且不改变活动会话/状态。
+2. **隐藏窗口规则 + 显式移动**：`_start_impl` 先在当前聚焦的真实显示器上选非活动隐藏工作区（`900000 + pid%100000*8 + slot`，避开已有工作区），用临时 `hl.window_rule`（匹配 `^(aquamarine|Hyprland)$`、`monitor=当前真实显示器`、`workspace=隐藏工作区`、`no_initial_focus/no_focus/focus_on_activate=false/float=true`）让嵌套 Hyprland 窗口静默落在隐藏工作区；找到宿主窗口后立即 `set_enabled(false)` 移除规则，再用显式 `window=address:...` 的 float/resize/move（`follow=false`）移到离屏输出目标工作区并校验 `_client_on_output` + workspace。
+3. **全程不 focus / 不 restore**：移除旧 `_focus_headless_workspace` / `_focus_headless_with_retry` / `_restore_active_workspace` / `_restore_host_focus`；启动/切换/失败清理不再调用任何 focus/restore dispatch。失败时只终止嵌套进程、清 runtime、禁用规则、移除离屏输出，绝不把窗口留在用户显示器，也不触碰宿主焦点。start 响应新增 `host_focus_untouched: true`。
+4. **兼容性**：需要 Hyprland Lua API `window_rule` 与 `mon:set_workspace`（本机 Hyprland 0.57.2 验证）；API 不可用时 fail-closed 返回错误，不退回抢焦点路径。
+
+### 二、并发与测试加固
+
+- `bench/bench_mcp.py` 新增焦点稳定性断言：`desktop_session start keeps host focus`、`auto-isolate start keeps host focus`、`multi-session start/switch keeps host focus`、`multi-process auto-isolate concurrent`（隔离外层内 3 个 MCP 进程并发自动隔离，各自唯一 `LMCP-AI-*` 输出与工作区，外层焦点不变，结束后外层显示器恢复且无 `LMCP-AI-*` 残留）。
+- `bench/soak_mcp.py`：`mkdtemp` 后的清理移入 `finally`（MCP 启动失败也不残留 workdir）；`temp_entries()` 覆盖 `lmcpai*` / `lmcp-soak-*` / `lmcp-bench-*`。
+- `selftest.py`：更新会话失败回切故障注入为静默切换 helper 失败路径；新增「静默放置与隐藏窗口规则（v1.6.4）」检查 helper 不调用 focus dispatch、错误返回 False、隐藏/隔离工作区不冲突。
+
+### 三、验证
+
+- `selftest` **38/38 PASS**。
+- quick `bench_mcp.py --quick` **60.5s / 26 checks PASS**（含新增焦点稳定性检查）。
+- 完整 `bench_mcp.py` **102.6s / 35 checks PASS**（含 `multi-process auto-isolate concurrent` 与全部焦点稳定性断言，宿主仅 `HDMI-A-1`、无残留）；`soak_mcp.py --iterations 60 --session-churn 4` **27.4s / 20 checks PASS**（churn 4 轮、foot 存活、宿主仅 `HDMI-A-1`、无进程/临时目录残留、RSS 收敛）。
+- **Capy 端到端**：清理旧 MCP 子进程后新进程 PID 1370579；`desktop_session(status)` 返回 `auto_isolate:true, host_opt_in:false`；真实调用 `desktop_state` 自动启动隔离会话（`active:true, mode:isolated, hidden_on_host:true, headless_output:LMCP-AI-1370579, workspace:565632`），全程每 20ms 轮询宿主焦点仅见 `capy/ws 4/HDMI-A-1` 无变化；`desktop_session(stop, all=true)` 后宿主恢复仅 `HDMI-A-1`、无残留。
+- **DSH**：活动 profile 仍只有 `mcp-linux-desktop` 且 `LINUX_MCP_AUTO_ISOLATE=1`；重写 profile 触发 DSH 于 22:44:18 重启 MCP 子进程（PID 1366024，晚于 22:42:56 部署代码；日志 22:44:20 启动 `linux-desktop`）；同一二进制/env 的本地 stdio 验证 22 tools/instructions/status 通过（未在 DSH 会话里直接发工具调用，避免打扰用户会话）。
+- **多进程并发与资源**：Capy 按线程/回合 spawn 多个 MCP 子进程（重启前 4 个）；空闲进程 RSS 约 5MB，未调用桌面工具不启动嵌套 Hyprland；完整 bench 的 3 进程并发自动隔离检查通过（各自唯一 `LMCP-AI-*` 输出/工作区、外层焦点不变、stop 后清空）。
+
 ## linux-v1.6.3 · 2027-01-02（默认隔离桌面门控 + 宿主 opt-in；Capy/DSH 默认不再触碰宿主界面）
 
 用户反馈：控制电脑时仍有时会控制到自己的界面/无法操作电脑，怀疑 Capy 加载了别的控制端。排查确认 Capy 仅配置一个控制 MCP（key `linux-desktop`，stdio 命令指向本仓库部署二进制，22 tools），DSH 活动 profile 也只有 `mcp-linux-desktop`；根因是隔离桌面一直是显式 opt-in：新线程/新 MCP 进程默认处于 host 模式，模型不主动调用 `desktop_session(start)` 时所有工具直接操作宿主桌面。

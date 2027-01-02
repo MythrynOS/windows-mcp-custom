@@ -765,9 +765,7 @@ def _session_failover_v161():
     orig_sessions = session._SESSIONS
     orig_active = session._ACTIVE_NAME
     orig_state = session._STATE
-    orig_focus = session._focus_headless_workspace
-    orig_restore = session._restore_active_workspace
-    orig_restore_focus = session._restore_host_focus
+    orig_silent = session._set_headless_workspace_silent
     orig_hypr = session._host_hyprctl
     try:
         old = {"headless_output": "LMCP-AI-999", "workspace": "123"}
@@ -776,29 +774,18 @@ def _session_failover_v161():
         session._SESSIONS = {"old": old, "bad": bad}
         session._ACTIVE_NAME = "old"
         session._STATE = old
-        session._focus_headless_workspace = (
-            lambda env, sig, out, ws: calls.append((out, ws)) or True)
-        session._restore_active_workspace({}, "sig")
-        assert calls == [("LMCP-AI-999", "123")], calls
-        session._focus_headless_workspace = (
-            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("focus boom")))
-        session._restore_active_workspace({}, "sig")
-        session._focus_headless_workspace = lambda *a, **k: False
         session._host_hyprctl = lambda *a, **k: "{}"
-        restored = []
-        session._restore_active_workspace = lambda *a, **k: restored.append(a)
-        session._restore_host_focus = lambda *a, **k: None
+        session._set_headless_workspace_silent = (
+            lambda env, sig, out, ws: calls.append((out, ws)) or False)
         r = session._switch_impl("bad")
-        assert r.get("ok") is False and restored and session._ACTIVE_NAME == "old", r
-        assert session._STATE is old, session._STATE
-        return "失败回切聚焦旧会话工作区；focus 异常被吞；switch 失败调用回切且活动会话不变"
+        assert r.get("ok") is False and calls == [("LMCP-AI-999", "456")], r
+        assert session._ACTIVE_NAME == "old" and session._STATE is old, (session._ACTIVE_NAME, session._STATE)
+        return "静默切换 helper 失败时返回错误、不改变活动会话/状态（全程不触碰宿主焦点）"
     finally:
         session._SESSIONS = orig_sessions
         session._ACTIVE_NAME = orig_active
         session._STATE = orig_state
-        session._focus_headless_workspace = orig_focus
-        session._restore_active_workspace = orig_restore
-        session._restore_host_focus = orig_restore_focus
+        session._set_headless_workspace_silent = orig_silent
         session._host_hyprctl = orig_hypr
 
 
@@ -884,6 +871,48 @@ def _auto_isolate_v163():
 
 
 check("默认隔离桌面门控（v1.6.3）", _auto_isolate_v163)
+
+
+def _silent_placement_v164():
+    orig_hypr = session._host_hyprctl
+    orig_monitors = session._host_monitors
+    try:
+        calls = []
+        mons = [{"name": "LMCP-AI-1", "focused": False,
+                 "activeWorkspace": {"id": 12345, "name": "12345"}}]
+
+        def fake_hypr(env, sig, *args):
+            calls.append(args)
+            cmd = args[0] if args else ""
+            if cmd == "repl" and len(args) > 1:
+                code = args[1]
+                if "set_enabled(false)" in code:
+                    return "removed"
+                return "ok"
+            if cmd == "eval":
+                return "ok"
+            return "ok"
+
+        session._host_monitors = lambda env, sig: mons
+        session._host_hyprctl = fake_hypr
+        assert session._set_headless_workspace_silent({}, "sig", "LMCP-AI-1", "12345") is True
+        assert session._add_nested_window_rule({}, "sig", "k", "HDMI-A-1", "999") is True
+        assert session._remove_nested_window_rule({}, "sig", "k") is True
+        flat = " ".join(" ".join(str(x) for x in a) for a in calls)
+        assert not any(a and a[0] == "dispatch" for a in calls), calls
+        assert "hl.dsp.focus" not in flat and "focus({" not in flat, flat
+        session._host_hyprctl = lambda env, sig, *a: "error: boom" if a and a[0] == "repl" else "ok"
+        assert session._set_headless_workspace_silent({}, "sig", "LMCP-AI-1", "12345") is False
+        assert session._hidden_workspace_for(0) != session._workspace_for(0)
+        assert session._hidden_workspace_for(0) != session._hidden_workspace_for(1)
+        assert session._lua_str('a"b\\c') == '"a\\"b\\\\c"'
+        return "静默工作区切换/隐藏窗口规则均不调用 focus；错误返回 False；隐藏工作区与隔离工作区不冲突"
+    finally:
+        session._host_hyprctl = orig_hypr
+        session._host_monitors = orig_monitors
+
+
+check("静默放置与隐藏窗口规则（v1.6.4）", _silent_placement_v164)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]

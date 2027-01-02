@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.3**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak + LibreOffice Calc 表格动作 + 默认隔离桌面门控/宿主 opt-in）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.4**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak + LibreOffice Calc 表格动作 + 默认隔离桌面门控/宿主 opt-in + 静默放置不抢宿主焦点/多进程并发自动隔离）。
 
 ## 架构映射（Windows → Linux）
 
@@ -213,7 +213,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
    - 本进程环境切到嵌套会话（`XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE`），所有现有 MCP 工具（`batch`、`click_text`、`read_ocr`、`read_a11y`、`visual_*`、`clipboard_*`、`launch_app`、`screenshot`、`window_state`…）无需改动即可在隔离桌面内工作；`user_activity` 在隔离会话中自动停用，用户可在宿主桌面同时操作，互不干扰。
    - `desktop_session(action="stop")` 杀掉嵌套 Hyprland 及其应用、移除 `LMCP-AI-<pid>` 离屏输出、恢复宿主环境；`desktop_state` 返回 `session`（`mode: isolated/host`、`pid`、`session_id`、`runtime_dir`、`size`、`headless_output`、`workspace`）。
    - 真机验证：隔离会话内 `launch_app("foot ...")` → 窗口出现在嵌套 Hyprland；`batch` 的 `type`/`key`、`screen.shoot`（`grim`）、`clipboard_set/get`、`input.socket_ok`、`read_ocr(source="ocr")` 全部通过；`stop` 后宿主环境/焦点/显示器恢复，无残留进程或 `LMCP-AI` 输出。
-   - 边界：需要宿主也是 Hyprland；启动瞬间仍会短暂抢焦点约 0.3s（用户活跃时 start 返回 `[USER_INTERRUPTED]`）；v1.5.7 起每个 MCP 进程使用唯一离屏输出/工作区，可多进程并发；v1.6.0 起同一进程也支持多个命名隔离会话（共享离屏输出、各自独立 runtime/工作区/应用，见下节）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
+   - 边界：需要宿主也是 Hyprland；v1.5.6 时期启动瞬间仍会短暂抢焦点约 0.3s（用户活跃时 start 返回 `[USER_INTERRUPTED]`；**v1.6.4 起已改为静默放置，不再抢宿主焦点**，见下）；v1.5.7 起每个 MCP 进程使用唯一离屏输出/工作区，可多进程并发；v1.6.0 起同一进程也支持多个命名隔离会话（共享离屏输出、各自独立 runtime/工作区/应用，见下节）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
 
 ### 终端命令行输入实测与根因修复（v1.5.6）
 
@@ -247,7 +247,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **启停提速与协作守卫**：stop 不再把僵尸当存活并主动 reap，典型 0.07–1.1s（旧版固定 2.53s）；用户正在操作物理键鼠时 `desktop_session(start)` 返回 `[USER_INTERRUPTED]` 不抢焦点。
 - **终端键位细分/防呆**：xterm/uxterm/rxvt/urxvt 自动 Shift+Insert（`shift_insert`），其余终端 Ctrl+Shift+V；终端里显式 `modifier:"ctrl"` 直接报错并提示键位，不再静默污染输入；foot 实测 `shift_insert`、多行粘贴 `M1\nM2` 通过。
 - **仓库内基准/回归**：`linux/.venv/bin/python linux/bench/bench_mcp.py --quick`（13.0s）或完整模式（44.2s，12 项 checks），在隔离会话中真实走 MCP stdio，逐项校验文件/输出并检查宿主显示器与残留，失败退出码非 0。完整模式实测：终端 auto 短/长/特殊/中文 300.8/303.1/301.0/299.0ms（强制逐字 1277.9/3310.6/1448.3/1297.1ms）；`ctrl+c` 后 303.9ms；`screenshot` 38.4ms；`read_a11y` zenity 345.7ms；`click_text` OCR 429.5ms；`selftest` **26/26 PASS**。
-- 边界：本机未安装 xterm，shift_insert 映射由单测 + foot 显式 shift_insert 验证；`read_ocr` 仍 1.2–2.4s（P1 已在 v1.5.8 优化）；start 瞬间仍短暂抢焦点约 0.3s；同一进程同时只维护一个隔离会话（v1.6.0 起支持多命名会话）。
+- 边界：本机未安装 xterm，shift_insert 映射由单测 + foot 显式 shift_insert 验证；`read_ocr` 仍 1.2–2.4s（P1 已在 v1.5.8 优化）；start 瞬间曾短暂抢焦点约 0.3s（**v1.6.4 起已改为静默放置**）；同一进程同时只维护一个隔离会话（v1.6.0 起支持多命名会话）。
 
 ### OCR 语言快路径、会话聚焦原子化与 soak（v1.6.1）
 
@@ -275,6 +275,16 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 
 - 本机可用：`/usr/bin/soffice`（LibreOffice 26.8.3.1）；系统 `python3`（3.14）可 `import uno`；但项目 `.venv` 是 Python 3.13，无法导入系统 3.14 的 pyuno 扩展；且当前没有带 `--accept` UNO socket 的 soffice 实例，新建隔离 profile 启动 Calc 还会弹首次启动向导（`--nofirststartwizard` 实测仍出现）。
 - 结论：本轮不硬塞 `select_cell`/`paste_grid`/`read_cells`；现有 Calc 路径继续走「a11y 大表跳过/熔断 + OCR/剪贴板」且已验证可用。后续若要补表格动作，建议独立设计（例如系统 python3 UNO 子进程桥 + 明确连接/启动协议，或先验证 Calc Name Box 的可靠键盘/点击路径），避免依赖脆弱坐标。
+
+### 零焦点抢占静默放置与并发加固（v1.6.4）
+
+- **背景**：v1.6.3 已默认自动隔离，但 `_start_impl`/`_switch_impl` 仍需先聚焦 `LMCP-AI-*` 离屏输出/工作区，再把嵌套窗口移过去并恢复宿主焦点；实测启动期间宿主 focused monitor/activeworkspace 会短暂切到离屏输出（约 0.3–0.6s），空闲启动时用户会看到界面闪一下。
+- **静默工作区切换**：`_set_headless_workspace_silent()` 通过 Hyprland Lua `mon:set_workspace(...)` 直接设置离屏输出的当前工作区并轮询校验，**不聚焦该输出/显示器、不改变宿主 activewindow/activeworkspace/focused monitor**；`_switch_impl` 只用它切换命名会话。
+- **隐藏窗口规则 + 显式移动**：`_start_impl` 先在当前聚焦的真实显示器上选一个非活动隐藏工作区（`900000 + pid%100000*8 + slot`，避开已有工作区），用临时 `hl.window_rule`（匹配 `^(aquamarine|Hyprland)$`、`monitor=当前真实显示器`、`workspace=隐藏工作区`、`no_initial_focus/no_focus/focus_on_activate=false/float=true`）让嵌套 Hyprland 窗口静默落在隐藏工作区；找到宿主窗口后立即 `set_enabled(false)` 移除规则，再用显式 `window=address:...` 的 float/resize/move（`follow=false`）移到离屏输出目标工作区并校验落在离屏输出上。启动/切换/失败清理全程不再调用任何 focus/restore dispatch；失败时只杀进程/清 runtime/移除规则/移除离屏输出，绝不把窗口留在用户显示器，也绝不触碰宿主焦点。
+- **兼容性**：需要 Hyprland Lua API `window_rule` 与 `mon:set_workspace`（本机 Hyprland 0.57.2 验证）；API 不可用时 fail-closed 返回错误，不退回抢焦点路径。
+- **并发与测试加固**：`soak_mcp.py` 的临时 workdir 清理移入 `finally`，`temp_entries()` 覆盖 `lmcp-soak-*` / `lmcp-bench-*`；`selftest` 新增「静默放置与隐藏窗口规则（v1.6.4）」（验证 helper 不调用 focus、错误返回 False、隐藏/隔离工作区不冲突）；`bench_mcp.py` 新增 `desktop_session start keeps host focus`、`auto-isolate start keeps host focus`、`multi-session start/switch keeps host focus`、`multi-process auto-isolate concurrent`（隔离外层内 3 个 MCP 进程并发自动隔离，各自唯一 `LMCP-AI-*` 输出与工作区，外层焦点不变、结束后输出/进程清空）。
+- **多进程并发与资源**：Capy 可能按线程/回合 spawn 多个 MCP 子进程（本轮重启前观察到 4 个）；空闲进程 RSS 约 5MB，未调用桌面工具不会启动嵌套 Hyprland；每个进程首次桌面调用各自启动唯一 `LMCP-AI-<pid>` 输出/工作区，跨进程 flock 串行化 start/stop；完整 bench 已验证 3 进程并发自动隔离（各自唯一输出/工作区、外层焦点不变、stop 后清空）。任务结束仍建议 `desktop_session(stop)` 释放嵌套 Hyprland。
+- **实测**：`selftest` **38/38 PASS**；quick bench **60.5s / 26 checks PASS**；完整 `bench_mcp.py` **102.6s / 35 checks PASS**（含 3 进程并发自动隔离与全部焦点稳定性断言，宿主仅 `HDMI-A-1`、无残留）；`soak_mcp.py --iterations 60 --session-churn 4` **27.4s / 20 checks PASS**（宿主仅 `HDMI-A-1`、无临时目录/进程残留）；Capy 端到端：重启旧 MCP 子进程后新进程 PID 1370579，`desktop_session(status)` 返回 `auto_isolate:true, host_opt_in:false`，真实调用 `desktop_state` 自动启动隔离会话（`active:true, mode:isolated, hidden_on_host:true, headless_output:LMCP-AI-1370579, workspace:565632`），全程每 20ms 轮询宿主焦点仅见 `capy/ws 4/HDMI-A-1` 无变化，`desktop_session(stop, all=true)` 后宿主恢复仅 `HDMI-A-1`；DSH 活动 profile 仍只有 `mcp-linux-desktop` 且 `LINUX_MCP_AUTO_ISOLATE=1`，重写 profile 触发 DSH 在 22:44:18 重启 MCP 子进程（PID 1366024，晚于 22:42:56 部署代码，日志 22:44:20 启动 `linux-desktop`），同一二进制/env 的本地 stdio 验证 22 tools/instructions/status 通过（未在 DSH 会话里直接发工具调用，避免打扰用户会话）。
 
 ### 默认隔离桌面门控与宿主 opt-in（v1.6.3）
 
@@ -371,6 +381,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.6.4**：静默放置不抢宿主焦点（`_set_headless_workspace_silent` 用 Lua `mon:set_workspace` 静默切离屏工作区；`_start_impl` 用临时 `hl.window_rule` 将嵌套窗口先落到宿主隐藏工作区，再显式 `window=address` move 到离屏输出并校验；`_switch_impl` 静默切换；全程不调用 focus/restore，失败 fail-closed 清理）；bench 新增启动/自动隔离/多会话切换/3 进程并发自动隔离焦点稳定性检查；soak workdir 清理移入 finally、临时残留覆盖 `lmcp-soak-*`/`lmcp-bench-*`；`selftest` **38/38 PASS**、quick **26 checks PASS**
 - [x] **1.6.3**：默认隔离桌面门控 `_DefaultIsolationMiddleware`（除 `desktop_session`/`vision_status` 外首个桌面工具自动启动隔离会话；启动失败 `[ISOLATION_REQUIRED]` fail-closed 不触碰宿主；仅显式 `desktop_session(action="host")` opt-in 宿主；`stop` 后下次调用仍自动隔离；`status` 暴露 `auto_isolate`/`host_opt_in`；`LINUX_MCP_AUTO_ISOLATE` 默认 1）；DSH 活动 profile 显式设置 env；Capy 唯一控制 MCP `linux-desktop` 自动继承；模板 selftest 固定主显示器区域；`selftest` **37/37 PASS**、quick **24 checks PASS**
 - [x] **1.6.2**：LibreOffice Calc 表格动作 `select_cell` / `paste_grid` / `read_cells`（Name Box + TSV + Text Import 自动接受；读回显示值校验 ≤500 全量/>500 抽样 16，不一致 `[GRID_UNVERIFIED]` 不自动重贴；batch 同名动作；首次操作 Ctrl+H 就绪握手 + 自动关闭 Tip of the Day + Shift+方向键扩选校验；空区域补齐/带空格 sheet/公式/剪贴板恢复/无效引用边界）；虚拟输出 `HEADLESS-*` 过滤与 bench 基线显示器校验；`selftest` **36/36 PASS**、quick **22 checks PASS**、完整 `bench_mcp.py` **29 checks PASS**、`soak_mcp.py` 60 轮+4 churn **PASS**
 - [x] **1.6.1**：OCR 语言快路径（`read_ocr(lang="eng")` 密集终端 1155→408ms，约 2.8×；默认+`eng` 后台预热；非法/缺失语言明确报错）；多会话聚焦原子化（`hyprctl eval` 单次校验后派发 + 重试 + `focus_debug`，修复 soak 暴露的偶发 focus 校验失败）；`ensure_window` 高负载加固（2.5s 截止/30 次重试/异常捕获/活动窗口诊断）；新增 `bench/soak_mcp.py`（60 轮 + 4 churn PASS，宿主干净/线程稳定）；Calc UNO 评估完成（暂不落地表格动作）；`selftest` **35/35 PASS**、完整 `bench_mcp.py` **22 checks PASS**

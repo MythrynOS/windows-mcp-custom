@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.6.3 隔离会话 soak 稳定性测试。
+"""Linux-MCP v1.6.4 隔离会话 soak 稳定性测试。
 
 在隔离 Hyprland 会话内重复执行状态读取、剪贴板、截图、区域/整窗 OCR、
 轻量输入落盘以及多会话启停切换，记录 p50/p95/max、错误数、MCP 进程
@@ -43,7 +43,10 @@ def host_monitors() -> list[str]:
 
 def temp_entries() -> list[str]:
     try:
-        return sorted(p.name for p in Path("/tmp").glob("lmcpai*") if not p.name.endswith(".lock"))
+        names: set[str] = set()
+        for pat in ("lmcpai*", "lmcp-soak-*", "lmcp-bench-*"):
+            names.update(p.name for p in Path("/tmp").glob(pat) if not p.name.endswith(".lock"))
+        return sorted(names)
     except OSError:
         return []
 
@@ -152,113 +155,115 @@ async def main() -> int:
     stats_before: dict = {}
     stats_after: dict = {}
 
-    async with stdio_client(params) as (r, w):
-        async with ClientSession(r, w) as session:
-            await session.initialize()
-            server_pid = find_server_pid()
-            stats_before = proc_stats(server_pid)
-            try:
-                ms, st, err = await call(session, "desktop_session",
-                                         {"action": "start", "name": "soak-a"})
-                started = bool(isinstance(st, dict) and st.get("ok"))
-                check("session start", started, str(st)[:200] if not started else f"{ms}ms")
-                if not started:
-                    return 1
-                ms, la, err = await call(
-                    session, "launch_app",
-                    {"command": "foot --title=LMCP-SOAK", "wait_window": "foot", "timeout": 8})
-                check("launch foot", bool(isinstance(la, dict) and la.get("ok")),
-                      str(la)[:200] if not isinstance(la, dict) or not la.get("ok") else "")
-                await asyncio.sleep(0.4)
-                await call(session, "ensure_window", {"match": "foot"})
-                await call(session, "batch", {
-                    "window": "foot", "state_mode": "none",
-                    "actions": [{"op": "key", "name": "Return"}],
-                })
+    try:
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                server_pid = find_server_pid()
+                stats_before = proc_stats(server_pid)
+                try:
+                    ms, st, err = await call(session, "desktop_session",
+                                             {"action": "start", "name": "soak-a"})
+                    started = bool(isinstance(st, dict) and st.get("ok"))
+                    check("session start", started, str(st)[:200] if not started else f"{ms}ms")
+                    if not started:
+                        return 1
+                    ms, la, err = await call(
+                        session, "launch_app",
+                        {"command": "foot --title=LMCP-SOAK", "wait_window": "foot", "timeout": 8})
+                    check("launch foot", bool(isinstance(la, dict) and la.get("ok")),
+                          str(la)[:200] if not isinstance(la, dict) or not la.get("ok") else "")
+                    await asyncio.sleep(0.4)
+                    await call(session, "ensure_window", {"match": "foot"})
+                    await call(session, "batch", {
+                        "window": "foot", "state_mode": "none",
+                        "actions": [{"op": "key", "name": "Return"}],
+                    })
 
-                for i in range(iterations):
-                    ms, d, err = await call(session, "desktop_state", {})
-                    record("desktop_state", ms, not err and isinstance(d, dict), str(err))
-                    ms, d, err = await call(session, "window_state", {"diff": True})
-                    record("window_state", ms, not err and isinstance(d, dict), str(err))
-                    val = f"SOAK-{i}"
-                    ms, d, err = await call(session, "clipboard_set", {"text": val})
-                    record("clipboard_set", ms, not err and isinstance(d, dict) and d.get("ok"),
-                           str(d)[:120] or str(err))
-                    ms, d, err = await call(session, "clipboard_get", {})
-                    got = d.get("text") if isinstance(d, dict) else None
-                    record("clipboard_get", ms, not err and got == val,
-                           f"got={got!r} err={err}")
-                    ms, d, err = await call(session, "screenshot", {})
-                    shot_ok = bool(isinstance(d, dict) and d.get("ok")
-                                   and Path(str(d.get("path", ""))).exists())
-                    record("screenshot", ms, not err and shot_ok, str(d)[:120] or str(err))
-                    ms, d, err = await call(
-                        session, "read_ocr",
-                        {"region": "0,0,640,120", "source": "ocr"})
-                    record("read_ocr_region", ms,
-                           not err and isinstance(d, dict) and d.get("ok"),
-                           str(d)[:120] if not isinstance(d, dict) else str(d.get("error", "")))
-                    if i % 5 == 0:
-                        f = os.path.join(workdir, f"soak-{i}.txt")
-                        try:
-                            os.unlink(f)
-                        except OSError:
-                            pass
-                        expect = f"SOAK-OK-{i}"
-                        ms, d, err = await call(session, "batch", {
-                            "window": "foot", "state_mode": "none",
-                            "actions": [
-                                {"op": "type", "text": f"echo {expect} > {f}"},
-                                {"op": "key", "name": "Return"},
-                            ],
-                        })
-                        got = wait_file(f)
-                        record("input_roundtrip", ms,
-                               not err and isinstance(d, dict) and d.get("ok") and got == expect,
+                    for i in range(iterations):
+                        ms, d, err = await call(session, "desktop_state", {})
+                        record("desktop_state", ms, not err and isinstance(d, dict), str(err))
+                        ms, d, err = await call(session, "window_state", {"diff": True})
+                        record("window_state", ms, not err and isinstance(d, dict), str(err))
+                        val = f"SOAK-{i}"
+                        ms, d, err = await call(session, "clipboard_set", {"text": val})
+                        record("clipboard_set", ms, not err and isinstance(d, dict) and d.get("ok"),
+                               str(d)[:120] or str(err))
+                        ms, d, err = await call(session, "clipboard_get", {})
+                        got = d.get("text") if isinstance(d, dict) else None
+                        record("clipboard_get", ms, not err and got == val,
                                f"got={got!r} err={err}")
-                    if i % 10 == 0:
-                        lang = "eng" if (i // 10) % 2 else None
-                        req = {"window": "foot", "source": "ocr"}
-                        if lang:
-                            req["lang"] = lang
-                        ms, d, err = await call(session, "read_ocr", req)
-                        record("read_ocr_full_eng" if lang else "read_ocr_full_default", ms,
+                        ms, d, err = await call(session, "screenshot", {})
+                        shot_ok = bool(isinstance(d, dict) and d.get("ok")
+                                       and Path(str(d.get("path", ""))).exists())
+                        record("screenshot", ms, not err and shot_ok, str(d)[:120] or str(err))
+                        ms, d, err = await call(
+                            session, "read_ocr",
+                            {"region": "0,0,640,120", "source": "ocr"})
+                        record("read_ocr_region", ms,
                                not err and isinstance(d, dict) and d.get("ok"),
                                str(d)[:120] if not isinstance(d, dict) else str(d.get("error", "")))
+                        if i % 5 == 0:
+                            f = os.path.join(workdir, f"soak-{i}.txt")
+                            try:
+                                os.unlink(f)
+                            except OSError:
+                                pass
+                            expect = f"SOAK-OK-{i}"
+                            ms, d, err = await call(session, "batch", {
+                                "window": "foot", "state_mode": "none",
+                                "actions": [
+                                    {"op": "type", "text": f"echo {expect} > {f}"},
+                                    {"op": "key", "name": "Return"},
+                                ],
+                            })
+                            got = wait_file(f)
+                            record("input_roundtrip", ms,
+                                   not err and isinstance(d, dict) and d.get("ok") and got == expect,
+                                   f"got={got!r} err={err}")
+                        if i % 10 == 0:
+                            lang = "eng" if (i // 10) % 2 else None
+                            req = {"window": "foot", "source": "ocr"}
+                            if lang:
+                                req["lang"] = lang
+                            ms, d, err = await call(session, "read_ocr", req)
+                            record("read_ocr_full_eng" if lang else "read_ocr_full_default", ms,
+                                   not err and isinstance(d, dict) and d.get("ok"),
+                                   str(d)[:120] if not isinstance(d, dict) else str(d.get("error", "")))
 
-                for cyc in range(churn):
-                    ms, b, err = await call(session, "desktop_session",
-                                            {"action": "start", "name": "soak-b"})
-                    started_b = bool(isinstance(b, dict) and b.get("ok")
-                                     and b.get("name") == "soak-b")
-                    check(f"churn {cyc} start b", started_b,
-                          str(b)[:160] if not isinstance(b, dict) else str(b.get("error", "")))
-                    if not started_b:
-                        continue
-                    ms, sw, err = await call(session, "desktop_session",
-                                             {"action": "switch", "name": "soak-a"})
-                    check(f"churn {cyc} switch a",
-                          bool(isinstance(sw, dict) and sw.get("ok") and sw.get("name") == "soak-a"),
-                          str(sw)[:160] if not isinstance(sw, dict) else str(sw.get("error", "")))
-                    ms, sb, err = await call(session, "desktop_session",
-                                             {"action": "stop", "name": "soak-b"})
-                    check(f"churn {cyc} stop b",
-                          bool(isinstance(sb, dict) and sb.get("ok")),
-                          str(sb)[:160] if not isinstance(sb, dict) else str(sb.get("error", "")))
-                ms, en, err = await call(session, "ensure_window", {"match": "foot"})
-                check("foot survives churn", bool(isinstance(en, dict) and en.get("ok")),
-                      str(en)[:160] if not isinstance(en, dict) else str(en.get("error", "")))
-                stats_after = proc_stats(server_pid)
-            finally:
-                # 必须用同一个 MCP 会话停止本进程创建的隔离会话；不触碰宿主应用。
-                if started:
-                    try:
-                        await call(session, "desktop_session",
-                                   {"action": "stop", "all": True}, timeout=15)
-                    except Exception:
-                        pass
-    shutil.rmtree(workdir, ignore_errors=True)
+                    for cyc in range(churn):
+                        ms, b, err = await call(session, "desktop_session",
+                                                {"action": "start", "name": "soak-b"})
+                        started_b = bool(isinstance(b, dict) and b.get("ok")
+                                         and b.get("name") == "soak-b")
+                        check(f"churn {cyc} start b", started_b,
+                              str(b)[:160] if not isinstance(b, dict) else str(b.get("error", "")))
+                        if not started_b:
+                            continue
+                        ms, sw, err = await call(session, "desktop_session",
+                                                 {"action": "switch", "name": "soak-a"})
+                        check(f"churn {cyc} switch a",
+                              bool(isinstance(sw, dict) and sw.get("ok") and sw.get("name") == "soak-a"),
+                              str(sw)[:160] if not isinstance(sw, dict) else str(sw.get("error", "")))
+                        ms, sb, err = await call(session, "desktop_session",
+                                                 {"action": "stop", "name": "soak-b"})
+                        check(f"churn {cyc} stop b",
+                              bool(isinstance(sb, dict) and sb.get("ok")),
+                              str(sb)[:160] if not isinstance(sb, dict) else str(sb.get("error", "")))
+                    ms, en, err = await call(session, "ensure_window", {"match": "foot"})
+                    check("foot survives churn", bool(isinstance(en, dict) and en.get("ok")),
+                          str(en)[:160] if not isinstance(en, dict) else str(en.get("error", "")))
+                    stats_after = proc_stats(server_pid)
+                finally:
+                    # 必须用同一个 MCP 会话停止本进程创建的隔离会话；不触碰宿主应用。
+                    if started:
+                        try:
+                            await call(session, "desktop_session",
+                                       {"action": "stop", "all": True}, timeout=15)
+                        except Exception:
+                            pass
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
     # 会话已结束，检查宿主显示器/进程/临时目录恢复。
     after_monitors = host_monitors()
@@ -292,7 +297,7 @@ async def main() -> int:
         "temp_before": before_tmp,
         "temp_after": after_tmp,
     })
-    print("\n=== Linux-MCP v1.6.3 soak ===")
+    print("\n=== Linux-MCP v1.6.4 soak ===")
     for op, row in summary.items():
         print(f"{op:24s} n={row['n']:3d} p50={row['p50']:7.1f}ms "
               f"p95={row['p95']:7.1f}ms max={row['max']:7.1f}ms")
