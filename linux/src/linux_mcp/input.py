@@ -328,13 +328,17 @@ def scroll(dy: int, dx: int = 0) -> None:
 
 
 PASTE_MODIFIERS = {
-    "ctrl": ["-M", "ctrl", "-k", "v"],
-    "ctrl_shift": ["-M", "ctrl", "-M", "shift", "-k", "v"],
+    "ctrl": ["-M", "ctrl", "-k", "v", "-m", "ctrl"],
+    "ctrl_shift": ["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"],
 }
 
 
-def paste(text: str, modifier: str = "ctrl") -> None:
-    """粘贴注入：系统剪贴板 wl-copy + Wayland 虚拟键盘 ctrl+v。"""
+def paste(text: str, modifier: str | None = None) -> None:
+    """粘贴注入：系统剪贴板 wl-copy + Wayland 虚拟键盘粘贴。
+
+    modifier=None/auto 时按活动窗口自动选择：终端 Ctrl+Shift+V，其余 Ctrl+V。
+    显式传 ctrl / ctrl_shift 可覆盖自动判断。
+    """
     _guard_user()
     from . import clipboard
     from .x11socket import ensure_display_socket
@@ -344,6 +348,8 @@ def paste(text: str, modifier: str = "ctrl") -> None:
         raise RuntimeError(res.get("error") or "wl-copy 写入剪贴板失败")
     if not res.get("confirmed"):
         time.sleep(0.15)
+    if modifier in (None, "", "auto"):
+        modifier = _default_paste_modifier()
     args = PASTE_MODIFIERS.get(modifier)
     if args is None:
         raise ValueError(f"未知 modifier: {modifier!r}（可用: {', '.join(PASTE_MODIFIERS)}）")
@@ -411,27 +417,57 @@ def _wtype_args(name: str) -> list[str]:
     if not keys:
         if mod_keysyms:
             args += ["-k", mod_keysyms[0]]
+        for m in reversed(mods):
+            args += ["-m", m]
         return args
     if len(keys) == 1:
         args += ["-k", keys[0]]
+        for m in reversed(mods):
+            args += ["-m", m]
         return args
     for k in keys[:-1]:
         args += ["-P", k]
     args += ["-k", keys[-1]]
     for k in reversed(keys[:-1]):
         args += ["-p", k]
+    for m in reversed(mods):
+        args += ["-m", m]
     return args
+
+
+_TERMINAL_LIKE = (
+    "foot", "kitty", "alacritty", "wezterm", "gnome-terminal", "konsole",
+    "xterm", "uxterm", "urxvt", "rxvt", "st", "st-256color", "terminator",
+    "tilix", "sakura", "qterminal", "lxterminal", "deepin-terminal",
+    "ghostty", "com.mitchellh.ghostty", "rio", "contour", "kgx", "ptyxis",
+    "hyper", "tabby", "terminology", "blackbox",
+)
+
+
+def _active_window_class() -> str:
+    try:
+        from . import dstate
+        aw = dstate.active_window() or {}
+        return (aw.get("class") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _active_is_terminal() -> bool:
+    cls = _active_window_class()
+    if not cls:
+        return False
+    return any(cls == k or cls.startswith(k + "-") for k in _TERMINAL_LIKE)
+
+
+def _default_paste_modifier() -> str:
+    return "ctrl_shift" if _active_is_terminal() else "ctrl"
 
 
 def _active_prefers_paste() -> bool:
     """Electron/Chromium 输入框虚拟键盘输入可能丢字，自动改走剪贴板粘贴。"""
-    try:
-        from . import dstate
-        aw = dstate.active_window() or {}
-        cls = (aw.get("class") or "").lower()
-        return any(k in cls for k in _ELECTRON_LIKE)
-    except Exception:
-        return False
+    cls = _active_window_class()
+    return bool(cls) and any(k in cls for k in _ELECTRON_LIKE)
 
 
 _ELECTRON_LIKE = (
@@ -441,13 +477,15 @@ _ELECTRON_LIKE = (
 
 
 def type_text(text: str, delay_ms: int = 12, method: str = "auto",
-              modifier: str = "ctrl") -> None:
-    """文本输入：method='auto'（默认，Electron/Chromium 自动走 paste，其余 wtype type）
-    / 'type' 强制 wtype type / 'paste' 强制剪贴板粘贴。"""
+              modifier: str | None = None) -> None:
+    """文本输入：method='auto'（默认，Electron/Chromium/终端自动走 paste；
+    终端自动用 Ctrl+Shift+V，其余 Ctrl+V）/ 'type' 强制 wtype type /
+    'paste' 强制剪贴板粘贴。"""
     if not text:
         return
     _guard_user()
-    if method == "paste" or (method in ("auto", "", None) and _active_prefers_paste()):
+    if method == "paste" or (method in ("auto", "", None)
+                             and (_active_prefers_paste() or _active_is_terminal())):
         paste(text, modifier)
         return
     _wtype(["-d", str(max(0, int(delay_ms))), "--", text],

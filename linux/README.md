@@ -122,7 +122,8 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
   可直接走 AT-SPI 毫秒级读取/定位。当前未重启的 Capy 进程自动走 OCR。
 - 暗色界面 OCR：中文查询走 Otsu 阈值去背景 + 1.5x 放大 + `chi_sim`（中文按钮/标签更全），
   英文查询走反相 + `eng`（~0.8-1.1s）；`click_text` 按匹配字词并集中心点击，长行不会点偏。
-- 输入框/地址栏用 `type`（默认 `auto`，Capy/DSH/Chrome 自动改 `paste`）或显式 `paste`；
+- 输入框/地址栏用 `type`（默认 `auto`，Capy/DSH/Chrome 与终端自动改 `paste`；终端自动用
+  Ctrl+Shift+V，其余 Ctrl+V）或显式 `paste`；`method:"type"` 可强制 wtype 逐字输入。
   粘贴前会确认 `wl-copy` 已持有剪贴板内容。
 - 建议 `batch(window="capy", ...)` 绑定 Capy 窗口；多窗口时用完整标题或 address 消歧。
 - 服务端只返回单份 JSON（已关闭 FastMCP structuredContent 重复拼接，Capy 端回传体量减半）。
@@ -210,6 +211,29 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
    - 真机验证：隔离会话内 `launch_app("foot ...")` → 窗口出现在嵌套 Hyprland；`batch` 的 `type`/`key`、`screen.shoot`（`grim`）、`clipboard_set/get`、`input.socket_ok`、`read_ocr(source="ocr")` 全部通过；`stop` 后宿主环境/焦点/显示器恢复，无残留进程或 `LMCP-AI` 输出。
    - 边界：需要宿主也是 Hyprland；嵌套 Hyprland 启动瞬间宿主窗口会闪现约 0.3s 后移走；同一用户同一时间建议只开一个隔离会话（固定离屏输出 `LMCP-AI` / 工作区 `99`）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
 
+### 终端命令行输入实测与根因修复（v1.5.6）
+
+按「真实案例测终端输入速度、找问题与出处」在隔离会话 foot 终端实测，发现并修复 3 个输入层缺陷：
+
+1. **wtype 修饰键残留（根因：`input._wtype_args` / `PASTE_MODIFIERS` 只有 `-M` 没有 `-m`）**：`key("ctrl+c")` 或 `paste` 的 Ctrl+V / Ctrl+Shift+V 发送后，foot 里 Ctrl/Shift 仍处于按下状态；后续输入的空格、`>`、`/`、`.`、`-`、数字、回车变成 `;5;32~` / `;6;13~` 等 modifyOtherKeys 序列，命令不执行（实测截图可见 `echo;6;32~...`）。修复：组合键与粘贴修饰键在 key 之后按逆序显式 `-m` 释放。
+2. **终端粘贴键位自动识别**：foot 默认粘贴是 Ctrl+Shift+V，旧默认 Ctrl+V 在 foot 进入 quoted-insert，`batch` 仍返回 `ok:true` 但命令没上屏（静默失败）。修复：`paste`/`type` 的 `modifier` 省略时按活动窗口自动选择——foot/kitty/alacritty/wezterm/gnome-terminal/konsole/xterm 等终端用 `ctrl_shift`，其余 GUI 用 `ctrl`；显式 `modifier` 可覆盖。
+3. **终端长命令默认走粘贴快路径**：旧版终端 `type` 走 wtype 逐字 12ms/字符；现在 `type` 默认 `auto` 在终端也走剪贴板粘贴（自动 Ctrl+Shift+V），`method:"type"` 仍强制逐字。
+
+**MCP stdio 端到端实测（隔离会话 foot 1280×720，文件落盘逐例校验；中位数）**：
+
+| 场景 | 字符数 | 修复后默认 auto | 强制 `method:"type"` | 结果 |
+| --- | --- | --- | --- | --- |
+| 短命令 | 50 | **311.8ms**（5/5） | 1147.5ms（3/3） | 默认快 3.7× |
+| 长命令 | 169 | **322.7ms**（3/3） | 3098.3ms（2/2） | 默认快 9.6× |
+| 特殊字符 `A|B>C;D$E` | 55 | **329.4ms**（3/3） | 1232.8ms（2/2） | 默认快 3.7× |
+| 中文 `中文测试-OK` | 47 | **298.9ms**（3/3） | 1094.2ms（2/2） | 默认快 3.7× |
+| `ctrl+c` 后继续输入 | 46 | **337.9ms**（3/3） | — | 修复前修饰键残留导致后续全部失败 |
+| 显式 `paste`（自动/ctrl_shift） | 50/52 | 297.5ms / 307.9ms（3/3） | — | 均成功 |
+
+其他同会话延迟：`key Return` 156ms；`clipboard_set/get` 6.3/6.8ms；`desktop_state` 17.7ms；`window_state` 18.4ms；`ensure_window` 15.6ms；`screenshot` 54.5ms；`read_ocr(window="foot")` 74–2297ms（中位 1186ms）；`launch_app` foot 110–1109ms、zenity 328–435ms；`desktop_session` start 464–1252ms（3 次空启停 464/561/743ms）、stop 2.53–2.54s；协作守卫 `should_yield` 0.0016ms / `status` 0.0019ms（200 次中位）。zenity a11y：`a11y_set_text` 41ms（`verified:true`）、`a11y_invoke("OK")` 38ms，输出 `lmcp-a11y-ok`；`read_a11y` 28ms 但 zenity extents 全 0 导致树为空（已知边界，语义动作不受影响）。
+
+**边界**：显式传 `modifier:"ctrl"` 给 foot 仍会进入 quoted-insert（终端键位差异，用默认 auto 或 `ctrl_shift`）；终端自动粘贴会覆盖系统剪贴板（与 Electron 自动粘贴一致）。`selftest` 新增「wtype 修饰键释放与终端粘贴自动键位」，**24/24 PASS**。
+
 ## 配置（环境变量，全部可选）
 
 | 变量 | 默认 | 说明 |
@@ -235,7 +259,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
-- [x] **1.5.6**：协作模式（物理键鼠活动即让出，`[USER_INTERRUPTED]`，用户优先）+ 隔离 AI 桌面（`desktop_session` 嵌套 Hyprland 离屏输出，所有工具自动切换，宿主界面不受影响）；selftest **23/23 PASS**
+- [x] **1.5.6**：协作模式（物理键鼠活动即让出，`[USER_INTERRUPTED]`，用户优先）+ 隔离 AI 桌面（`desktop_session` 嵌套 Hyprland 离屏输出，所有工具自动切换，宿主界面不受影响）；终端输入修复（wtype 修饰键显式释放、终端粘贴自动 Ctrl+Shift+V、auto 终端走粘贴快路径，短/长命令 312/323ms，较强制逐字快 3.7×/9.6×）；selftest **24/24 PASS**
 - [x] **1.5.5**：多用户输入隔离根因修复：ydotool/uinput 全局注入 → 当前 Wayland 会话内虚拟指针/虚拟键盘；停用 ydotoold，滚轮不再创建 uinput 设备；Qt 真机 + MCP stdio + selftest 21/21 验证
 - [x] **1.5.4**：定位并修复 QQ Ctrl+C 崩溃根因（XOpenDisplay(NULL) 因 /tmp/.X11-unix/X3 符号链接被清理返回 NULL → wrapper.node+0x667676f 崩在 0xe8）；qq-fixed 运行期看护 + systemd 用户服务 + MCP x11socket 自愈；新增 AT-SPI `a11y_invoke` / `a11y_set_text`（batch `invoke_text` / `set_text`）、`clipboard_get` / `clipboard_set`、`launch_app`；QQ Ctrl+C 真机验证通过，selftest 21/21 PASS
 - [x] 真实识图模型闭环（`~/.config/linux-mcp/vision.toml` 已配置；2027-01-02 实测 `vision_status` 返回 `ok:true`，耗时 1.02s）

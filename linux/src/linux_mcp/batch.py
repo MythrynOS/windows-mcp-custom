@@ -136,11 +136,6 @@ def _normalize(act: dict) -> dict:
             a["delay_ms"] = a["delay"]
         if "method" not in a:
             a["method"] = "paste" if a.get("paste") else "auto"
-        if "modifier" not in a:
-            a["modifier"] = "ctrl"
-    elif op == "paste":
-        if "modifier" not in a:
-            a["modifier"] = "ctrl"
     elif op == "scroll":
         if "dy" not in a:
             if "delta" in a:
@@ -364,7 +359,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
     """执行动作列表。动作字典支持（别名兼容）：
     click {x,y|loc,button?,count?} / click_text {text,min_score?,window?,region?}
     / invoke_text {text,window?,match?,action?,min_score?,exact?} / set_text {text,value,window?,match?}
-    / move {x,y} / type {text,delay_ms?,method?:type|paste,modifier?} / paste {text,modifier?}
+    / move {x,y} / type {text,delay_ms?,method?:auto|type|paste,modifier?:auto|ctrl|ctrl_shift} / paste {text,modifier?}
     key {name|key} / scroll {dy,dx?,x?,y?,window?} / drag {from,to,button?,duration_ms?}
     hover {x,y|loc|name,duration_ms?} / ensure_window {match|name|window}
     maximize_window {name|window} / wait_text {text,timeout?,interval?,window?,region?}
@@ -566,7 +561,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                 elif op == "type":
                     input.type_text(act.get("text", ""), act.get("delay_ms", 12),
                                     method=act.get("method", "auto"),
-                                    modifier=act.get("modifier", "ctrl"))
+                                    modifier=act.get("modifier"))
                 elif op == "key":
                     key_name = act.get("name") or act.get("key")
                     if not key_name:
@@ -609,7 +604,7 @@ def run(actions: list[dict], screenshot_at_end: bool = False,
                                 input.move((l + r) // 2, (t + b) // 2)
                     input.scroll(int(act.get("dy", 0)), int(act.get("dx", 0)))
                 elif op == "paste":
-                    input.paste(act.get("text", ""), act.get("modifier", "ctrl"))
+                    input.paste(act.get("text", ""), act.get("modifier"))
                 elif op == "drag":
                     if act.get("from") is None or act.get("to") is None:
                         raise ValueError("drag 需要 from 和 to 坐标（[x,y]）")

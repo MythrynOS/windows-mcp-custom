@@ -194,6 +194,33 @@ def _key_sequences_v152():
 check("键盘序列（移位符号/F键/逆序松键）", _key_sequences_v152)
 
 
+def _wtype_modifier_release_v156():
+    assert inp._wtype_args("ctrl+shift+k") == [
+        "-M", "ctrl", "-M", "shift", "-k", "k", "-m", "shift", "-m", "ctrl"
+    ], inp._wtype_args("ctrl+shift+k")
+    assert inp._wtype_args("Return") == ["-k", "Return"], inp._wtype_args("Return")
+    assert inp.PASTE_MODIFIERS["ctrl"] == ["-M", "ctrl", "-k", "v", "-m", "ctrl"]
+    assert inp.PASTE_MODIFIERS["ctrl_shift"] == [
+        "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"
+    ]
+    tp = batch._normalize({"op": "type", "text": "hi"})
+    assert "modifier" not in tp, tp
+    pp = batch._normalize({"op": "paste", "text": "hi"})
+    assert "modifier" not in pp, pp
+    orig = inp._active_window_class
+    try:
+        inp._active_window_class = lambda: "foot"
+        assert inp._default_paste_modifier() == "ctrl_shift"
+        inp._active_window_class = lambda: "capy"
+        assert inp._default_paste_modifier() == "ctrl"
+        return "wtype 组合键显式 -m 逆序释放；终端粘贴自动 ctrl_shift，GUI 保持 ctrl"
+    finally:
+        inp._active_window_class = orig
+
+
+check("wtype 修饰键释放与终端粘贴自动键位", _wtype_modifier_release_v156)
+
+
 def _ocr_selection_preprocess_v152():
     import tempfile
     from PIL import Image, ImageDraw, ImageFont

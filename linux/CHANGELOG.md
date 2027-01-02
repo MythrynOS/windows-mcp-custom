@@ -26,7 +26,7 @@
 
 ### 三、验证
 
-- `selftest` **23/23 PASS**（新增「协作模式用户活动判定」「协作模式用户优先拦截」）。
+- `selftest` **24/24 PASS**（新增「协作模式用户活动判定」「协作模式用户优先拦截」「wtype 修饰键释放与终端粘贴自动键位」）。
 - 协作模式单测：模拟用户活动时 `batch` 立即返回 `aborted/user_interrupted` 且不调用 `input.click`；只读 sleep 不受影响；`ensure_window`/`maximize_window` 返回 `[USER_INTERRUPTED]` 不抢焦点；物理设备过滤只保留 Telink 键盘/鼠标事件节点。
 - 隔离会话真机验证：`desktop_session(start)` 后嵌套 monitors `1280x720`，`launch_app("foot --title=LMCP-ISOLATED-TEST")` 在嵌套 Hyprland 出现；`batch` 的 `type`+`Return`、`screen.shoot()`（grim 不再因隐藏而卡住）、`clipboard_set/get`、`input.socket_ok()`、`read_ocr(source="ocr")` 全部通过；`stop` 后宿主环境/活动窗口/显示器恢复（仅 `HDMI-A-1`），无残留 `lmcpai*` 进程、无 `LMCP-AI` 输出、无 foot 残留。
 - 宿主焦点：启动后宿主活动窗口保持原 Capy 窗口（隐藏嵌套窗口并恢复焦点），用户显示器无额外输出。
@@ -36,6 +36,29 @@
 - 隔离会话需要宿主也是 Hyprland；启动瞬间嵌套宿主窗口会闪现约 0.3s 后移走。
 - 同一用户建议同时只开一个隔离会话（固定离屏输出 `LMCP-AI` / 工作区 `99`）；隔离会话里打开的是新应用，宿主上已打开的窗口不会自动迁移。
 - 协作模式是「用户一操作 AI 就让出」；若需要 AI 与用户同时操作互不打扰，用隔离会话。
+
+### 五、真实案例实测发现并修复：终端命令行输入（2027-01-02）
+
+在隔离会话 foot 终端用真实命令（文件落盘逐例校验）测终端输入，发现 3 个缺陷并修复：
+
+1. **wtype 修饰键残留（根因：`input._wtype_args` / `PASTE_MODIFIERS` 只 `-M` 不 `-m`）**：`key("ctrl+c")` 或 `paste` 的 Ctrl+V / Ctrl+Shift+V 后，foot 里 Ctrl/Shift 仍按下；后续空格、`>`、`/`、`.`、`-`、数字、回车变成 `;5;32~` / `;6;13~` 等 modifyOtherKeys 序列，命令不执行（修复前截图实测 `echo;6;32~...`）。修复：组合键/粘贴在 key 之后按逆序显式 `-m` 释放。
+2. **终端粘贴键位静默失败**：foot 粘贴是 Ctrl+Shift+V，旧默认 Ctrl+V 进入 quoted-insert，`batch` 返回 `ok:true` 但文件为空。修复：`paste`/`type` 的 `modifier` 省略时按活动窗口自动选择——终端（foot/kitty/alacritty/wezterm/gnome-terminal/konsole/xterm 等）用 `ctrl_shift`，其余 GUI 用 `ctrl`；显式 `modifier` 仍可覆盖。
+3. **终端长命令默认逐字太慢**：旧版终端 `type` 走 wtype 12ms/字符；现在 `type` 默认 `auto` 在终端也走剪贴板粘贴（自动 Ctrl+Shift+V），`method:"type"` 保留强制逐字。
+
+**实测（MCP stdio 端到端，隔离 foot 1280×720，中位数，均校验文件内容）**：
+
+| 场景 | 字符数 | 默认 auto | 强制 method=type | 结果 |
+| --- | --- | --- | --- | --- |
+| 短命令 | 50 | **311.8ms**（5/5） | 1147.5ms（3/3） | 3.7× |
+| 长命令 | 169 | **322.7ms**（3/3） | 3098.3ms（2/2） | 9.6× |
+| 特殊字符 `A|B>C;D$E` | 55 | **329.4ms**（3/3） | 1232.8ms（2/2） | 3.7× |
+| 中文 `中文测试-OK` | 47 | **298.9ms**（3/3） | 1094.2ms（2/2） | 3.7× |
+| `ctrl+c` 后继续输入 | 46 | **337.9ms**（3/3） | — | 修复前后续全部失败 |
+| 显式 paste 自动/ctrl_shift | 50/52 | 297.5ms / 307.9ms（3/3） | — | 均成功 |
+
+其他同会话实测：`key Return` 156ms；`clipboard_set/get` 6.3/6.8ms；`desktop_state` 17.7ms；`window_state` 18.4ms；`ensure_window` 15.6ms；`screenshot` 54.5ms；`read_ocr(window="foot")` 74–2297ms（中位 1186ms）；`launch_app` foot 110–1109ms、zenity 328–435ms；`desktop_session` start 464–1252ms（3 次空启停 464/561/743ms）、stop 2.53–2.54s；协作守卫 `should_yield` 0.0016ms / `status` 0.0019ms（200 次中位）；`desktop_state` 返回 `cooperative` 正常。zenity a11y：`a11y_set_text` 41ms（verified true）、`a11y_invoke("OK")` 38ms、输出 `lmcp-a11y-ok`；`read_a11y` 28ms 但 zenity extents 全 0 导致树为空（已知边界，语义动作不受影响）。宿主隔离收尾：`stop` 后仅 `HDMI-A-1`，无 `lmcpai*`/`LMCP-AI`/隔离应用残留。
+
+**边界**：显式 `modifier:"ctrl"` 给 foot 仍会进入 quoted-insert（终端键位差异，用默认 auto 或 `ctrl_shift`）；终端自动粘贴会覆盖系统剪贴板（与 Electron 自动粘贴一致）；隔离会话需宿主为 Hyprland。
 
 ## linux-v1.5.5 · 2027-01-02（多用户输入隔离根因修复：ydotool/uinput → 当前 Wayland 会话虚拟指针/虚拟键盘）
 

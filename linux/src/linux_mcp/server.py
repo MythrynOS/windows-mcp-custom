@@ -55,7 +55,9 @@ mcp = FastMCP(
         "控件有 AT-SPI Action/EditableText 时可优先用 a11y_invoke / a11y_set_text（或 batch 的 "
         "invoke_text / set_text），比坐标点击更稳；clipboard_get / clipboard_set 读写系统剪贴板；"
         "launch_app 可按命令或 .desktop 启动应用并等待窗口。"
-        "文本输入在 Electron/DSH 内置浏览器请用 paste（或 type 的 method='paste'）；"
+        "文本输入 type 默认 method='auto'：Electron/DSH 内置浏览器与终端自动走剪贴板粘贴"
+        "（终端自动用 Ctrl+Shift+V，其余 Ctrl+V；也可显式 modifier='ctrl'|'ctrl_shift'），"
+        "method='type' 强制 wtype 逐字输入；"
         "key 动作用 {\"op\":\"key\",\"name\":\"ctrl+l\"}（兼容 \"key\" 字段）；"
         "点击可用 verify_effect=true 验证点击后区域有可见变化。\n"
         "- batch 执行期间物理 Esc 即急停：返回 aborted=true 后立即停止，禁止重试或切窗。\n"
@@ -63,7 +65,8 @@ mcp = FastMCP(
         "[USER_INTERRUPTED]（aborted=true, abort_reason=user_interrupted）；此时立刻停手，"
         "不要重试/重放/抢焦点，先让用户操作，等用户空闲后再继续。用户正在用电脑时不要 ensure_window。\n"
         "- 隔离 AI 桌面（需要同时使用电脑时优先）：desktop_session(action='start') 会在当前 "
-        "Hyprland 内启动一个隐藏的嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket），"
+        "Hyprland 内启动嵌套 Hyprland 会话（独立 seat/焦点/Wayland socket/剪贴板），"
+        "宿主创建离屏 headless 输出 LMCP-AI 承载嵌套窗口并恢复原显示器与焦点；"
         "之后所有工具自动在隔离桌面内工作，用户可继续使用自己的桌面不受影响；"
         "任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
         "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
@@ -278,13 +281,14 @@ def desktop_state(max_windows: int = 12) -> dict:
 
 @mcp.tool(output_schema=None)
 def desktop_session(action: str = "status", width: int = 1280, height: int = 720) -> dict:
-    """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主窗口隐藏到 special:lmcp-ai）。
+    """管理隔离 AI 桌面会话（嵌套 Hyprland，宿主离屏 headless 输出 LMCP-AI）。
     action:
     - start：启动隔离桌面并把后续所有工具切换到该会话（用户可继续使用自己的桌面）；
     - stop：结束隔离会话、清理其应用并恢复宿主桌面；
     - status：查看当前模式/会话信息。
     隔离会话与宿主共享同一用户/AT-SPI 总线，但拥有独立 Wayland socket、Hyprland 焦点、
-    剪贴板与输入 seat；启动瞬间宿主窗口会短暂闪现约 0.3s 后隐藏并恢复宿主焦点。"""
+    剪贴板与输入 seat；宿主创建离屏输出 LMCP-AI 承载嵌套窗口并恢复原显示器/焦点，
+    启动瞬间宿主窗口会短暂闪现约 0.3s。"""
     act = (action or "status").strip().lower()
     if act in ("start", "open", "on"):
         return session.start(width=int(width), height=int(height))

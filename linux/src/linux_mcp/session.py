@@ -3,14 +3,14 @@
 同一 Wayland seat 下无法拥有第二个独立指针/焦点；要真正「AI 在后台控制、用户继续用
 自己的界面」，需要给 AI 一个独立 compositor。本机 Hyprland 0.57 支持在现有 Hyprland
 内嵌套启动第二个 Hyprland（Aquamarine Wayland backend）；它自带独立 seat、焦点、
-Wayland socket、Hyprland IPC、剪贴板与 Xwayland 配置。启动后把宿主窗口移动到
-`special:lmcp-ai` 隐藏并恢复宿主焦点；随后把本进程的 XDG_RUNTIME_DIR /
-WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE 切到嵌套实例，所有现有 MCP 工具
-（batch/click_text/read_ocr/a11y/vision/clipboard/launch_app…）无需改动即可在隔离桌面内工作。
-停止时杀掉嵌套实例及其应用、恢复宿主环境。
+Wayland socket、Hyprland IPC、剪贴板与 Xwayland 配置。启动后宿主创建离屏 headless
+输出 `LMCP-AI`，把嵌套窗口移到其工作区 99 并恢复宿主显示器与焦点；随后把本进程的
+XDG_RUNTIME_DIR / WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE 切到嵌套实例，
+所有现有 MCP 工具（batch/click_text/read_ocr/a11y/vision/clipboard/launch_app…）
+无需改动即可在隔离桌面内工作。停止时杀掉嵌套实例及其应用、移除 `LMCP-AI`、恢复宿主环境。
 
 局限：嵌套 Hyprland 启动瞬间会在宿主桌面短暂出现一个窗口（约 0.3s）并短暂抢焦点，
-随后立即隐藏并恢复；需要宿主也是 Hyprland。
+随后立即移入离屏输出并恢复；需要宿主也是 Hyprland。
 """
 
 from __future__ import annotations
