@@ -80,7 +80,9 @@ mcp = FastMCP(
         "stop(name=...) 停止单个、all=true 停止全部，status/list 查看 sessions；命名会话共享离屏输出、"
         "各自独立 runtime/工作区/应用；任务结束调用 desktop_session(action='stop') 回到宿主桌面。\n"
         "- scroll 的 dy>0 向下、dy<0 向上；read_ocr/click_text/wait_text 可传 window + region('x,y,w,h') "
-        "把范围裁到内置浏览器面板等子区域，更快也更准。\n"
+        "把范围裁到内置浏览器面板等子区域，更快也更准。read_ocr 可传 lang：纯英文/ASCII 界面用 "
+        "lang='eng'（密集终端约 0.3s，默认 chi_sim+eng 约 0.9s），纯中文界面可试 lang='chi_sim'；"
+        "服务启动后台预热默认语言与 eng。\n"
         "- 返回体默认增量（batch 的 state 首调全量、后续只回变化），可用 state_mode='none' 进一步省 token。"
     ),
 )
@@ -231,14 +233,22 @@ def wait_text(text: str, timeout: float = 10, window: str | None = None,
 
 @mcp.tool(output_schema=None)
 def read_ocr(region: str | None = None, window: str | None = None, limit: int = 120,
-             source: str = "auto") -> dict:
+             source: str = "auto", lang: str | None = None) -> dict:
     """读屏幕文字（可指定区域 'x,y,w,h'）。返回行级文字与坐标。
     window=窗口class/title子串：先切到该窗口所在工作区并聚焦。
     source: auto(默认，a11y 可用时优先，只有顶层 frame 时自动回退 OCR；终端/自绘界面
     直接跳过 a11y 探测走 OCR) / ocr(强制 OCR) / a11y(强制 a11y，即使树浅也返回诊断)。
     a11y 树只有 frame 的应用（如未开 --force-renderer-accessibility 的 Electron）不再
     返回只有窗口标题的假结果；同时传 window+region 时只读该子区域。
-    OCR 同图结果短缓存（cache_hit=true 表示命中，约 20ms）；服务启动后台预热模型。"""
+    lang: 可选 OCR 语言，默认 chi_sim+eng；纯英文/ASCII 界面传 lang='eng' 走快路径
+    （密集终端约 0.3s，默认约 0.9s），纯中文界面可传 lang='chi_sim'；非法/缺失语言返回错误。
+    OCR 同图结果短缓存（cache_hit=true 表示命中，约 20ms）；服务启动后台预热默认语言与 eng。"""
+    lang_norm = None
+    if lang is not None:
+        try:
+            lang_norm = ocr.normalize_lang(lang)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     if window is not None:
         ens = dstate.ensure_window(window)
         if not ens.get("ok"):
@@ -268,9 +278,13 @@ def read_ocr(region: str | None = None, window: str | None = None, limit: int = 
     import time as _time
     t0 = _time.time()
     meta: dict = {}
-    lines = ocr.ocr_lines(region=region, meta=meta)[:max_lines]
+    try:
+        lines = ocr.ocr_lines(region=region, lang=lang_norm, meta=meta)[:max_lines]
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"OCR 失败: {type(exc).__name__}: {exc}"[:400]}
     return {"ok": True, "source": "ocr", "elapsed_ms": round((_time.time() - t0) * 1000, 1),
             "cache_hit": bool(meta.get("cache_hit", False)),
+            "lang": meta.get("lang") or ocr._langs(),
             "lines": lines}
 
 

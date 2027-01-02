@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux-MCP v1.6.0 隔离会话端到端基准与回归测试。
+"""Linux-MCP v1.6.1 隔离会话端到端基准与回归测试。
 
 在 `desktop_session(start)` 隔离 Hyprland 里启动 foot/zenity，真实走 MCP stdio
 验证终端输入（auto 粘贴 / 强制逐字 / 特殊字符 / 中文 / 长命令 / ctrl+c 恢复 /
@@ -97,6 +97,7 @@ async def run_case(session, text: str, file: str, expect: str,
         "ms": ms, "ok": bool(isinstance(r, dict) and r.get("ok")),
         "match": got == expect, "got": got[:80],
         "steps": (r or {}).get("steps") if isinstance(r, dict) else None,
+        "error": (r or {}).get("error") if isinstance(r, dict) else None,
         "err": err,
     }
 
@@ -141,7 +142,7 @@ async def main() -> int:
                 await call(session, "desktop_session", {"action": "stop"})
                 mons = sh("hyprctl monitors -j | python3 -c 'import json,sys; print([m.get(\"name\") for m in json.load(sys.stdin)])'")
                 out["host_monitors_after"] = mons
-                print("\n=== Linux-MCP v1.6.0 bench ===")
+                print("\n=== Linux-MCP v1.6.1 bench ===")
                 print(f"FAIL: desktop_session start failed; aborted before touching host: {str(st)[:300]}")
                 if args.json:
                     Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -237,6 +238,19 @@ async def main() -> int:
                            and ro_auto.get("source") == "ocr"),
                       str(ro_auto)[:160] if not isinstance(ro_auto, dict)
                       else f"source={ro_auto.get('source')} err={err}")
+                ms_eng, ro_eng, err_eng = await call(
+                    session, "read_ocr", {"window": "foot", "source": "ocr", "lang": "eng"})
+                out["runs"]["read_ocr_foot_eng"] = [{
+                    "ms": ms_eng,
+                    "ok": bool(isinstance(ro_eng, dict) and ro_eng.get("ok")),
+                    "lang": ro_eng.get("lang") if isinstance(ro_eng, dict) else None,
+                    "cache_hit": ro_eng.get("cache_hit") if isinstance(ro_eng, dict) else None,
+                }]
+                check("read_ocr lang=eng fast path",
+                      bool(isinstance(ro_eng, dict) and ro_eng.get("ok")
+                           and ro_eng.get("lang") == "eng"),
+                      str(ro_eng)[:160] if not isinstance(ro_eng, dict)
+                      else f"lang={ro_eng.get('lang')} err={err_eng}")
                 ms1, r1, e1 = await call(session, "read_ocr", {"region": "0,0,640,120", "source": "ocr"})
                 ms2, r2, e2 = await call(session, "read_ocr", {"region": "0,0,640,120", "source": "ocr"})
                 out["runs"]["read_ocr_region_cache"] = [
@@ -333,13 +347,14 @@ async def main() -> int:
     for name, rows in out["runs"].items():
         if name in ("paste_explicit_ctrl", "key_return", "desktop_state", "window_state",
                     "ensure_window", "screenshot", "clipboard_set", "clipboard_get",
-                    "read_ocr_foot_force", "read_ocr_foot_auto", "read_ocr_region_cache",
+                    "read_ocr_foot_force", "read_ocr_foot_auto", "read_ocr_foot_eng",
+                    "read_ocr_region_cache",
                     "read_a11y", "click_text_zenity", "a11y_set_text", "a11y_invoke"):
             continue
         if not all(r.get("ok") and r.get("match") for r in rows):
             failures.append(f"input:{name}")
 
-    print("\n=== Linux-MCP v1.6.0 bench ===")
+    print("\n=== Linux-MCP v1.6.1 bench ===")
     for name, rows in out["runs"].items():
         if name == "paste_explicit_ctrl":
             print(f"{name:28s} ms={med(rows):7.1f} (expected rejected)")

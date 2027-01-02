@@ -302,28 +302,44 @@ def ensure_window(match: str, bring_into_view: bool = True) -> dict:
     # 已经在前台且无需搬窗时直接返回，省掉 250-350ms 的盲等（read_ocr/click_text
     # 带 window= 时每次都先走这里，Capy 实测是固定开销）。
     ok = False
+    last_cur: dict = {}
     if not moved:
-        cur = active_window()
-        if cur.get("address") == addr:
-            ok = True
+        try:
+            cur = active_window()
+            last_cur = cur if isinstance(cur, dict) else {}
+            if cur.get("address") == addr:
+                ok = True
+        except Exception:
+            ok = False
     # Hyprland 0.56：dispatch 裸参数会被当 Lua 解析报 ')' expected，
     # 必须用 hl.dsp.focus({ window = ... })——聚焦跨工作区窗口会一并切过去。
     # dispatch 是异步的 → 短间隔轮询确认（实测竞态踩过；旧版固定 sleep 0.25-0.35s）。
+    # v1.6.1：高负载下 hyprctl 单次调用可能数百毫秒，按 2.5s 截止时间重试并捕获
+    # 异常；失败时带 active window 诊断，不再返回 error=None 的模糊结果。
     if not ok:
-        for attempt in range(10):
+        deadline = time.monotonic() + 2.5
+        attempt = 0
+        while attempt < 30:
             blocked = _coop_yield()
             if blocked:
                 return blocked
-            _dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
-            time.sleep(0.08 if attempt else 0.04)
+            try:
+                _dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+            except Exception:
+                pass
+            time.sleep(0.06 if attempt else 0.04)
             try:
                 cur = json.loads(_hyprctl(["activewindow", "-j"]))
-                ok = cur.get("address") == addr
+                last_cur = cur if isinstance(cur, dict) else {}
+                ok = last_cur.get("address") == addr
             except Exception:
                 ok = False
             if ok:
                 break
-    return {
+            attempt += 1
+            if time.monotonic() >= deadline:
+                break
+    result = {
         "ok": ok,
         "address": addr,
         "pid": c.get("pid"),
@@ -334,6 +350,11 @@ def ensure_window(match: str, bring_into_view: bool = True) -> dict:
         "size": c.get("size"),
         "moved": moved,
     }
+    if not ok:
+        active = last_cur.get("class") or last_cur.get("title") or "none"
+        result["error"] = (f"无法聚焦窗口 {match!r}（目标地址 {addr}，"
+                           f"当前活动窗口 {active!r}@{last_cur.get('address')}）")
+    return result
 
 
 def maximize_window(match: str) -> dict:

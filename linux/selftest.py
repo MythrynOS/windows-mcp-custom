@@ -606,6 +606,62 @@ def _ocr_cache_meta_v158():
 check("OCR 缓存元数据与预热", _ocr_cache_meta_v158)
 
 
+def _ocr_lang_fast_v161():
+    import tempfile
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("RGB", (640, 100), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    font = None
+    for fp in ("/usr/share/fonts/noto/NotoSans-Regular.ttf",
+               "/usr/share/fonts/TTF/DejaVuSans.ttf",
+               "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        if os.path.exists(fp):
+            font = ImageFont.truetype(fp, 32)
+            break
+    if font:
+        d.text((20, 25), "FAST-ENG-161", font=font, fill=(0, 0, 0))
+    tmp = tempfile.mktemp(suffix=".png")
+    img.save(tmp)
+    try:
+        m1, m2, m3 = {}, {}, {}
+        l1 = ocr.ocr_lines(tmp, lang="eng", meta=m1)
+        l2 = ocr.ocr_lines(tmp, lang="eng", meta=m2)
+        l3 = ocr.ocr_lines(tmp, meta=m3)
+        assert m1.get("lang") == "eng" and m1.get("cache_hit") is False, m1
+        assert m2.get("cache_hit") is True, m2
+        assert len(l1) == len(l2), (len(l1), len(l2))
+        assert m3.get("lang") == ocr._langs(), m3
+        if ocr._langs() != "eng":
+            assert m3.get("cache_hit") is False, m3
+        if font:
+            txt = " ".join(x["text"] for x in l1).upper()
+            assert "FAST-ENG" in txt, txt[:120]
+        assert ocr.normalize_lang(" ENG ") == "eng"
+        assert ocr.normalize_lang("auto") is None
+        for bad in ("eng;rm", "../eng", "nope_lang"):
+            try:
+                ocr.normalize_lang(bad)
+                raise AssertionError(f"非法语言应报错: {bad!r}")
+            except ValueError:
+                pass
+        langs = ocr.prewarm_langs()
+        assert ocr._langs() in langs, langs
+        if not ocr.OCR_LANGS and ocr._langs() != "eng":
+            assert "eng" in langs, langs
+        pr = ocr.prewarm_many(["eng"])
+        assert pr.get("ok") and pr.get("results") and pr["results"][0].get("lang") == "eng", pr
+        return (f"lang=eng 首调 {m1.get('recognize_ms')}ms / 复调缓存；默认 {m3.get('lang')}；"
+                f"预热 {langs} ({pr.get('elapsed_ms')}ms)")
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+check("OCR 语言快路径与多语言预热（v1.6.1）", _ocr_lang_fast_v161)
+
+
 def _batch_control_v160():
     sw = batch._normalize({"op": "switch", "name": "foot"})
     assert sw["op"] == "ensure_window" and sw["match"] == "foot", sw
@@ -696,6 +752,50 @@ def _multisession_v160():
 
 
 check("同进程多会话接口（v1.6.0）", _multisession_v160)
+
+
+def _session_failover_v161():
+    orig_sessions = session._SESSIONS
+    orig_active = session._ACTIVE_NAME
+    orig_state = session._STATE
+    orig_focus = session._focus_headless_workspace
+    orig_restore = session._restore_active_workspace
+    orig_restore_focus = session._restore_host_focus
+    orig_hypr = session._host_hyprctl
+    try:
+        old = {"headless_output": "LMCP-AI-999", "workspace": "123"}
+        bad = {"headless_output": "LMCP-AI-999", "workspace": "456"}
+        calls = []
+        session._SESSIONS = {"old": old, "bad": bad}
+        session._ACTIVE_NAME = "old"
+        session._STATE = old
+        session._focus_headless_workspace = (
+            lambda env, sig, out, ws: calls.append((out, ws)) or True)
+        session._restore_active_workspace({}, "sig")
+        assert calls == [("LMCP-AI-999", "123")], calls
+        session._focus_headless_workspace = (
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("focus boom")))
+        session._restore_active_workspace({}, "sig")
+        session._focus_headless_workspace = lambda *a, **k: False
+        session._host_hyprctl = lambda *a, **k: "{}"
+        restored = []
+        session._restore_active_workspace = lambda *a, **k: restored.append(a)
+        session._restore_host_focus = lambda *a, **k: None
+        r = session._switch_impl("bad")
+        assert r.get("ok") is False and restored and session._ACTIVE_NAME == "old", r
+        assert session._STATE is old, session._STATE
+        return "失败回切聚焦旧会话工作区；focus 异常被吞；switch 失败调用回切且活动会话不变"
+    finally:
+        session._SESSIONS = orig_sessions
+        session._ACTIVE_NAME = orig_active
+        session._STATE = orig_state
+        session._focus_headless_workspace = orig_focus
+        session._restore_active_workspace = orig_restore
+        session._restore_host_focus = orig_restore_focus
+        session._host_hyprctl = orig_hypr
+
+
+check("会话失败回切故障注入（v1.6.1）", _session_failover_v161)
 
 print(json.dumps({n: {"ok": ok, "detail": str(d)[:120]} for n, ok, d in results}, ensure_ascii=False, indent=2))
 failed = [n for n, ok, _ in results if not ok]

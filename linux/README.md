@@ -2,7 +2,7 @@
 
 Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层，搬它的
 **Batch-First 架构 + 控件树/OCR 文字定位 + 精确点击/模板匹配 + 快视觉小脑**，
-物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.0**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流）。
+物理输入与截图换成 Linux 原生通道。版本号与主仓库 Windows 版对齐，当前为 **1.6.1**（对齐 Windows 1.5.0 + 多用户输入隔离根因修复 + 协作模式/隔离 AI 桌面 + 稳定性收口 + 协作接管 latch / OCR 预热与终端快路径 + 同进程多命名隔离会话 / 高级 batch 控制流 + OCR 语言快路径/多语言预热 + 会话聚焦原子化/soak）。
 
 ## 架构映射（Windows → Linux）
 
@@ -35,7 +35,7 @@ Windows-MCP Custom（上游 `custom/`）的 Linux 移植：不搬 win32/UIA 层�
 ~~~bash
 cd linux
 uv sync
-uv run python selftest.py   # 只读链路 33 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热/高级 batch 控制流/同进程多会话接口
+uv run python selftest.py   # 只读链路 35 项：socket/Hyprland/旧签名自愈/grim/OCR/词盒/模板/急停/节拍/a11y判据/键盘序列/OCR选中灰度/急停过滤/编号折叠/a11y大表跳过/X11 socket/语义动作归一化/剪贴板读取/a11y bounds/用户活动判定/用户优先拦截/协作接管 latch/长文本分块/batch 中途让出/终端 OCR 快路径/OCR 缓存元数据与预热/OCR 语言快路径与多语言预热/高级 batch 控制流/同进程多会话接口/会话失败回切故障注入
 ~~~
 
 ## 作为 MCP 服务器运行
@@ -77,7 +77,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `ensure_window` | 跨工作区按 class/title 聚焦目标窗口；完全在屏外的窗口自动浮动并移回可见区 |
 | `click_text` | a11y 优先 / OCR 兜底，按匹配字词并集中心点击（非整行中心）；支持 `window` + `region` + `exact` + `verify_effect` |
 | `wait_text` | 轮询等待文字出现（a11y 优先 / 只有 frame 时自动 OCR，支持 `window` + `region` + `exact`） |
-| `read_ocr` | 读屏幕文字；a11y 有实际内容节点时走 a11y（毫秒级），只有顶层 frame 或不在总线时自动回退 OCR；终端/自绘界面跳过 a11y 探测直接 OCR；同图结果短缓存（`cache_hit=true`）；可传 `source=ocr` 强制 OCR |
+| `read_ocr` | 读屏幕文字；a11y 有实际内容节点时走 a11y（毫秒级），只有顶层 frame 或不在总线时自动回退 OCR；终端/自绘界面跳过 a11y 探测直接 OCR；同图结果短缓存（`cache_hit=true`）；可传 `source=ocr` 强制 OCR；可传 `lang`（`eng` 纯英文快路径 / `chi_sim` 中文 / 默认 `chi_sim+eng`），返回实际 `lang` |
 | `read_a11y` | 读 AT-SPI 控件树文本 / 可交互节点（`match` 省略时读当前活动窗口） |
 | `a11y_invoke` | 通过 AT-SPI Action 接口触发控件默认动作（press/click/activate/select 等；QQ/DSH 按钮可用） |
 | `a11y_set_text` | 通过 AT-SPI EditableText 接口直接设置文本控件（GTK/Qt 等；不支持时返回错误） |
@@ -246,6 +246,33 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - **仓库内基准/回归**：`linux/.venv/bin/python linux/bench/bench_mcp.py --quick`（13.0s）或完整模式（44.2s，12 项 checks），在隔离会话中真实走 MCP stdio，逐项校验文件/输出并检查宿主显示器与残留，失败退出码非 0。完整模式实测：终端 auto 短/长/特殊/中文 300.8/303.1/301.0/299.0ms（强制逐字 1277.9/3310.6/1448.3/1297.1ms）；`ctrl+c` 后 303.9ms；`screenshot` 38.4ms；`read_a11y` zenity 345.7ms；`click_text` OCR 429.5ms；`selftest` **26/26 PASS**。
 - 边界：本机未安装 xterm，shift_insert 映射由单测 + foot 显式 shift_insert 验证；`read_ocr` 仍 1.2–2.4s（P1 已在 v1.5.8 优化）；start 瞬间仍短暂抢焦点约 0.3s；同一进程同时只维护一个隔离会话（v1.6.0 起支持多命名会话）。
 
+### OCR 语言快路径、会话聚焦原子化与 soak（v1.6.1）
+
+**1. OCR 语言快路径与多语言预热**
+
+- `read_ocr` 新增可选 `lang` 参数并返回实际 `lang`：纯英文/ASCII 界面传 `lang="eng"` 走单模型快路径；纯中文可传 `lang="chi_sim"`；默认仍为 `chi_sim+eng`（中英混合最稳）。`ocr.normalize_lang()` 校验语言格式与 tessdata 可用性，非法/缺失语言毫秒级返回明确错误（不再落到 tesserocr 深层异常）。
+- 服务启动后台预热默认语言 + `eng`（`prewarm_langs()` → `['chi_sim+eng', 'eng']`，`prewarm_many()` 顺序预热；`LINUX_MCP_OCR_PREWARM=0` 仍可关）。为控制内存，默认不额外预热 `chi_sim`（实测冷加载仅 ~87ms / +42MB RSS，按需加载即可）。
+- **真机实测（隔离 foot，MCP stdio）**：定向 dense 终端 `read_ocr` 默认 `chi_sim+eng` **1155.2ms**（27 行），`lang="eng"` **408.5ms**（27 行，约 2.8×），`lang="chi_sim"` 916.9ms（8 行，行合并/英文识别略差）；非法 `lang="bad;lang"` 1.5ms 报错，缺失 `nope_lang` 2.0ms 报错并列出可用语言。完整基准多次运行：dense foot 首次默认 1007.7–1208.7ms / 同图缓存 59.4–61.1ms / `lang="eng"` 392.9–429.1ms；区域 OCR 首次 133.1–148.6ms / 缓存 12.9ms（随宿主负载波动）。
+- **边界**：`eng` 会把中文识别成拉丁乱码，只应在确认界面为纯英文/ASCII 时使用；默认 `chi_sim+eng` 仍适合中英混合。缓存仍按 PNG 字节哈希，终端光标闪烁可能导致整窗 miss（裁 `region` 避开光标更稳）。
+
+**2. 会话聚焦原子化与失败回切验证**
+
+- soak 首次运行暴露多会话 churn 偶发失败：`churn 1 start soak-b` 报「无法把离屏输出设为当前工作区（hyprctl focus 校验失败）」。根因：旧 `_focus_headless_workspace` 分两阶段（先 focus 离屏显示器、再 focus 工作区），阶段间无原子性，宿主焦点被抢/异步竞态时可能把工作区切到宿主显示器或校验一直失败；且没有重试。
+- 修复：合并为统一轮询，每轮用单次 `hyprctl eval` 在 compositor 内原子校验当前显示器后再派发（当前显示器不是离屏输出时只聚焦离屏输出；确认是离屏输出后才用 `on_current_monitor=true` 切工作区），旧版 Hyprland 无 `eval` 时回退 `dispatch`；外层 `_focus_headless_with_retry` 再试一次；失败返回带 `focus_debug`（最后观测到的 focused/active_workspace）便于排查。
+- 故障注入：selftest 新增「会话失败回切故障注入」——验证 `_restore_active_workspace` 聚焦旧会话工作区、focus 异常被吞、`switch` 失败调用回切且 `_ACTIVE_NAME`/`_STATE` 不变；另新增「OCR 语言快路径与多语言预热」测试。
+- **高负载加固（`dstate.ensure_window`）**：一次宿主高负载（同时运行 Windows VM + ffmpeg，load≈10）下的完整基准中，`force_type_cjk` 偶发绑定窗口失败且只返回 `绑定窗口失败: None`（未完全定位单一根因，推测高负载下 hyprctl 响应变慢/聚焦延迟）。现改为 2.5s 截止时间、最多 30 次重试、捕获 hyprctl 异常，失败时返回当前活动窗口诊断（class/address）；bench `run_case` 也记录 batch error。高负载下复测完整基准 **44.3s / 22 checks 全 PASS**，未再复现。
+
+**3. soak 稳定性测试（`bench/soak_mcp.py`）**
+
+- 新增仓库内 soak 脚本：隔离会话内启动 foot，重复 `desktop_state` / `window_state` / `clipboard_set/get` / `screenshot` / 区域 OCR / 轻量输入落盘（每 5 轮）/ 整窗 OCR（每 10 轮，默认与 `lang=eng` 交替），随后做多会话 start/switch/stop churn，记录延迟分位、错误、MCP 进程 RSS/线程数、宿主显示器/进程/临时目录残留；失败退出码非 0。
+- **实测**：修复后 `--iterations 60 --session-churn 4` 全部 PASS（28.0s，20 checks）：`desktop_state` p50/p95 14.2/19.6ms、`window_state` 14.2/17.8ms、`clipboard_set` 4.2/6.2ms、`clipboard_get` 3.8/6.3ms、`screenshot` 57.0/67.0ms、`read_ocr_region` 20.8/31.5ms、`input_roundtrip` 295.4/299.3ms（12 次全落盘）、整窗 OCR 默认 p50 522.5ms / `eng` 251.4ms；churn 4 轮全部通过，`foot survives churn`、宿主仅 `HDMI-A-1`、无进程/临时目录残留；MCP 线程数 4→4。RSS 在内存吃紧时被内核回收（191.9→81.3MB；另一次 184.0→220.0MB），说明 RSS 不适合单独判泄漏，但线程/句柄/残留稳定。
+- **验证汇总**：`selftest` **35/35 PASS**；`bench_mcp.py --quick` 17.5s **15 checks PASS**；完整 `bench_mcp.py` 多次 **22 checks PASS**（33.9s / 高负载 44.3s；新增 `read_ocr lang=eng fast path`）；`soak_mcp.py` 60 轮 + 4 churn **PASS**。
+
+**4. Calc/Excel 表格动作评估（未落地）**
+
+- 本机可用：`/usr/bin/soffice`（LibreOffice 26.8.3.1）；系统 `python3`（3.14）可 `import uno`；但项目 `.venv` 是 Python 3.13，无法导入系统 3.14 的 pyuno 扩展；且当前没有带 `--accept` UNO socket 的 soffice 实例，新建隔离 profile 启动 Calc 还会弹首次启动向导（`--nofirststartwizard` 实测仍出现）。
+- 结论：本轮不硬塞 `select_cell`/`paste_grid`/`read_cells`；现有 Calc 路径继续走「a11y 大表跳过/熔断 + OCR/剪贴板」且已验证可用。后续若要补表格动作，建议独立设计（例如系统 python3 UNO 子进程桥 + 明确连接/启动协议，或先验证 Calc Name Box 的可靠键盘/点击路径），避免依赖脆弱坐标。
+
 ### 同进程多命名会话与高级 batch 控制流（v1.6.0）
 
 **1. 同进程多命名隔离会话**
@@ -283,14 +310,14 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 | `LINUX_MCP_VPTR` | `src/linux_mcp/bin/vptr` | Wayland 虚拟指针 helper 路径 |
 | `LINUX_MCP_CACHE` | `~/.cache/linux-mcp` | 截图缓存（自动只留最近 12 张） |
 | `LINUX_MCP_TESSDATA` | `linux/assets/tessdata` | |
-| `LINUX_MCP_OCR_LANGS` | 自动（chi_sim+eng） | |
+| `LINUX_MCP_OCR_LANGS` | 自动（chi_sim+eng） | 默认 OCR 语言；`read_ocr(lang=...)` 可按次覆盖（`eng` 纯英文快路径） |
 | `LINUX_MCP_STEP_DELAY_MS` | `120` | Batch 步间节奏 |
 | `LINUX_MCP_CLICK_DWELL_MS` / `HOLD_MS` / `SETTLE_MS` | `40` / `60` / `60` | 精确点击各阶段时长 |
 | `LINUX_MCP_TEMPLATE_MAX` / `TEMPLATE_TTL` | `8` / `600` | 内存模板数量 / TTL（秒） |
 | `LINUX_MCP_COOPERATIVE` | `1` | 协作模式（用户优先）；`0` 关闭 |
 | `LINUX_MCP_USER_IDLE_MS` | `350` | 用户最近有物理键鼠活动多少毫秒内视为「正在使用」 |
 | `LINUX_MCP_USER_RESUME_MS` | `1200` | 接管 latch：用户活动后需连续安静多少毫秒才恢复 AI 操作；`0` 退回旧行为 |
-| `LINUX_MCP_OCR_PREWARM` | `1` | MCP 服务启动时后台预热 OCR 模型；`0` 关闭 |
+| `LINUX_MCP_OCR_PREWARM` | `1` | MCP 服务启动时后台预热默认语言 + `eng` 模型；`0` 关闭 |
 | `HYPRLAND_INSTANCE_SIGNATURE` | 自动探测 | 环境变量失效时自动发现当前存活实例 |
 
 ## 状态
@@ -303,6 +330,7 @@ Capy 设置 → MCP & plugins → 添加服务器 → STDIO，或在会话里用
 - [x] **1.5.1**：Capy/Electron frame-only a11y 自动回退 OCR；OCR 词盒级精确子串；暗色 Otsu 中文预处理；batch 绑定窗口作用域；`[WINDOW_AMBIGUOUS]`；Electron/Chromium type 自动 paste；visual_click refine 默认开启 + `[VISUAL_MISMATCH]`；单份 JSON middleware
 - [x] **1.5.2**：全选高亮 OCR 灰度修复；组合键单次原子发送 + 键表/shifted 符号扩充；Esc 急停清旧事件 + 过滤合成设备；绑定窗口滚轮光标移入；左/右/中键、真实右键菜单、滚轮、拖拽选中、Ctrl+A/C/V/X/Z/L/F/Plus、Tab/Shift+Tab、Backspace、F5 真机实测通过
 - [x] **1.5.3**：Excel/LibreOffice Calc 真机延迟测试；a11y 大表卡死修复（2.5s 预算 + 5s 桥超时 + Calc/soffice 自动跳过与 pid 熔断）；OCR 编号形近字折叠匹配防错行；打开 xlsx 1.0–2.2s、基础状态 13–65ms、OCR 1.1–3.1s、点击 0.38–2.3s、输入 0.5s、关闭确认 0.38s
+- [x] **1.6.1**：OCR 语言快路径（`read_ocr(lang="eng")` 密集终端 1155→408ms，约 2.8×；默认+`eng` 后台预热；非法/缺失语言明确报错）；多会话聚焦原子化（`hyprctl eval` 单次校验后派发 + 重试 + `focus_debug`，修复 soak 暴露的偶发 focus 校验失败）；`ensure_window` 高负载加固（2.5s 截止/30 次重试/异常捕获/活动窗口诊断）；新增 `bench/soak_mcp.py`（60 轮 + 4 churn PASS，宿主干净/线程稳定）；Calc UNO 评估完成（暂不落地表格动作）；`selftest` **35/35 PASS**、完整 `bench_mcp.py` **22 checks PASS**
 - [x] **1.6.0**：同进程多命名隔离会话（start/switch/stop name/all，共享离屏输出 + 独立 runtime/工作区/应用，status.sessions）；高级 batch 控制流（if_text/while_not_text/expect/await_window/read/yield/switch，嵌套≤2、循环≤20、受 Esc/协作守卫保护）；`selftest` **33/33 PASS**
 - [x] **1.5.8**：协作接管 latch（用户活动后需连续安静 1200ms 才恢复，`LINUX_MCP_USER_RESUME_MS`）+ 长文本逐字输入分块可中断（`batch` 返回 `user_interrupted`）；OCR 启动预热 + 30s 同图缓存 + 终端/自绘界面跳过 a11y 探测 + `cache_hit`；`selftest` **31/31 PASS**、完整 `bench_mcp.py` **15 checks PASS**
 - [x] **1.5.7**：稳定性收口：a11y 宿主 DBUS 回退 + zenity/GTK4 局部/零 extents 回退（read_a11y 可用、click_text 自动回退 OCR）；隔离会话唯一输出/工作区 + 多进程并发 + stale 清理 + 离屏放置校验 + stop 提速（2.53s→典型 0.07–1.1s）+ start 协作守卫；终端 xterm Shift+Insert/其余 Ctrl+Shift+V 细分 + 显式 ctrl 报错防呆；仓库内 `bench/bench_mcp.py` 基准回归；selftest **26/26 PASS**

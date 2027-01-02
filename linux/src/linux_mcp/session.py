@@ -418,33 +418,61 @@ def _find_nested_client(host_env: dict, host_sig: str, pid: int) -> str | None:
 
 
 def _focus_headless_workspace(host_env: dict, host_sig: str,
-                              output_name: str, workspace: str) -> bool:
-    """把宿主焦点切到离屏输出并选中其工作区，逐步校验（Hyprland dispatch 异步）。"""
+                              output_name: str, workspace: str,
+                              debug: dict | None = None) -> bool:
+    """把宿主焦点切到离屏输出并选中其工作区，逐步校验（Hyprland dispatch 异步）。
+
+    v1.6.1：用单次 hyprctl eval 在 compositor 内原子校验当前显示器后再派发，
+    避免两阶段之间宿主焦点被用户/其它事件抢走时把工作区切到宿主显示器或卡死。
+    每轮统一检查/补聚焦，旧版 Hyprland 无 eval 时回退 dispatch。"""
+    last: dict = {}
     for _ in range(40):
         try:
-            _host_hyprctl(host_env, host_sig, "dispatch",
-                          f'hl.dsp.focus({{ monitor = "{output_name}" }})')
+            mons = _host_monitors(host_env, host_sig)
+            focused = next((m for m in mons if m.get("focused")), None)
+            mon = next((m for m in mons if m.get("name") == output_name), None)
+            aw = (mon or {}).get("activeWorkspace") or {}
+            fname = (focused or {}).get("name")
+            aw_id = str(aw.get("id")) if aw.get("id") is not None else ""
+            aw_name = str(aw.get("name") or "")
+            last = {"focused": fname, "active_workspace": aw_id or aw_name}
+            if fname == output_name and (aw_id == str(workspace) or aw_name == str(workspace)):
+                return True
+            if fname == output_name:
+                code = (
+                    'local m = hl.get_active_monitor(); '
+                    f'if m and m.name == "{output_name}" then '
+                    f'hl.dispatch(hl.dsp.focus({{ workspace = "{workspace}", '
+                    'on_current_monitor = true })) end')
+            else:
+                code = (
+                    'local m = hl.get_active_monitor(); '
+                    f'if not (m and m.name == "{output_name}") then '
+                    f'hl.dispatch(hl.dsp.focus({{ monitor = "{output_name}" }})) end')
+            try:
+                _host_hyprctl(host_env, host_sig, "eval", code)
+            except Exception:
+                if fname == output_name:
+                    _host_hyprctl(host_env, host_sig, "dispatch",
+                                  f'hl.dsp.focus({{ workspace = "{workspace}" }})')
+                else:
+                    _host_hyprctl(host_env, host_sig, "dispatch",
+                                  f'hl.dsp.focus({{ monitor = "{output_name}" }})')
         except Exception:
             pass
         time.sleep(0.05)
-        focused = next((m for m in _host_monitors(host_env, host_sig) if m.get("focused")), None)
-        if focused and focused.get("name") == output_name:
-            break
-    else:
-        return False
-    for _ in range(40):
-        try:
-            _host_hyprctl(host_env, host_sig, "dispatch",
-                          f'hl.dsp.focus({{ workspace = "{workspace}" }})')
-        except Exception:
-            pass
-        time.sleep(0.05)
-        mon = next((m for m in _host_monitors(host_env, host_sig)
-                    if m.get("name") == output_name), None)
-        aw = (mon or {}).get("activeWorkspace") or {}
-        if str(aw.get("id")) == str(workspace) or str(aw.get("name")) == str(workspace):
-            return True
+    if debug is not None:
+        debug.update(last)
     return False
+
+
+def _focus_headless_with_retry(host_env: dict, host_sig: str,
+                               output_name: str, workspace: str,
+                               debug: dict | None = None) -> bool:
+    """聚焦离屏输出工作区；Hyprland dispatch 偶发竞态时再试一次。"""
+    if _focus_headless_workspace(host_env, host_sig, output_name, workspace):
+        return True
+    return _focus_headless_workspace(host_env, host_sig, output_name, workspace, debug=debug)
 
 
 def _restore_active_workspace(host_env: dict, host_sig: str) -> None:
@@ -455,7 +483,7 @@ def _restore_active_workspace(host_env: dict, host_sig: str) -> None:
         ws = st.get("workspace")
         if ws:
             try:
-                _focus_headless_workspace(host_env, host_sig, out, str(ws))
+                _focus_headless_with_retry(host_env, host_sig, out, str(ws))
             except Exception:
                 pass
 
@@ -557,10 +585,13 @@ def _switch_impl(name: str | None) -> dict:
         prev_active = None
     output_name = st.get("headless_output") or f"{_HEADLESS_PREFIX}{os.getpid()}"
     workspace = str(st.get("workspace"))
-    if not _focus_headless_workspace(host_env, host_sig, output_name, workspace):
+    focus_debug: dict = {}
+    if not _focus_headless_with_retry(host_env, host_sig, output_name, workspace,
+                                      debug=focus_debug):
         _restore_active_workspace(host_env, host_sig)
         return {"ok": False,
                 "error": f"切换会话 {raw!r} 失败：离屏输出/工作区聚焦校验失败",
+                "focus_debug": focus_debug,
                 "active": _ACTIVE_NAME, "sessions": list(_SESSIONS)}
     _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
     _apply_session_env(st)
@@ -694,7 +725,9 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
             return {"ok": False, "error": "宿主无法创建离屏 headless 输出（hyprctl output create headless 失败）"}
         # 先把离屏输出及其工作区设为当前焦点，再启动嵌套 Hyprland：
         # 这样嵌套窗口直接 map 在离屏输出上，不会出现在用户显示器。
-        if not _focus_headless_workspace(host_env, host_sig, output_name, workspace):
+        focus_debug: dict = {}
+        if not _focus_headless_with_retry(host_env, host_sig, output_name, workspace,
+                                          debug=focus_debug):
             _restore_active_workspace(host_env, host_sig)
             if created_output and not _SESSIONS:
                 try:
@@ -702,7 +735,9 @@ def _start_impl(width: int = 1280, height: int = 720, name: str | None = None) -
                 except Exception:
                     pass
             _restore_host_focus(host_env, host_sig, host_monitor, prev_active)
-            return {"ok": False, "error": "无法把离屏输出设为当前工作区（hyprctl focus 校验失败）"}
+            return {"ok": False,
+                    "error": "无法把离屏输出设为当前工作区（hyprctl focus 校验失败）",
+                    "focus_debug": focus_debug}
 
         runtime = _runtime_dir(slot)
         if os.path.exists(runtime):

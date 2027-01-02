@@ -112,9 +112,42 @@ class TextHit:
     matched: str = ""  # 实际匹配到的字词（保留原大小写）
 
 
+_LANG_RE = re.compile(r"^[a-z0-9_]+(?:\+[a-z0-9_]+)*$")
+
+
+def available_langs() -> list[str]:
+    """返回 fast/merged tessdata 目录中实际可用的语言名（不含扩展名）。"""
+    names: set[str] = set()
+    for raw in (_fast_tessdata(), _merged_tessdata()):
+        if not raw:
+            continue
+        d = pathlib.Path(raw)
+        if d.is_dir():
+            for f in d.glob("*.traineddata"):
+                names.add(f.name[:-len(".traineddata")])
+    return sorted(names)
+
+
+def normalize_lang(lang: str | None) -> str | None:
+    """校验并归一化 OCR 语言参数；None/空/auto 返回 None（使用默认语言）。"""
+    if lang is None:
+        return None
+    s = str(lang).strip().lower()
+    if not s or s == "auto":
+        return None
+    if not _LANG_RE.match(s):
+        raise ValueError(f"非法 OCR 语言参数: {lang!r}（示例: eng / chi_sim / chi_sim+eng）")
+    avail = available_langs()
+    missing = [part for part in s.split("+") if part not in avail]
+    if missing:
+        raise ValueError(
+            f"OCR 语言数据不可用: {', '.join(missing)}；可用: {', '.join(avail) or '无'}")
+    return s
+
+
 def _langs() -> str:
     if OCR_LANGS:
-        return OCR_LANGS
+        return normalize_lang(OCR_LANGS) or OCR_LANGS
     langs = []
     if (TESSDATA / "chi_sim.traineddata").exists():
         langs.append("chi_sim")
@@ -132,8 +165,12 @@ def _has_cjk(s: str) -> bool:
 def _lang_for_query(query: str) -> str:
     """查询级语言选择：中文用 chi_sim（含拉丁也基本可读），纯英文用 eng 更快。"""
     if OCR_LANGS:
-        return OCR_LANGS
-    return "chi_sim" if _has_cjk(query) else "eng"
+        return _langs()
+    wanted = "chi_sim" if _has_cjk(query) else "eng"
+    try:
+        return normalize_lang(wanted) or _langs()
+    except ValueError:
+        return _langs()
 
 
 def _fast_tessdata() -> str | None:
@@ -199,12 +236,21 @@ def _api_for(lang: str):
         return val if val else None
 
 
+def prewarm_langs() -> list[str]:
+    """启动预热语言列表：默认主语言 + eng（纯英文查询/read_ocr(lang='eng') 快路径）。"""
+    base = _langs()
+    langs = [base]
+    if not OCR_LANGS and base != "eng" and "eng" in available_langs():
+        langs.append("eng")
+    return langs
+
+
 def prewarm(lang: str | None = None) -> dict:
     """预热 PIL/tesserocr 模型并做一次极小识别，避免首次 read_ocr 冷启动。"""
     t0 = time.monotonic()
     try:
         from PIL import Image, ImageDraw
-        target_lang = lang or _langs()
+        target_lang = normalize_lang(lang) or _langs()
         api = _api_for(target_lang)
         if api is None:
             return {"ok": False, "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
@@ -222,6 +268,16 @@ def prewarm(lang: str | None = None) -> dict:
                 "error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
+def prewarm_many(langs: list[str] | None = None) -> dict:
+    """顺序预热多个语言模型；单个失败不阻止其余语言。"""
+    t0 = time.monotonic()
+    targets = list(langs) if langs is not None else prewarm_langs()
+    results = [prewarm(lang) for lang in targets]
+    return {"ok": bool(results) and all(r.get("ok") for r in results),
+            "langs": targets, "results": results,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1)}
+
+
 def prewarm_async() -> None:
     """后台预热 OCR（由 MCP 服务入口调用；失败不影响正常按需加载）。"""
     from .config import OCR_PREWARM
@@ -233,7 +289,7 @@ def prewarm_async() -> None:
         _prewarm_state["started"] = True
 
     def _run() -> None:
-        res = prewarm()
+        res = prewarm_many()
         with _prewarm_lock:
             _prewarm_state["result"] = res
 
@@ -466,7 +522,8 @@ def ocr_lines(png_path: str | None = None, region: str | None = None,
     if meta is not None:
         meta["screenshot_ms"] = 0.0 if png_path else round(
             (time.monotonic() - t_shot) * 1000, 1)
-    lines = _recognize_data(path, lang or _langs(), mode="full", meta=meta)
+    target_lang = normalize_lang(lang) or _langs()
+    lines = _recognize_data(path, target_lang, mode="full", meta=meta)
     filtered = [ln for ln in lines if ln.get("conf", 0) >= 30.0]
     chosen = filtered if filtered else lines
     ox = oy = 0

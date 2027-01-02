@@ -1,7 +1,44 @@
 # Linux-MCP Custom · 变更记录（linux/ 目录）
 
 > 版本号与主仓库 Windows 版对齐：本文件记录 Linux 移植线。当前功能代际 = Windows 1.5.0。
-> 所有「实测」均为本机（Arch + Hyprland 0.56 + Wayland，1920×1080，2x 缩放）真机数据。
+> 所有「实测」均为本机（Arch + Hyprland 0.57.2 + Wayland，1920×1080，2x 缩放）真机数据。
+
+## linux-v1.6.1 · 2027-01-02（OCR 语言快路径/多语言预热 + 会话聚焦原子化 + soak 稳定性）
+
+按上一轮复盘的可优化点推进：OCR 语言快路径与多语言预热、多会话失败回切故障注入与 soak 稳定性；同时评估 Calc/Excel UNO 通道（本轮暂不落地表格动作）。
+
+### 一、OCR 语言快路径与多语言预热（`ocr.py` / `server.py`）
+
+1. **`read_ocr(lang=...)`**：新增可选 `lang` 参数并透传到 `ocr.ocr_lines`，返回实际使用的 `lang`；纯英文/ASCII 界面传 `lang="eng"` 走单模型快路径，纯中文可传 `lang="chi_sim"`，默认仍为 `chi_sim+eng`。`ocr.normalize_lang()` 校验语言格式（`^[a-z0-9_]+(\+[a-z0-9_]+)*$`）与 tessdata 可用性，非法/缺失语言毫秒级返回明确错误；`_lang_for_query` 也复用校验与回退。
+2. **多语言预热**：`prewarm_langs()` 返回默认主语言 + `eng`（显式 `LINUX_MCP_OCR_LANGS` 时只预热配置语言）；新增 `prewarm_many()` 顺序预热、单个失败不影响其余；`prewarm_async()` 改为预热 `['chi_sim+eng', 'eng']`。默认不预热独立 `chi_sim` 以省内存（实测冷加载 87.3ms / +42MB RSS，按需加载即可；`eng` 预热 63.3ms / +14.4MB RSS）。
+3. **实测**：
+   - 定向 dense 终端（隔离 foot，MCP stdio）：默认 `chi_sim+eng` **1155.2ms** / 27 行；`lang="eng"` **408.5ms** / 27 行（约 **2.8×**）；`lang="chi_sim"` 916.9ms / 8 行（行合并、英文识别略差）；非法 `lang="bad;lang"` 1.5ms 报错；缺失 `nope_lang` 2.0ms 报错并列出可用语言。
+   - 完整 `bench_mcp.py`（多次运行）：dense foot 首次默认 **1007.7–1208.7ms**、同图缓存 **59.4–61.1ms**、`lang="eng"` **392.9–429.1ms**；区域 OCR 首次 133.1–148.6ms / 缓存 12.9ms（随宿主负载波动）。
+4. **边界**：`eng` 会把中文识别成拉丁乱码，仅适用于确认纯英文/ASCII 的界面；缓存仍按 PNG 字节哈希，光标闪烁导致整窗 miss 的问题未用启发式规避（避免返回过期文字）。
+
+### 二、会话聚焦原子化与失败回切故障注入（`session.py`）
+
+1. **soak 暴露的偶发失败**：首次 soak 运行在 `churn 1 start soak-b` 失败，错误「无法把离屏输出设为当前工作区（hyprctl focus 校验失败）」。根因是旧 `_focus_headless_workspace` 分两阶段（先 focus 离屏显示器、再 focus 工作区），阶段之间无原子性：宿主焦点被抢/异步竞态时，第二阶段可能在宿主显示器上操作或永远无法满足离屏输出校验；且没有重试。
+2. **修复**：合并为统一轮询，每轮用单次 `hyprctl eval` 在 compositor 内原子检查当前活动显示器：当前不是离屏输出时只聚焦离屏输出；确认是离屏输出后才以 `on_current_monitor = true` 切目标工作区；旧版 Hyprland 无 `eval` 时回退 `dispatch`。外层新增 `_focus_headless_with_retry` 再试一次；`start`/`switch` 失败返回带 `focus_debug`（最后观测的 focused/active_workspace）便于诊断。
+3. **故障注入测试**：`selftest` 新增「会话失败回切故障注入（v1.6.1）」，用 mock 验证 `_restore_active_workspace` 聚焦旧会话输出/工作区、focus 异常被吞、`switch` 失败调用回切且 `_ACTIVE_NAME`/`_STATE` 不变；另新增「OCR 语言快路径与多语言预热（v1.6.1）」。
+4. **高负载 `ensure_window` 加固**：一次宿主高负载（同时运行 Windows VM + ffmpeg，load≈10）下的完整基准中 `force_type_cjk` 偶发绑定窗口失败且只返回 `绑定窗口失败: None`（未完全定位单一根因，推测 hyprctl 响应变慢/聚焦延迟）；`dstate.ensure_window` 改为 2.5s 截止时间/最多 30 次重试、捕获 hyprctl 异常，失败时返回当前活动窗口诊断（class/address）；bench `run_case` 记录 batch error。高负载下复测完整基准 44.3s/22 checks 全 PASS，未再复现。
+
+### 三、soak 稳定性测试（`bench/soak_mcp.py`）
+
+1. 新增 soak 脚本：隔离会话内启动 foot，重复 `desktop_state`/`window_state`/`clipboard_set`/`clipboard_get`/`screenshot`/区域 OCR，每 5 轮做一次输入落盘、每 10 轮做整窗 OCR（默认与 `lang=eng` 交替），随后做多会话 start/switch/stop churn；记录各操作 p50/p95/max、错误、MCP 进程 RSS/线程数、宿主显示器/进程/临时目录残留，失败退出码非 0。
+2. **实测**：修复后 `--iterations 60 --session-churn 4` 全 PASS（28.0s，20 checks）：`desktop_state` p50/p95 14.2/19.6ms；`window_state` 14.2/17.8ms；`clipboard_set` 4.2/6.2ms；`clipboard_get` 3.8/6.3ms；`screenshot` 57.0/67.0ms；`read_ocr_region` 20.8/31.5ms；`input_roundtrip` 295.4/299.3ms（12/12 落盘）；整窗 OCR 默认 p50 522.5ms / `eng` 251.4ms；churn 4 轮全部通过，`foot survives churn`，宿主仅 `HDMI-A-1`，无进程/临时目录残留，线程数 4→4。RSS 在内存吃紧时被内核回收（191.9→81.3MB；另一轮 184.0→220.0MB），不作为单一泄漏判据。
+
+### 四、Calc/Excel 表格动作评估（未落地）
+
+- 本机 `/usr/bin/soffice` = LibreOffice 26.8.3.1；系统 `python3`（3.14）可 `import uno`；项目 `.venv` 是 Python 3.13，无法导入系统 3.14 的 pyuno 扩展；当前无带 `--accept` UNO socket 的 soffice 实例；隔离 profile 启动 Calc 仍出现首次启动向导（`--nofirststartwizard` 实测未消除）。
+- 本轮不实现 `select_cell`/`paste_grid`/`read_cells`；现有 Calc 路径继续走「a11y 大表跳过/熔断 + OCR/剪贴板」。后续建议独立设计系统 python3 UNO 子进程桥或先验证 Calc Name Box 的可靠键盘/点击路径。
+
+### 五、验证
+
+- `selftest` **35/35 PASS**（新增 OCR 语言快路径/多语言预热、会话失败回切故障注入）。
+- `bench_mcp.py --quick` 17.5s **15 checks PASS**；完整 `bench_mcp.py` 多次 **22 checks PASS**（33.9s；高负载下 44.3s；新增 `read_ocr lang=eng fast path`；原有终端输入/OCR/a11y/多会话检查全过）。
+- `soak_mcp.py --iterations 60 --session-churn 4` 28.0s **PASS**（20 checks）；宿主仅 `HDMI-A-1`、无残留。
+- 版本同步部署为 `1.6.1`；旧 MCP 进程重启后验证新版本。
 
 ## linux-v1.6.0 · 2027-01-02（P2：同进程多命名隔离会话 + 高级 batch 控制流）
 
